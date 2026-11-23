@@ -8,10 +8,22 @@ import threading
 import time
 from pathlib import Path
 from contextlib import contextmanager
+from itertools import batched
 
 # Host CPU/RAM metrics are pod-level; GPU metrics are per card. Column prefix per stored metric name.
 UTIL_COLUMNS = {"compute": "compute", "memory": "gmem", "cpu": "cpu_util", "ram": "ram_util"}
 USAGE_RETENTION_S = 32 * 86400
+FIXED_SOURCES = ("round", "identity", "quotas", "nodes", "workloads", "users", "feature_memberships")
+
+
+def _read_sources(conn, names):
+    """Batch primary-key lookups below SQLite's host-parameter limit."""
+    result = {}
+    for keys in batched(sorted(set(names)), 500):
+        params = ",".join("?" for _ in keys)
+        for row in conn.execute(f"SELECT * FROM source WHERE name IN ({params})", keys):
+            result[row["name"]] = {**dict(row), "payload": json.loads(row["payload"])}
+    return result
 
 
 def _window_cte(table, since, until, observed_until):
@@ -141,10 +153,29 @@ class PaiStore:
                 ON CONFLICT(name) DO UPDATE SET attempted_at=excluded.attempted_at,
                 state='error', error=excluded.error""", (name, now, error))
 
-    def sources(self):
+    def sources(self, names=None):
+        """Look up exact keys, or assemble the sources for the current overview."""
         with self.connect() as c:
-            rows = c.execute("SELECT * FROM source ORDER BY name LIMIT 2000").fetchall()
-        return {r["name"]: {**dict(r), "payload": json.loads(r["payload"])} for r in rows}
+            # Keep the manifest, topology and detail lookups on the same WAL snapshot.
+            if not c.in_transaction:
+                c.execute("BEGIN")
+            if names is not None:
+                return _read_sources(c, names)
+            sources = _read_sources(c, FIXED_SOURCES)
+            payload = lambda key, default: sources.get(key, {}).get("payload") or default
+            active = payload("round", {}).get("active_sources")
+            details = set(active or ())
+            # A new topology can arrive before its round finishes. Keep retained Pod
+            # and job details available; the view uses the manifest to judge freshness.
+            for node in payload("nodes", []):
+                details.update(("pods:" + node["NodeName"], "pods-borrowed:" + node["NodeName"]))
+            for workload in payload("workloads", []):
+                wid = workload["WorkloadId"]
+                details.add("job:" + wid)
+                if active is None:  # Older rounds have no manifest.
+                    details.update(f"metric:{wid}:{metric}" for metric in UTIL_COLUMNS)
+            sources.update(_read_sources(c, details.difference(FIXED_SOURCES)))
+            return sources
 
     def put_metrics(self, rows, cutoff):
         with self.connect() as c:

@@ -89,6 +89,12 @@ coverage. See [PaiSettings](../src/gpumon/pai/config.py) for validation ranges.
 
 ## Pages and metric semantics
 
+The overview reads the latest collection round, nodes, quotas and workloads by name, then loads
+the metrics and details for that snapshot. Retained jobs cannot displace the current round.
+When investigating a page that says “Waiting”, check `round.finished_at` in `/api/pai/overview`.
+If a round has finished and the state is `partial`, check `round.errors` for failures and
+`round.deferred_sources` for sources postponed until a later round.
+
 | Page | Contents |
 | --- | --- |
 | Overview | Quota allocation, physical GPU heatmap, low-utilization cues, queue and source health |

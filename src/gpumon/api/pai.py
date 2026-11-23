@@ -123,7 +123,7 @@ def pai_ranking(response: Response, window: str = Query("week")):
         cluster_history = store.cluster_ranking(since, until, observed_until=now)
         quota_history = store.quota_ranking(since, until, observed_until=now)
         quota_coverage = store.quota_coverage(since, until, observed_until=now)
-        sources = store.sources()
+        sources = store.sources(("quotas", "nodes", "workloads", "feature_memberships"))
         quota_source = sources.get("quotas", {})
         quota_rows = quota_source.get("payload") or []
         quota_names = {q.get("quota_id"): q.get("quota_name") for q in quota_rows}

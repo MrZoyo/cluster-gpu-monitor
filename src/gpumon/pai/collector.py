@@ -142,7 +142,7 @@ def normalize_metrics(points, cfg, workload, metric, now, per_gpu=True):
 def run_once(cfg, store, client=None):
     client = client or PaiClient(cfg)
     started = time.time()
-    previous = store.sources()
+    previous = store.sources(("identity", "quotas", "nodes", "workloads", "feature_memberships"))
     errors, seen, deferred = {}, set(), set()
 
     def fetch(name, function, normalize=lambda x: x, cache=False, min_interval=None, empty_ok=False):
@@ -255,6 +255,13 @@ def run_once(cfg, store, client=None):
 
     jobs = [w for w in workloads if w["WorkloadType"] == "dlc" and w["WorkspaceId"] == cfg.workspace_id
             and w["WorkloadStatus"] not in TERMINAL]
+    host_workloads = list(running.items())[:cfg.max_workloads]
+    # A workload may return after skipping a round. Read cached timestamps for this
+    # round's actual candidates so job rotation and metric refresh keep their cadence.
+    cache_keys = ["job:" + w["WorkloadId"] for w in jobs]
+    for wid, w in host_workloads:
+        cache_keys.extend(f"metric:{wid}:{key}" for key in HOST_METRICS[w["WorkloadType"]])
+    previous.update(store.sources(cache_keys))
     jobs.sort(key=lambda w: previous.get("job:" + w["WorkloadId"], {}).get("attempted_at") or 0)
     for w in jobs[:cfg.max_workloads]:
         name = "job:" + w["WorkloadId"]
@@ -262,7 +269,7 @@ def run_once(cfg, store, client=None):
         queue_optional(name, lambda w=w: client.job(w["WorkloadId"]), job_row, interval=refresh)
 
     host_interval = min(cfg.host_metric_interval_s, cfg.metric_window_s - 120)
-    for wid, w in list(running.items())[:cfg.max_workloads]:
+    for wid, w in host_workloads:
         for key, metric in HOST_METRICS[w["WorkloadType"]].items():
             def collect_metric(w=w, wid=wid, key=key, metric=metric):
                 now = time.time()

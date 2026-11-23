@@ -106,6 +106,89 @@ def seed(store):
     store.save("round", {"ok": True}, now=960)
 
 
+def add_retained_jobs(store):
+    # Completed jobs can remain in the retention window after leaving the current workload list.
+    with store.connect() as c:
+        c.executemany("""INSERT INTO source(name, payload, fetched_at, attempted_at, state)
+                         VALUES (?, '{}', 900, 900, 'ok')""",
+                      ((f"job:archived-{i}",) for i in range(2001)))
+
+
+@pytest.mark.parametrize("legacy_round", [False, True], ids=["current", "legacy"])
+def test_overview_with_retained_jobs(store, cfg, monkeypatch, legacy_round):
+    from gpumon.api import pai
+    from gpumon.api.app import create_app
+
+    seed(store)
+    store.save("job:job", {"status": "Running"}, now=960)
+    store.put_metrics(normalize_metrics([{"jobId": "job", "pod": "pod", "gpu": "0",
+        "timestamp": 900, "Value": 42}], cfg, "job", "compute", 960), 0)
+    if not legacy_round:
+        store.save("round", {"ok": True, "active_sources": ["identity", "nodes", "workloads", "users",
+            "pods:node", "pods-borrowed:node", "job:job", "metric:job:compute"]}, now=960)
+    add_retained_jobs(store)
+    cfg.db_path = str(store.path)
+    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
+    monkeypatch.setattr(pai.time, "time", lambda: 1000)
+    response = TestClient(create_app()).get("/api/pai/overview")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["state"] == "ok"
+    assert data["workloads"][0]["job"]["status"] == "Running"
+    assert data["summary"]["physical_gpus"] == 2
+    card = data["nodes"][0]["cards"][0]
+    assert card["compute"]["fresh"] and card["compute"]["value"] == 42
+    if not legacy_round:
+        assert all(not s["name"].startswith("job:archived-") for s in data["sources"])
+
+
+def test_ranking_with_retained_jobs(store, cfg, monkeypatch):
+    from gpumon.api import pai
+    from gpumon.api.app import create_app
+
+    seed(store)
+    store.save("quotas", [{"quota_id": "quota", "gpu_capacity": 2, "gpu_used": 1}], now=960)
+    add_retained_jobs(store)
+    cfg.db_path = str(store.path)
+    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
+    monkeypatch.setattr(pai.time, "time", lambda: 1000)
+    response = TestClient(create_app()).get("/api/pai/ranking?window=24h")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["quota_fresh"] and data["current_pool"]["fresh"]
+    assert data["current_pool"]["capacity_gpu"] == 2
+    assert data["current_pool"]["occupied_gpu"] == 1
+
+
+def test_collector_reuses_fresh_cache_with_retained_jobs(store, cfg, monkeypatch):
+    from gpumon.pai import collector
+
+    store.save("quotas", [{"quota_id": cfg.quota_id}], now=960)
+    store.save("nodes", [{"NodeName": "node", "GPU": 2, "ResourceGroupId": "group"}], now=960)
+    store.save("job:job", {"status": "Pending"}, now=960)
+    # A previously observed job reappears after being absent from the last round.
+    store.save("round", {"ok": True, "active_sources": ["nodes", "quotas"]}, now=960)
+    add_retained_jobs(store)
+    monkeypatch.setattr(collector.time, "time", lambda: 1000)
+
+    class Client(PaiClient):
+        def identity(self): return {"AccountId": cfg.account_id}
+        def quota(self, q): pytest.fail("fresh quotas fetched again")
+        def nodes(self, q): pytest.fail("fresh nodes fetched again")
+        def job(self, job_id): pytest.fail("fresh job details fetched again")
+        def pods(self, node, group, *, borrowed=False): return [], 0
+        def users(self): return [], 0
+        def members(self): return [], 0
+        def quota_roles(self): return [], 0
+        def workloads(self):
+            return [{"WorkloadId": "job", "WorkloadType": "dlc", "WorkspaceId": cfg.workspace_id,
+                     "WorkloadStatus": "Pending", "IsScheduled": False}], 1
+
+    result = collector.run_once(cfg, store, Client(cfg))
+    assert result["complete"]
+    assert {"job:job", "pods:node", "pods-borrowed:node"}.issubset(result["active_sources"])
+
+
 def test_node_pod_views_use_exact_filter_and_independent_pagination(cfg):
     client = PaiClient(cfg)
     calls = []
