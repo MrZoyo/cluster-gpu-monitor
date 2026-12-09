@@ -70,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pai-ranking-week-start", default="monday", help="Synthetic PAI first weekday")
     ap.add_argument("--pai-ranking-reset-time", default="00:00", help="Synthetic PAI weekly rollover HH:MM")
     ap.add_argument("--with-pai", action="store_true", help="加入完全虚构的 PAI 示例（不读取真实 PAI 配置或数据库）")
+    ap.add_argument("--with-slurm", action="store_true", help="加入完全虚构的 Slurm 示例（不连接任何集群或采集源）")
     ap.add_argument(
         "--allow-unmarked-inputs",
         action="store_true",
@@ -196,6 +197,10 @@ def main(argv: list[str] | None = None) -> int:
         for name, payload in fixtures(meta["server_time"], WINDOWS, ranking_timezone=pai_reporting.ranking_timezone,
                 ranking_week_start=pai_reporting.ranking_week_start, ranking_reset_time=pai_reporting.ranking_reset_time).items():
             dump(name, payload)
+    if args.with_slurm:
+        from slurm_demo import fixtures as slurm_fixtures
+        for name, payload in slurm_fixtures(meta["server_time"]).items():
+            dump(name, payload)
     for w in windows:
         dump(f"overview.{w}.json", routes.overview(window=w))
         dump(f"users_ranking.{w}.json", routes.users_ranking(window=w))
@@ -249,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
             shutil.copy2(src, dst)
 
     shim = _SHIM_JS.replace("// OPTIONAL_PAI_ROUTES", _PAI_ROUTES if args.with_pai else "")
+    shim = shim.replace("// OPTIONAL_SLURM_ROUTES", _SLURM_ROUTES if args.with_slurm else "")
     safe_child(out, "js/static-demo.js").write_text(shim, encoding="utf-8")
     index_path = safe_child(out, "index.html")
     idx = index_path.read_text(encoding="utf-8")
@@ -293,6 +299,20 @@ _PAI_ROUTES = '''case "pai/status": return "pai_status.json";
         return /^demo-[a-z0-9-]+$/.test(p.get("workload_id") || "")
           ? `pai_series.${p.get("workload_id")}.json` : null;'''
 
+# Slurm 的地址里带集群名，逐卡曲线按节点打包："文件|节点|卡号"，取出方式见 shim 里的 fetch。
+_SLURM_ROUTES = r'''if (ep === "slurm/status") return "slurm_status.json";
+    const slurm = /^slurm\/(demo-[a-z0-9-]+)\/(overview|series|history|ranking)$/.exec(ep);
+    if (slurm) {
+      const [, cluster, kind] = slurm;
+      const plain = (value) => /^[a-z0-9-]+$/.test(value || "");
+      const job = p.get("job"), node = p.get("node");
+      if (kind === "ranking") return `slurm_ranking.${cluster}.${w === "last_week" ? w : "week"}.json`;
+      if (kind !== "series") return `slurm_${kind}.${cluster}.json`;
+      if (!job && !node) return `slurm_series.${cluster}.json`;
+      if (!plain(node) || (job && !plain(job))) return null;
+      return `slurm_${job ? "job." + cluster + "." + job : "cards." + cluster}.json|${node}|${p.get("index") || ""}`;
+    }'''
+
 # 这段 shim 的职责：把 fetch("/api/...") 改写成读同目录下的静态 JSON。
 # 放在 api.js 之前加载，这样 api.js 里的 getJSON 拿到的是被换过的 fetch。
 _SHIM_JS = r"""// 静态演示模式：拦截 /api/* 请求，改读导出的 JSON 快照。
@@ -308,6 +328,7 @@ _SHIM_JS = r"""// 静态演示模式：拦截 /api/* 请求，改读导出的 JS
     const ep = u.pathname.split("/api/")[1].replace(/\/$/, "");
     const p = u.searchParams;
     const w = p.get("window");
+    // OPTIONAL_SLURM_ROUTES
     switch (ep) {
       // OPTIONAL_PAI_ROUTES
       case "live": return "live.json";
@@ -343,14 +364,16 @@ _SHIM_JS = r"""// 静态演示模式：拦截 /api/* 请求，改读导出的 JS
     const mapped = url ? mapPath(url) : null;
     if (!mapped) return origFetch(input, init);
 
-    const [file, id] = mapped.split("|");
+    const [file, id, index] = mapped.split("|");
     const r = await origFetch(base + "api/" + file, init);
     if (!r.ok) return r;
     const data = await r.json();
-    // series 请求：从包里取出该 id 的点集，还原成后端的 {points: [...]} 形状
-    const body = (id !== undefined)
-      ? { scope: null, id: Number(id), metric: null, window: null, points: data[id] || [] }
-      : data;
+    // series 请求：从包里取出该 id 的点集，还原成后端的 {points: [...]} 形状。
+    // Slurm 逐卡曲线的包按节点索引，取出后可再按卡号筛。
+    const body = id === undefined ? data
+      : file.startsWith("slurm_")
+        ? { ...data, points: (data.points[id] || []).filter((point) => !index || point.index === Number(index)) }
+        : { scope: null, id: Number(id), metric: null, window: null, points: data[id] || [] };
     return new Response(JSON.stringify(body),
       { status: 200, headers: { "Content-Type": "application/json" } });
   };

@@ -96,7 +96,8 @@ def test_generated_demo_is_marked_and_exportable(tmp_path, with_pai):
             "--inventory", str(inventory),
             "--settings", str(REPO_ROOT / "config/settings.example.toml"),
             "--out", str(out),
-            *(["--with-pai", "--pai-ranking-timezone", "Asia/Kolkata", "--pai-ranking-week-start", "friday", "--pai-ranking-reset-time", "08:45"] if with_pai else []),
+            *(["--with-pai", "--pai-ranking-timezone", "Asia/Kolkata", "--pai-ranking-week-start", "friday", "--pai-ranking-reset-time", "08:45",
+               "--with-slurm"] if with_pai else []),
         ],
         cwd=REPO_ROOT,
         text=True,
@@ -128,9 +129,15 @@ def test_generated_demo_is_marked_and_exportable(tmp_path, with_pai):
         assert week["since"] % 3600 == 15 * 60
         assert week["boundary_estimate"] is True
         assert 'case "pai/status"' in (out / "js/static-demo.js").read_text()
+        # Slurm is just as optional and equally fictional.
+        slurm = json.loads((out / "api/slurm_status.json").read_text())
+        assert [cluster["id"] for cluster in slurm["clusters"]] == ["demo-ppu", "demo-nvidia"]
+        assert (out / "api/slurm_cards.demo-ppu.json").is_file()
+        assert '"slurm/status"' in (out / "js/static-demo.js").read_text()
     else:
-        assert not list((out / "api").glob("pai*"))
+        assert not list((out / "api").glob("pai*")) and not list((out / "api").glob("slurm*"))
         assert "pai/" not in (out / "js/static-demo.js").read_text()
+        assert "slurm/" not in (out / "js/static-demo.js").read_text()
     assert (out / "api/live.json").read_text(encoding="utf-8") == '{"ok":true,"status":"alive"}'
     inventory_data = yaml.safe_load(inventory.read_text(encoding="utf-8"))
     assert inventory_data["badge_library"][0]["text"] == {
@@ -202,6 +209,32 @@ def test_generator_needs_no_runtime_settings_in_clean_environment(tmp_path):
     assert result.returncode == 0, result.stderr
     assert not runtime.exists()
     assert demo_database_state(tmp_path / 'demo.db') == 'complete'
+
+
+def test_slurm_demo_covers_grouped_and_plain_clusters_without_runtime_config(monkeypatch):
+    from slurm_demo import fixtures
+    from gpumon.slurm import config
+    monkeypatch.setattr(config, "load_slurm_settings", lambda: pytest.fail("demo must not read runtime Slurm settings"))
+    data = fixtures(1_800_000_000)
+    ppu, nvidia = data["slurm_overview.demo-ppu.json"], data["slurm_overview.demo-nvidia.json"]
+    assert ppu["state"] == nvidia["state"] == "ok"
+    # One cluster groups its nodes and has every optional feature; the other has neither.
+    assert {node["group"] for node in ppu["nodes"] if node["cards"]} == {"rack-a", "rack-b"}
+    assert ppu["cluster"]["group_label_i18n"] == {"zh": "机柜", "en": "Rack"}
+    assert all(node["group"] is None for node in nvidia["nodes"]) and nvidia["cluster"]["group_label"] is None
+    assert ppu["features"] == {"history": True, "ranking": True, "idle": True}
+    assert nvidia["features"] == {"history": False, "ranking": False, "idle": False}
+    assert not any(name.startswith(("slurm_history.demo-nvidia", "slurm_ranking.demo-nvidia")) for name in data)
+    assert ppu["summary"]["allocated_gpus"] == sum(len(job["assigned_cards"]) for job in ppu["jobs"]) == 30
+    assert [job["idle"]["state"] for job in ppu["jobs"] if job["id"] == "1003"] == ["warning"]
+    assert any(card["compute_pct"] is None for node in ppu["nodes"] for card in node["cards"])
+    # The trend covers the six hours the overview asks for; card curves are bundled per node.
+    assert len(data["slurm_series.demo-ppu.json"]["points"]) == 181
+    cards = data["slurm_cards.demo-ppu.json"]["points"]
+    assert set(cards) == {node["name"] for node in ppu["nodes"] if node["cards"]}
+    assert {point["index"] for point in data["slurm_job.demo-ppu.1002.json"]["points"]["demo-ppu-03"]} == {0, 1, 2, 3}
+    assert len(data["slurm_history.demo-ppu.json"]["jobs"]) == 8
+    assert data["slurm_ranking.demo-ppu.last_week.json"]["completed_only"] is True
 
 
 def test_pai_demo_uses_configured_reporting_rule_without_runtime_config(monkeypatch):
