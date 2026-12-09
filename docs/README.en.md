@@ -14,6 +14,7 @@ Current version: [v0.6.7 release notes](RELEASE_0.6.7.md#english) — disk-space
 | --- | --- | --- |
 | Run the project for the first time | [README quick start](../README.en.md#quick-start) | Dependencies, configuration, one collection round, and the Web UI |
 | Enable optional PAI monitoring | [PAI guide](PAI.en.md) | Disabled by default, separate configuration, read-only collection and deployment boundaries |
+| Enable optional Slurm monitoring | [Slurm guide](SLURM.en.md) | Cluster-side API, local snapshots, per-card telemetry, and optional accounting |
 | Add hosts or tune runtime settings | [Configuration reference](CONFIGURATION.en.md) | Inventory, settings, states, badges, retention, and concurrency |
 | Distinguish slow GPU queries from unreachable hosts | [Adaptive probing](ADAPTIVE_PROBING.en.md) | Heartbeats, cooldown, recovery, weights and upgrades |
 | Understand the data model | [Architecture and trade-offs](ARCHITECTURE.en.md) | SSH collection, SQLite, rollups, liveness, GPU hours, and security boundaries |

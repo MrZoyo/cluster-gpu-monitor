@@ -53,7 +53,7 @@ The page, CSV and synthetic demo share that calendar rule; fractional boundary h
 
 ## Modules
 
-Bare-metal monitoring is the base. A platform such as PAI is an optional module next to it, with
+Bare-metal monitoring is the base. A platform such as PAI or Slurm is an optional module next to it, with
 its own configuration, collector process and database. Modules never read each other's data, and
 a failing module does not affect the rest.
 

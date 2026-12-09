@@ -24,8 +24,11 @@ Monitor NVIDIA and AMD GPU servers from one central host over SSH. Cluster GPU M
 long-term utilization, per-user GPU hours, and idle-but-occupied cards in SQLite. Target nodes
 need no agent, scheduler, or root access.
 
-Optionally monitor Alibaba Cloud PAI quotas, nodes, DSW/DLC workloads, and user usage.
-The two resource types keep separate accounting; installations without PAI retain the bare-metal UI and setup.
+Optionally monitor Alibaba Cloud PAI quotas, nodes, DSW/DLC workloads, and user usage, or a Slurm
+cluster's nodes, job queue, and per-card heatmap. Each resource type keeps separate accounting. Both
+modules are disabled by default, and installations without them retain the bare-metal UI and setup.
+The Slurm module needs one extra read-only source service on the cluster side; compute nodes still
+run no resident program.
 
 [Live demo](https://mrzoyo.github.io/cluster-gpu-monitor/) ·
 [Documentation](docs/README.en.md) ·
@@ -66,6 +69,7 @@ fleets, second-level alerts, quotas, or billing.
 - **NVIDIA and AMD:** auto-detect `nvidia-smi`, `amd-smi`, or `rocm-smi`; set `vendor` in the
   inventory for known hosts to skip the extra per-round detection.
 - **Optional PAI monitoring:** read cloud APIs into a separate SQLite snapshot for quotas, GPUs, workload charts, and weekly feature/user audits of occupied GPU time, compute efficiency and borrowing within owned capacity (configurable weekly rollover); disabled by default.
+- **Optional Slurm monitoring:** a read-only service on the cluster side reads Slurm and per-card metrics into a snapshot; pages show the node heatmap, jobs, and queue, with CPU-only jobs in the same list. Compute nodes run no resident program; disabled by default.
 - **Page recovery guidance:** loading failures and incompatible responses show the force-reload shortcut for the operating system.
 - **Small self-hosted stack:** SQLite, FastAPI, vanilla JavaScript, and bundled ECharts; no frontend
   build step.
@@ -115,6 +119,13 @@ Follow the [PAI guide](docs/PAI.en.md) to configure a separate CLI identity, `co
 and collector process. Web reads snapshots without cloud credentials. Ordinary installations
 need no PAI configuration and expose neither PAI navigation nor `/api/pai/*` routes.
 The PAI data in the [live demo](https://mrzoyo.github.io/cluster-gpu-monitor/) is entirely fictional.
+
+## Enable Slurm (optional)
+
+Follow the [Slurm guide](docs/SLURM.en.md) to run the read-only source service on the cluster side,
+then configure `config/slurm.toml` and the Monitor-side pull process. Web reads the local snapshot
+and never queries Slurm on a page refresh. Ordinary installations need no Slurm configuration and
+expose neither Slurm navigation nor `/api/slurm/*` routes.
 
 ## Two deployment paths
 
@@ -194,6 +205,7 @@ and rollback.
 | --- | --- | --- |
 | Choose a guide | [Documentation index](docs/README.en.md) | [文档目录](docs/README.md) |
 | Use PAI monitoring | [PAI guide](docs/PAI.en.md) | [PAI 指南](docs/PAI.md) |
+| Use Slurm monitoring | [Slurm guide](docs/SLURM.en.md) | [Slurm 指南](docs/SLURM.md) |
 | Read about this release | [Release notes](docs/RELEASE_0.6.7.md#english) | [v0.6.7 发布说明](docs/RELEASE_0.6.7.md) |
 | Configure hosts and runtime | [Configuration reference](docs/CONFIGURATION.en.md) | [配置参考](docs/CONFIGURATION.md) |
 | Understand collection and metrics | [Architecture and trade-offs](docs/ARCHITECTURE.en.md) | [架构与设计取舍](docs/ARCHITECTURE.md) |
@@ -207,6 +219,11 @@ and rollback.
   Identities and usage are not merged, and observed GPU hours are not billing records.
 - The NVIDIA path runs in production. The AMD parser has synthetic fixtures but still needs
   validation on real AMD hardware.
+- The Slurm module targets Slurm 26.05 and reads per-card metrics from NVIDIA and PPU cards. Node,
+  partition and accounting parsing has been checked against output from one real Slurm 26.05
+  cluster. Per-card attribution of running jobs and card telemetry are tested against constructed
+  samples only, and the module has not yet been verified end to end on a real cluster. Jobs are
+  attributed by Slurm username and are not merged with bare-metal or PAI usage.
 - SQLite suits small and medium self-managed fleets, not thousand-node high-frequency telemetry.
 - The project has no built-in login, authorization system, or alerting engine. Network controls and
   the reverse proxy provide access control.

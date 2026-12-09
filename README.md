@@ -23,8 +23,9 @@
 用一台中心机，通过 SSH 采集多台 NVIDIA / AMD GPU 服务器，把长期利用率、用户 GPU·小时和
 空占情况存进 SQLite。目标节点无需安装 agent，也不要求 Slurm、Kubernetes 或 root 权限。
 
-也可启用阿里云 PAI 监控，查看配额、节点、DSW/DLC 任务和用户用量。两类资源分别统计，
-不使用 PAI 时保留原有裸金属页面与安装流程。
+也可启用阿里云 PAI 监控，查看配额、节点、DSW/DLC 任务和用户用量；或启用 Slurm 监控，查看节点、
+作业队列和逐卡热图。各类资源分别统计。两个模块默认关闭，不启用时保留原有裸金属页面与安装流程。
+Slurm 模块需要在集群侧另外运行一个只读采集服务，计算节点仍不部署常驻程序。
 
 [在线演示](https://mrzoyo.github.io/cluster-gpu-monitor/) ·
 [文档目录](docs/README.md) ·
@@ -60,6 +61,7 @@ v0.6.7 加固本地备份：写入前检查磁盘空间，并清理自己的临�
 - **NVIDIA 与 AMD**：支持自动探测 `nvidia-smi`、`amd-smi` 或 `rocm-smi`；已知厂商时可在
   inventory 填写 `vendor`，跳过首次额外探测。
 - **可选 PAI 监控**：只读云 API，经独立 SQLite 快照展示配额、物理卡、任务曲线与 Feature / 用户周排行，区分占用 GPU 时间、计算效率及池内借用（周界可配置）；默认关闭。
+- **可选 Slurm 监控**：集群侧的只读服务读取 Slurm 和逐卡指标并生成快照，页面展示节点热图、作业与队列，CPU-only 作业同列；计算节点不部署常驻程序，默认关闭。
 - **页面异常提示**：加载失败或前后端不兼容时，提示按操作系统使用强制刷新快捷键。
 - **轻量自托管**：SQLite、FastAPI、原生 JavaScript 和本地 ECharts，无前端构建步骤。
 
@@ -105,6 +107,12 @@ ssh -N -L 8848:127.0.0.1:8848 <monitor-host>
 按 [PAI 指南](docs/PAI.md)准备独立 CLI 身份、`config/pai.toml` 和采集进程。Web 只读快照，
 不持有云凭证。普通安装不创建该配置，也不会注册 `/api/pai/*` 或显示 PAI 入口。
 [在线演示](https://mrzoyo.github.io/cluster-gpu-monitor/)中的 PAI 数据完全虚构。
+
+## 启用 Slurm（可选）
+
+按 [Slurm 指南](docs/SLURM.md)在集群侧运行只读采集服务，再准备 `config/slurm.toml` 和 Monitor 侧
+拉取进程。Web 只读本地快照，刷新页面不会查询 Slurm。普通安装不创建该配置，也不会注册
+`/api/slurm/*` 或显示 Slurm 入口。
 
 ## 两种部署方式
 
@@ -177,6 +185,7 @@ HTTPS 反向代理之后；仓库同时提供原生 systemd/Caddy 部署和 Dock
 | --- | --- | --- |
 | 选择文档 | [文档目录](docs/README.md) | [Documentation index](docs/README.en.md) |
 | 使用 PAI 监控 | [PAI 指南](docs/PAI.md) | [PAI guide](docs/PAI.en.md) |
+| 使用 Slurm 监控 | [Slurm 指南](docs/SLURM.md) | [Slurm guide](docs/SLURM.en.md) |
 | 了解本版变更 | [v0.6.7 发布说明](docs/RELEASE_0.6.7.md) | [Release notes](docs/RELEASE_0.6.7.md#english) |
 | 配置机器与运行参数 | [配置参考](docs/CONFIGURATION.md) | [Configuration reference](docs/CONFIGURATION.en.md) |
 | 理解采集、存储与指标 | [架构与设计取舍](docs/ARCHITECTURE.md) | [Architecture and trade-offs](docs/ARCHITECTURE.en.md) |
@@ -188,6 +197,8 @@ HTTPS 反向代理之后；仓库同时提供原生 systemd/Caddy 部署和 Dock
 
 - 裸金属按远端操作系统用户名归属；PAI 按 RAM Owner / 提交者归属。两边不合并身份或用量，观测 GPU·小时不作为账单。
 - NVIDIA 路径长期运行；AMD 解析器有构造样本测试，但尚未在真实 AMD 硬件上闭环验证。
+- Slurm 模块面向 Slurm 26.05，逐卡指标支持 NVIDIA 和 PPU。节点、分区和记账的解析已用一个真实 Slurm 26.05 集群的输出核对；运行中作业的逐卡归属和卡指标采集目前只有构造样本测试，整套流程尚未在真实集群上闭环验证。
+  作业按 Slurm 用户名归属，不与裸金属或 PAI 合并。
 - SQLite 适合小到中等规模的自管集群，不面向上千节点高频遥测。
 - 项目没有内置登录、权限系统和告警引擎；访问控制由网络和反向代理负责。
 

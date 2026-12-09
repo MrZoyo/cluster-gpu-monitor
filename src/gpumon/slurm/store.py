@@ -1,0 +1,215 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from .accounting import TERMINAL_STATES
+from .config import ClusterSettings, SlurmSettings
+from .idle import update_idle
+from .model import Snapshot
+from .view import has_state, placements, source_age, summarize
+
+ACCOUNTING_RETENTION_S = 32 * 86400
+MAX_SERIES_ROWS = 20_000
+MAX_RANKING_ROWS = 50_000
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS snapshots (
+    cluster TEXT PRIMARY KEY, ts INTEGER NOT NULL, payload TEXT NOT NULL,
+    idle TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fetch_status (
+    cluster TEXT PRIMARY KEY, failed INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trend (
+    cluster TEXT NOT NULL, ts INTEGER NOT NULL, total_gpus INTEGER, allocated_gpus INTEGER,
+    total_cpus INTEGER, allocated_cpus INTEGER, running INTEGER, pending INTEGER,
+    PRIMARY KEY (cluster, ts)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS card_metrics (
+    cluster TEXT NOT NULL, node TEXT NOT NULL, card_index INTEGER NOT NULL, ts INTEGER NOT NULL,
+    job TEXT, job_start INTEGER, compute_pct REAL, memory_used_mib REAL, memory_total_mib REAL,
+    PRIMARY KEY (cluster, node, card_index, ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS slurm_metrics_node ON card_metrics(cluster, node, ts);
+CREATE INDEX IF NOT EXISTS slurm_metrics_job_node ON card_metrics(cluster, job, job_start, node, ts) WHERE job IS NOT NULL;
+CREATE INDEX IF NOT EXISTS slurm_metrics_job ON card_metrics(cluster, job, job_start, ts) WHERE job IS NOT NULL;
+CREATE INDEX IF NOT EXISTS slurm_metrics_age ON card_metrics(cluster, ts);
+CREATE TABLE IF NOT EXISTS finished (
+    cluster TEXT NOT NULL, allocation_id TEXT NOT NULL, ended_at INTEGER NOT NULL,
+    payload TEXT NOT NULL, terminal INTEGER NOT NULL, conflict INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (cluster, allocation_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS slurm_finished_end ON finished(cluster, ended_at);
+CREATE INDEX IF NOT EXISTS slurm_finished_terminal ON finished(cluster, ended_at) WHERE terminal=1 AND conflict=0;
+"""
+
+
+class SlurmStore:
+    def __init__(self, path: Path, *, query_timeout_s: float = 2):
+        self.path = path
+        self.query_timeout_s = query_timeout_s
+
+    @contextmanager
+    def reader(self):
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            deadline = time.monotonic() + self.query_timeout_s
+            db.set_progress_handler(lambda: time.monotonic() > deadline, 1_000)
+            db.execute("BEGIN")
+            yield db
+
+    @contextmanager
+    def writer(self):
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def init(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+
+    def mark_failure(self, cluster: str):
+        with self.writer() as db:
+            db.execute("INSERT OR REPLACE INTO fetch_status VALUES (?, 1)", (cluster,))
+
+    def ingest(self, snapshot: Snapshot, cluster: ClusterSettings, settings: SlurmSettings):
+        ts = snapshot.collected_at
+        with self.writer() as db:
+            prev = db.execute("SELECT ts, idle FROM snapshots WHERE cluster=?", (cluster.id,)).fetchone()
+            if prev and ts <= prev[0]:
+                if ts == prev[0]:
+                    db.execute("INSERT OR REPLACE INTO fetch_status VALUES (?, 0)", (cluster.id,))
+                return
+            placements_now = (
+                placements(snapshot) if source_age(snapshot, "jobs", ts, settings.stale_after_s) else {}
+            )
+            metrics, cards = _metrics(snapshot, placements_now, settings.stale_after_s)
+            idle = {}
+            if cluster.idle_enabled:
+                previous = json.loads(prev[1]) if prev else {}
+                idle = _idle(snapshot, placements_now, cards, previous, prev[0] if prev else 0, settings)
+            data = snapshot.model_dump_json(exclude={"finished"})
+            db.execute("INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?)",
+                       (cluster.id, ts, data, json.dumps(idle, separators=(",", ":"))))
+            db.execute("INSERT OR REPLACE INTO fetch_status VALUES (?, 0)", (cluster.id,))
+            trend = summarize(snapshot, ts, settings.stale_after_s)
+            db.execute("INSERT INTO trend VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (cluster.id, ts, trend["total_gpus"], trend["allocated_gpus"],
+                        trend["total_cpus"], trend["allocated_cpus"], trend["running"], trend["pending"]))
+            db.executemany("INSERT OR IGNORE INTO card_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", metrics)
+            if (cluster.history_enabled or cluster.ranking_enabled) and source_age(
+                    snapshot, "accounting", ts, settings.stale_after_s):
+                db.executemany("""
+                    INSERT INTO finished(cluster, allocation_id, ended_at, payload, terminal) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(cluster, allocation_id) DO UPDATE SET
+                        conflict = (finished.conflict OR finished.payload <> excluded.payload)
+                    """, ((cluster.id, job.allocation_id, job.ended_at, job.model_dump_json(), job.state in TERMINAL_STATES)
+                          for job in snapshot.finished if ts - ACCOUNTING_RETENTION_S <= job.ended_at <= ts + 30))
+            cutoff = ts - settings.retention_hours * 3600
+            db.execute("DELETE FROM trend WHERE cluster=? AND ts<?", (cluster.id, cutoff))
+            db.execute("DELETE FROM card_metrics WHERE cluster=? AND ts<?", (cluster.id, cutoff))
+            db.execute("DELETE FROM finished WHERE cluster=? AND ended_at<?",
+                       (cluster.id, ts - ACCOUNTING_RETENTION_S))
+
+    def latest(self, cluster: str) -> tuple[Snapshot | None, bool, dict]:
+        if not self.path.is_file():
+            return None, False, {}
+        with self.reader() as db:
+            status = db.execute("SELECT failed FROM fetch_status WHERE cluster=?", (cluster,)).fetchone()
+            row = db.execute("SELECT payload, idle FROM snapshots WHERE cluster=?", (cluster,)).fetchone()
+        return (Snapshot.model_validate_json(row["payload"]) if row else None,
+                bool(status and status["failed"]), json.loads(row["idle"]) if row else {})
+
+    def series(self, cluster: str, since: int, *, node: str | None = None,
+               index: int | None = None, job: str | None = None, job_start: int | None = None) -> dict:
+        if not self.path.is_file():
+            return {"points": [], "truncated": False}
+        with self.reader() as db:
+            if node is None and job is None:
+                rows = db.execute("SELECT ts, total_gpus, allocated_gpus, total_cpus, allocated_cpus, "
+                                  "running, pending FROM trend WHERE cluster=? AND ts>=? ORDER BY ts",
+                                  (cluster, since)).fetchall()
+            else:
+                where = ["cluster=?", "ts>=?"]
+                args = [cluster, since]
+                for field, value in (("job", job), ("job_start", job_start), ("node", node), ("card_index", index)):
+                    if value is not None:
+                        where.append(f"{field}=?")
+                        args.append(value)
+                rows = db.execute(
+                    "SELECT ts, node, card_index AS 'index', compute_pct, memory_used_mib, memory_total_mib "
+                    "FROM card_metrics WHERE " + " AND ".join(where)
+                    + " ORDER BY ts DESC, node, card_index LIMIT ?", (*args, MAX_SERIES_ROWS + 1)
+                ).fetchall()
+                rows = list(reversed(rows))
+        return {"points": [dict(row) for row in rows[-MAX_SERIES_ROWS:]], "truncated": len(rows) > MAX_SERIES_ROWS}
+
+    def finished(self, cluster: str, since: int, limit: int, *, until: int,
+                 terminal_only: bool = False) -> list:
+        if not self.path.is_file():
+            return []
+        with self.reader() as db:
+            # Include allocations ending after the ranking window, then clip explicitly.
+            where = "cluster=? AND ended_at>? AND ended_at<=?"
+            if terminal_only:
+                where += " AND terminal=1 AND conflict=0"
+            rows = db.execute("SELECT payload, conflict FROM finished WHERE " + where
+                              + " ORDER BY ended_at DESC, allocation_id LIMIT ?",
+                              (cluster, since, until, limit)).fetchall()
+        return [(json.loads(row["payload"]), bool(row["conflict"])) for row in rows]
+
+
+def _metrics(snapshot, placements_now, max_age):
+    rows = []
+    cards = {}
+    for node in snapshot.nodes:
+        for card in node.cards:
+            ts = card.sampled_at
+            if ts is None or not -30 <= snapshot.collected_at - ts <= max_age:
+                continue
+            values = (card.compute_pct, card.memory_used_mib, card.memory_total_mib)
+            if all(value is None for value in values):
+                continue
+            cards[node.name, card.index] = card
+            job = placements_now.get((node.name, card.index))
+            if job and (job.started_at is None or ts < job.started_at):
+                job = None
+            rows.append((snapshot.cluster_id, node.name, card.index, ts, job.id if job else None,
+                         job.started_at if job else None, *values))
+    return rows, cards
+
+
+def _idle(snapshot, placements_now, cards, previous, prev_ts, settings):
+    jobs = snapshot.sources.get("jobs")
+    all_jobs = snapshot.jobs_complete and jobs is not None and jobs.state == "ok"
+    interval = settings.poll_interval_s
+    # A missing queue response is an observation gap, not evidence that an allocation ended.
+    result = {} if all_jobs else {
+        job_id: {**update_idle(status, started_at=status["_started_at"], ts=snapshot.collected_at,
+                               observed=None, max_gap_s=2 * interval), "_seen_at": status["_seen_at"]}
+        for job_id, status in previous.items()
+        if snapshot.collected_at - status["_seen_at"] <= settings.stale_after_s
+    }
+    for job in snapshot.jobs:
+        if not has_state(job, "RUNNING") or not job.allocated_gpus:
+            continue
+        mapped = [cards.get((card.node, card.index)) for card in job.assigned_cards
+                  if (owner := placements_now.get((card.node, card.index))) and owner.id == job.id]
+        observed = None
+        if all_jobs and len(mapped) == job.allocated_gpus and len(mapped) == len(job.assigned_cards) and all(
+                card is not None and card.sampled_at > prev_ts
+                and job.started_at is not None and card.sampled_at >= job.started_at
+                and card.compute_pct is not None and card.memory_used_mib is not None
+                for card in mapped):
+            observed = any(card.compute_pct > 0 or card.memory_used_mib > 0 for card in mapped)
+        result[job.id] = update_idle(previous.get(job.id), started_at=job.started_at,
+                                     ts=snapshot.collected_at, observed=observed, max_gap_s=2 * interval)
+        result[job.id]["_seen_at"] = snapshot.collected_at
+    return result

@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+from collections import Counter
+
+from .config import ClusterSettings
+from .model import Job, Snapshot
+
+# These are allocation lifecycle states. Suspended and completing jobs may still hold cards.
+ALLOCATED_STATES = {"RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED", "STOPPED"}
+
+
+def has_state(job: Job, state: str) -> bool:
+    return state in job.state.upper().replace("+", ",").split(",")
+
+
+def placements(snapshot: Snapshot) -> dict[tuple[str, int], Job]:
+    """Keep only unambiguous placement supplied by the controller source."""
+    jobs = [job for job in snapshot.jobs if any(has_state(job, state) for state in ALLOCATED_STATES)]
+    candidates = [(card.node, card.index, job) for job in jobs for card in job.assigned_cards
+                  if card.node in job.nodes]
+    counts = Counter((node, index) for node, index, _ in candidates)
+    return {(node, index): job for node, index, job in candidates if counts[node, index] == 1}
+
+
+def source_age(snapshot: Snapshot, key: str, now: int, max_age: int) -> bool:
+    source = snapshot.sources.get(key)
+    return (source is not None and source.state in {"ok", "partial"}
+            and source.at is not None and -30 <= now - source.at <= max_age)
+
+
+def summarize(snapshot: Snapshot, now: int, max_age: int) -> dict:
+    def total(field):
+        counts = [getattr(node, field) for node in snapshot.nodes]
+        return sum(counts) if nodes_fresh and all(count is not None for count in counts) else None
+
+    nodes_fresh = source_age(snapshot, "nodes", now, max_age)
+    nodes_complete = nodes_fresh and snapshot.sources["nodes"].state == "ok"
+    jobs_complete = (snapshot.jobs_complete and source_age(snapshot, "jobs", now, max_age)
+                     and snapshot.sources["jobs"].state == "ok")
+    samples = [card.compute_pct for node in snapshot.nodes for card in node.cards
+               if card.compute_pct is not None and card.sampled_at is not None
+               and -30 <= now - card.sampled_at <= max_age]
+    return {
+        "nodes": len(snapshot.nodes) if nodes_complete else None,
+        "total_gpus": total("total_gpus") if nodes_complete else None,
+        "allocated_gpus": total("allocated_gpus") if nodes_complete else None,
+        "total_cpus": total("total_cpus") if nodes_complete else None,
+        "allocated_cpus": total("allocated_cpus") if nodes_complete else None,
+        "running": sum(has_state(job, "RUNNING") for job in snapshot.jobs) if jobs_complete else None,
+        "pending": sum(has_state(job, "PENDING") for job in snapshot.jobs) if jobs_complete else None,
+        "compute_pct": round(sum(samples) / len(samples), 2) if samples else None,
+        "compute_sampled": len(samples),
+    }
+
+
+def cluster_info(cluster: ClusterSettings) -> dict:
+    # Like other configurable text, send a plain fallback and the full translations.
+    label = cluster.group_label
+    return {
+        "id": cluster.id, "name": cluster.name,
+        "group_label": next(iter(label.values())) if isinstance(label, dict) else label,
+        "group_label_i18n": label if isinstance(label, dict) else None,
+    }
+
+
+def overview(cluster: ClusterSettings, snapshot: Snapshot | None, failed: bool,
+             idle: dict, now: int, max_age: int) -> dict:
+    view = {
+        "enabled": True,
+        "state": "error" if failed else "waiting",
+        "cluster": cluster_info(cluster),
+        "features": {"history": cluster.history_enabled, "ranking": cluster.ranking_enabled,
+                     "idle": cluster.idle_enabled},
+    }
+    if snapshot is None:
+        return view
+
+    data = snapshot.model_dump(exclude={"version", "cluster_id", "finished"})
+    sources = data["sources"]
+    for key, source in sources.items():
+        if source["state"] in {"ok", "partial"} and not source_age(snapshot, key, now, max_age):
+            source["state"] = "stale"
+    if not (cluster.history_enabled or cluster.ranking_enabled):
+        sources.pop("accounting", None)
+    alloc = placements(snapshot) if source_age(snapshot, "jobs", now, max_age) else {}
+    for node in data["nodes"]:
+        for card in node["cards"]:
+            card.pop("uuid", None)
+            sampled_at = card["sampled_at"]
+            if not (sampled_at and -30 <= now - sampled_at <= max_age):
+                card.update(compute_pct=None, memory_used_mib=None, memory_total_mib=None)
+    for job in data["jobs"]:
+        job["assigned_cards"] = [
+            card for card in job["assigned_cards"]
+            if (owner := alloc.get((card["node"], card["index"]))) and owner.id == job["id"]
+        ]
+        if cluster.idle_enabled and (status := idle.get(job["id"])):
+            job["idle"] = {key: status.get(key) for key in ("state", "seconds")}
+    if not (-30 <= now - snapshot.collected_at <= max_age):
+        state = "stale"
+    elif failed:
+        state = "partial"
+    elif any(s["state"] in {"error", "partial", "stale"} for s in sources.values()):
+        state = "partial"
+    else:
+        state = "ok"
+    if state == "stale" or failed or sources.get("telemetry", {}).get("state") in {"error", "stale"}:
+        for job in data["jobs"]:
+            if "idle" in job:
+                job["idle"] = {"state": "unknown", "seconds": None}
+    view.update(data, state=state, summary=summarize(snapshot, now, max_age))
+    view["jobs_complete"] = bool(snapshot.jobs_complete and sources.get("jobs", {}).get("state") == "ok")
+    return view

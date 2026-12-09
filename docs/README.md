@@ -13,6 +13,7 @@ README 负责说明项目是否适合你，并提供最短可运行路径。这�
 | --- | --- | --- |
 | 第一次运行项目 | [README 快速开始](../README.md#快速开始) | 安装依赖、准备配置、试采一轮、打开网页 |
 | 启用可选 PAI 监控 | [PAI 指南](PAI.md) | 默认关闭、独立配置、只读采集和部署边界 |
+| 启用可选 Slurm 监控 | [Slurm 指南](SLURM.md) | 控制侧 API、本地快照、逐卡遥测和可选记账 |
 | 添加机器或调整运行参数 | [配置参考](CONFIGURATION.md) | inventory、settings、状态、标签、保留期与并发 |
 | 区分 GPU 查询慢与主机离线 | [采集保护](ADAPTIVE_PROBING.md) | 心跳、降频、恢复、统计权重与升级 |
 | 理解数据口径 | [架构与设计取舍](ARCHITECTURE.md) | SSH 采集、SQLite、聚合、在线状态、GPU·小时与安全边界 |

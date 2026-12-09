@@ -15,6 +15,8 @@ data/*.db.lock
 config/settings.toml
 config/inventory.yaml
 config/pai.toml
+config/slurm.toml
+config/slurm-source.toml
 
 # 部署过程中产生的真实值（IP/域名/口令 hash）
 deploy/DEPLOYMENT-local.md

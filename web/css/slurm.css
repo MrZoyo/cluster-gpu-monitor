@@ -1,0 +1,106 @@
+/* Slurm shares the dashboard's cards, tables, tabs and queue styles. */
+.slurm-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 4px 2px 10px;
+}
+.slurm-header h1 {
+  margin: 0;
+  font-size: clamp(24px, 3vw, 32px);
+  font-weight: 750;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+.slurm-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.slurm-header time, .slurm-source-age { color: var(--muted); font-size: 12px; }
+.slurm-select, .slurm-pagination button {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 33px;
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-low);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}
+.slurm-select:focus-visible, .slurm-pagination button:focus-visible, .slurm-scope a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.slurm-kpis { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+/* 数值字号随格子宽度和最长数值收缩（等宽字约 0.6em 一个字符），行高固定，各格高度一致。 */
+.slurm-kpis .kpi { container-type: inline-size; }
+.slurm-kpis .kpi .v { overflow-wrap: anywhere; line-height: 29px; font-size: clamp(15px, calc(160cqi / var(--slurm-kpi-chars, 6)), 26px); }
+.slurm-kpis .kpi[tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.slurm-scope .slurm-panel { min-width: 0; }
+.slurm-panel h3 { overflow-wrap: anywhere; }
+.slurm-panel .slurm-note { margin: 0; }
+.slurm-panel .pai-table-scroll + .slurm-note, .slurm-ranking + .slurm-note { margin-top: 8px; }
+.slurm-note { color: var(--muted); }
+.slurm-node-group + .slurm-node-group { margin-top: 16px; }
+.slurm-node-group h4 { margin: 0 0 8px; font-size: 13px; overflow-wrap: anywhere; }
+.slurm-scope .pai-node-tile-head > .pai-chip {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slurm-node-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.slurm-node-count {
+  margin-left: auto;
+  flex: none;
+  white-space: nowrap;
+  color: var(--muted);
+  font: 11px var(--mono);
+}
+.slurm-cell { color: var(--ink); }
+.slurm-cell::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: var(--slurm-memory, 0%);
+  height: 3px;
+  background: var(--mem);
+}
+.slurm-compute-key { background: linear-gradient(130deg, #5c8a00 30%, #ef9100 57%, #e52020 88%); }
+.slurm-queue .pai-queue-list { list-style: none; padding: 0; margin: 10px 0 0; }
+.slurm-queue .pai-queue-item { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+.slurm-queue .pai-queue-item a { font-weight: 650; }
+.slurm-queue .slurm-note, .slurm-queue-link { margin: 10px 0 0; }
+.slurm-queue-link { display: inline-block; font-size: 12px; }
+.slurm-muted { color: var(--muted); }
+.slurm-table, .slurm-meta, .slurm-queue { overflow-wrap: anywhere; }
+.slurm-meta dd .pai-chip + span { margin-left: 8px; }
+.slurm-pagination { display: flex; gap: 10px; align-items: center; justify-content: flex-end; margin-top: 10px; color: var(--muted); font-size: 12px; }
+.slurm-pagination button:not(:disabled) { cursor: pointer; }
+.slurm-pagination button:disabled { opacity: .55; }
+.slurm-history-plot, .slurm-ranking { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 14px; }
+.slurm-plot { min-width: 0; width: 100%; height: 220px; }
+.slurm-history-plot > .slurm-note { grid-column: 1 / -1; }
+.home-card.slurm-home-card { --home-c: var(--sig-ink); }
+.home-card.slurm-home-card h2 { min-width: 0; overflow-wrap: anywhere; }
+.slurm-home-card .mini-metric b { overflow-wrap: anywhere; }
+/* 卡片够宽时各集群并排，否则上下排列。 */
+.slurm-home-clusters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 18px 28px; }
+/* 一个集群占满整行时，指标和色带左右并排。 */
+.slurm-home-cluster { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 10px 28px; align-items: center; min-width: 0; }
+.slurm-home-strip { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.slurm-home-cluster-head { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.slurm-home-cluster-head a { margin-right: auto; min-width: 0; font-weight: 650; overflow-wrap: anywhere; }
+.slurm-home-cluster-head small { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 1180px) {
+  .slurm-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .slurm-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .slurm-filters { width: 100%; }
+  .slurm-filters input { flex-basis: 100%; }
+  .slurm-filters select { flex: 1 1 7rem; }
+}

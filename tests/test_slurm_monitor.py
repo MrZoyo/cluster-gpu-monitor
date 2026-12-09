@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from gpumon.api import query_control
+from gpumon.api.app import create_app
+from gpumon.models import Settings
+from gpumon.slurm import api as slurm
+from gpumon.slurm.collector import collect_once
+from gpumon.slurm.config import ClusterSettings, SlurmSettings
+from gpumon.slurm.model import Snapshot
+from gpumon.slurm.store import SlurmStore
+
+
+def example_snapshot(ts: int, cluster_id="pilot", *, compute=42, jobs_complete=True):
+    states = {name: {"state": "ok", "at": ts} for name in ("jobs", "nodes", "partitions", "telemetry", "accounting")}
+    return {
+        "version": 1, "cluster_id": cluster_id, "collected_at": ts, "sources": states,
+        "jobs_complete": jobs_complete,
+        "nodes": [
+            {"name": "worker-01", "state": "MIXED", "group": "group-a", "partitions": ["accelerator", "pilot"],
+             "total_gpus": 2, "allocated_gpus": 1, "total_cpus": 64, "allocated_cpus": 8,
+             "cards": [{"index": 0, "sampled_at": ts, "compute_pct": compute,
+                        "memory_used_mib": 0, "memory_total_mib": 144000, "uuid": "private-device"}]},
+            {"name": "cpu-01", "state": "MIXED", "partitions": ["cpu"],
+             "total_gpus": 0, "allocated_gpus": 0, "total_cpus": 32, "allocated_cpus": 8},
+        ],
+        "jobs": [
+            {"id": "30_0", "name": "train", "user": "example-user", "state": "RUNNING",
+             "requested_gpus": 1, "allocated_gpus": 1, "nodes": ["worker-01"], "started_at": ts - 600,
+             "assigned_cards": [{"node": "worker-01", "index": 0}]},
+            {"id": "31", "name": "prepare", "state": "RUNNING", "account": "data",
+             "requested_gpus": 0, "allocated_gpus": 0, "allocated_cpus": 8, "nodes": ["cpu-01"]},
+            {"id": "32", "name": "queued", "state": "PENDING", "requested_gpus": 1, "reason": "Resources"},
+        ],
+        "partitions": [
+            {"name": "accelerator", "nodes": ["worker-01"]}, {"name": "pilot", "nodes": ["worker-01"]},
+            {"name": "cpu", "nodes": ["cpu-01"]},
+        ],
+    }
+
+
+@pytest.fixture
+def local(tmp_path, monkeypatch):
+    cfg = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[
+        ClusterSettings(id="pilot", name="Pilot", replay_file=tmp_path / "sample.json"),
+        ClusterSettings(id="other", name="Other", replay_file=tmp_path / "other.json"),
+    ])
+    settings = Settings()
+    monkeypatch.setattr(slurm, "load_slurm_settings", lambda: cfg)
+    monkeypatch.setattr(slurm, "load_settings", lambda: settings)
+    monkeypatch.setattr(query_control, "load_settings", lambda: settings)
+    monkeypatch.setattr(slurm, "mask_username", lambda name: "masked" if name else name)
+    store = SlurmStore(cfg.db_path)
+    return cfg, store, TestClient(create_app())
+
+
+def test_monitor_module_disabled_by_default(monkeypatch, tmp_path):
+    monkeypatch.setenv("GPUMON_SLURM_CONFIG", str(tmp_path / "missing.toml"))
+    assert TestClient(create_app()).get("/api/slurm/status").status_code == 404
+
+
+def test_ingest_and_web_read_one_cluster(local):
+    cfg, store, client = local
+    assert client.get("/api/slurm/status").json()["clusters"] == [
+        {"id": "pilot", "name": "Pilot"}, {"id": "other", "name": "Other"},
+    ]
+    assert client.get("/api/slurm/pilot/overview").json()["state"] == "waiting"
+    store.init()
+    ts = int(time.time())
+    cfg.clusters[0].replay_file.write_text(json.dumps(example_snapshot(ts)))
+    cfg.clusters[1].replay_file.write_text(json.dumps(example_snapshot(ts, "other", compute=7)))
+    assert collect_once(store, cfg)
+    assert collect_once(store, cfg)
+    response = client.get("/api/slurm/pilot/overview")
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    overview = response.json()
+    assert overview["state"] == "ok" and overview["summary"]["total_gpus"] == 2
+    assert overview["summary"]["total_cpus"] == 96
+    assert overview["summary"]["running"] == 2 and overview["summary"]["pending"] == 1
+    assert overview["jobs"][0]["user"] == "masked"
+    assert overview["jobs"][1]["allocated_gpus"] == 0 and overview["jobs"][1]["allocated_cpus"] == 8
+    assert "uuid" not in overview["nodes"][0]["cards"][0]
+    assert overview["summary"]["compute_sampled"] == 1
+    assert client.get("/api/slurm/other/overview").json()["summary"]["compute_pct"] == 7
+    assert client.get("/api/slurm/missing/overview").status_code == 404
+
+    job = client.get("/api/slurm/pilot/series?job=30_0&node=worker-01").json()
+    assert job["points"] == [{"ts": ts, "node": "worker-01", "index": 0, "compute_pct": 42,
+                              "memory_used_mib": 0, "memory_total_mib": 144000}]
+    assert len(client.get("/api/slurm/pilot/series").json()["points"]) == 1
+    assert client.get("/api/slurm/pilot/series?index=0").status_code == 422
+    assert client.get("/api/slurm/pilot/history").status_code == 404
+    assert client.get("/api/slurm/pilot/ranking").status_code == 404
+    assert client.post("/api/slurm/pilot/overview").status_code == 405
+    with store.reader() as db, pytest.raises(sqlite3.OperationalError, match="readonly"):
+        db.execute("DELETE FROM snapshots")
+
+
+def test_group_label_is_optional_and_can_be_translated(local):
+    cfg, _, client = local
+    assert client.get("/api/slurm/pilot/overview").json()["cluster"] == {
+        "id": "pilot", "name": "Pilot", "group_label": None, "group_label_i18n": None,
+    }
+    cfg.clusters[0].group_label = "Rack"
+    cfg.clusters[1].group_label = {"zh": "机柜", "en": "Rack"}
+    assert client.get("/api/slurm/pilot/overview").json()["cluster"]["group_label"] == "Rack"
+    other = client.get("/api/slurm/other/overview").json()["cluster"]
+    assert other["group_label"] == "机柜" and other["group_label_i18n"] == {"zh": "机柜", "en": "Rack"}
+    for invalid in ("", {}, {"zh": ""}):
+        with pytest.raises(ValueError):
+            ClusterSettings(id="pilot", name="Pilot", replay_file="sample.json", group_label=invalid)
+
+
+def test_unknown_jobs_and_stale_hardware_are_not_zero(local):
+    cfg, store, client = local
+    ts = int(time.time())
+    data = example_snapshot(ts, jobs_complete=False)
+    data["nodes"][0]["cards"][0]["sampled_at"] = ts - cfg.stale_after_s - 1
+    store.init()
+    store.ingest(Snapshot.model_validate(data), cfg.clusters[0], cfg)
+    result = client.get("/api/slurm/pilot/overview").json()
+    assert result["jobs_complete"] is False
+    assert result["summary"]["running"] is None
+    assert result["summary"]["compute_pct"] is None
+    assert result["nodes"][0]["cards"][0]["memory_used_mib"] is None
+    assert result["nodes"][0]["allocated_gpus"] == 1
+    store.mark_failure("pilot")
+    assert client.get("/api/slurm/pilot/overview").json()["state"] == "partial"
+
+
+def test_conflicting_card_assignments_are_hidden_and_cannot_trigger_alert(local):
+    cfg, store, client = local
+    cluster = cfg.clusters[0]
+    cluster.idle_enabled = True
+    ts = int(time.time())
+    data = example_snapshot(ts, compute=0)
+    data["jobs"].append({**data["jobs"][0], "id": "30_1"})
+    store.init()
+    store.ingest(Snapshot.model_validate(data), cluster, cfg)
+    result = client.get("/api/slurm/pilot/overview").json()
+    assert result["jobs"][0]["assigned_cards"] == []
+    assert result["jobs"][0]["idle"] == {"state": "unknown", "seconds": None}
+    assert client.get("/api/slurm/pilot/series?job=30_0").json()["points"] == []
+
+
+def test_accounting_is_separate_and_retains_cpu_jobs(local):
+    cfg, store, client = local
+    cluster = cfg.clusters[0]
+    cluster.history_enabled = cluster.ranking_enabled = True
+    assert client.get("/api/slurm/pilot/history").json()["state"] == "waiting"
+    ts = int(time.time())
+    data = example_snapshot(ts)
+    data["finished"] = [
+        {"id": "20", "allocation_id": "closed-cpu", "state": "COMPLETED", "started_at": ts - 250,
+         "ended_at": ts - 50, "elapsed_s": 200, "allocated_gpus": 0},
+        {"id": "21", "allocation_id": "closed-attempt", "state": "REQUEUED", "started_at": ts - 60,
+         "ended_at": ts - 30, "elapsed_s": 30, "allocated_gpus": 2, "user": "example-user", "account": "test"},
+    ]
+    store.init()
+    store.ingest(Snapshot.model_validate(data), cluster, cfg)
+    history = client.get("/api/slurm/pilot/history").json()
+    assert history["state"] == "ok"
+    assert [(job["id"], job["allocated_gpus"]) for job in history["jobs"]] == [("20", 0)]
+    ranking = client.get("/api/slurm/pilot/ranking").json()
+    assert ranking["completed_only"] is True and ranking["state"] == "ok"

@@ -7,5 +7,6 @@ its paths are plain 404s and the web UI behaves as if the module did not exist.
 from __future__ import annotations
 
 from .pai import api as pai
+from .slurm import api as slurm
 
-MODULES = (pai,)
+MODULES = (pai, slurm)

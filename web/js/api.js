@@ -13,6 +13,10 @@ window.API = (function () {
   }
   const q = (o) => Object.entries(o).filter(([, v]) => v != null)
     .map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&");
+  const slurm = (cluster, resource, params = {}) => {
+    const query = q(params);
+    return getJSON("/api/slurm/" + encodeURIComponent(cluster) + "/" + resource + (query ? "?" + query : ""));
+  };
   return {
     paiStatus: () => getJSON("/api/pai/status").catch(error => {
       if (error.status === 404) return {enabled: false, state: "disabled"};
@@ -21,6 +25,14 @@ window.API = (function () {
     paiOverview: () => getJSON("/api/pai/overview"),
     paiSeries: (id) => getJSON("/api/pai/metrics/series?" + q({workload_id: id})),
     paiRanking: (w) => getJSON("/api/pai/ranking?" + q({window: w})),
+    slurmStatus: () => getJSON("/api/slurm/status").catch(error => {
+      if (error.status === 404) return {enabled: false, clusters: []};
+      throw error;
+    }),
+    slurmOverview: (cluster) => slurm(cluster, "overview"),
+    slurmSeries: (cluster, params) => slurm(cluster, "series", params),
+    slurmHistory: (cluster) => slurm(cluster, "history"),
+    slurmRanking: (cluster, window) => slurm(cluster, "ranking", {window}),
     meta: () => getJSON("/api/meta"),
     topology: () => getJSON("/api/topology"),
     overview: (w) => getJSON("/api/overview?" + q({ window: w })),
