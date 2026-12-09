@@ -70,7 +70,9 @@ the top of `web/js/modules.js`. With bare metal alone there is no home page or m
 the interface is the same as without modules.
 
 To add a platform, create a package under `src/gpumon/`, add it to `modules.py`, write the page
-script and include it in `index.html`. API calls used by the page go in `web/js/api.js`.
+script and include it in `index.html`. API calls used by the page go in `web/js/api.js`. To show
+it in the static demo, add its sample data and address mapping to `scripts/export_static_demo.py`.
+A module that registers without a required field is not shown, and the others carry on.
 
 ## Collection model
 

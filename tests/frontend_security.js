@@ -54,6 +54,27 @@ assert.doesNotMatch(rankingSource, /\$\{x\.name\}/);
 assert.doesNotMatch(appSource, /\$\{e\.message\}/);
 assert.equal(echarts.version, "6.1.0");
 
+// The registry keeps a module out when it lacks what the shell and the home page call, or reuses a key.
+const modules = { window: {} };
+vm.createContext(modules);
+vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "web", "js", "modules.js"), "utf8"), modules);
+const registry = modules.window.Modules;
+const entry = (key, extra) => ({ key, enabled: true, order: 0, label: () => key, path: () => "/" + key, route: () => null,
+  homeCard: () => ({}), health: {}, ...extra });
+registry.register(entry("base", { base: true, order: 0, homeOrder: 20 }));
+registry.register(entry("second", { order: 10 }));
+registry.register(entry("off", { enabled: false, order: 5 }));
+for (const field of ["key", "label", "path", "route", "homeCard", "health"]) {
+  assert.throws(() => registry.register(entry("partial", { [field]: undefined })), new RegExp("lacks " + field));
+}
+assert.throws(() => registry.register(entry("second")), /registered twice/);
+const keys = (list) => list.map((m) => m.key).join(",");
+assert.equal(keys(registry.all()), "base,second,off");
+assert.equal(keys(registry.enabled()), "base,second");
+assert.equal(keys(registry.home()), "second,base");
+assert.equal(registry.base().key, "base");
+assert.equal(registry.get("off").enabled, false);
+
 const i18n = context.window.I18n;
 assert.equal(i18n.localize("legacy", "fr"), "legacy");
 assert.equal(i18n.localize({ zh: "中文", en: "English" }, "en"), "English");

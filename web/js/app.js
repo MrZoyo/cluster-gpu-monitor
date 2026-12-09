@@ -178,7 +178,7 @@ window.GM = (function () {
 
   function scheduleRefresh(route) {
     if (refreshTimer) clearTimeout(refreshTimer);
-    const seconds = route.module ? route.module.refresh?.(route.view) : 120;
+    const seconds = route.module ? route.module.refresh?.(route.view, route.params) : 120;
     if (!seconds) return;
     refreshTimer = setTimeout(function tick() {
       // 正在输入搜索词时推迟刷新，避免打断输入。
@@ -258,9 +258,14 @@ window.GM = (function () {
     });
   }
 
-  // 当前页面的状态灯归属：模块页面用该模块的；首页用第一个由快照写入状态的模块，没有则用基础模块。
+  // 当前页面的状态灯归属：模块页面用该模块的；首页用由快照写入状态的模块里状态最差的一个（相同时取靠前的），
+  // 没有这类模块则用基础模块。
+  const SEVERITY = { ok: 0, waiting: 1, partial: 2, stale: 2, error: 3, disabled: 3 };
   function healthOwner(route) {
-    return route.module || Modules.enabled().find((m) => m.health?.source) || Modules.base();
+    if (route.module) return route.module;
+    const severity = (m) => { const s = state.sourceHealth?.[m.health.source]?.state; return s ? SEVERITY[s] ?? 2 : 0; };
+    const sources = Modules.enabled().filter((m) => m.health.source);
+    return sources.reduce((worst, m) => (severity(m) > severity(worst) ? m : worst), sources[0]) || Modules.base();
   }
 
   async function pollHealth() {
@@ -301,7 +306,7 @@ window.GM = (function () {
     state.theme = localStorage.getItem("gpumon.theme") === "light" ? "light" : "dark";
     applyTheme();
     // 各模块在启动时自行探测是否启用；探测失败只影响该模块。
-    const [meta] = await Promise.allSettled([API.meta(), ...Modules.all().map((m) => m.init?.())]);
+    const [meta] = await Promise.allSettled([API.meta(), ...Modules.all().map(async (m) => m.init?.())]);
     if (meta.status === "rejected") PageRecovery.show();
     state.meta = meta.status === "fulfilled" ? meta.value : {windows: ["1h", "24h", "7d"], capacity_groups: []};
     // 把"算力域 → 色带"映射交给 Palette，之后所有身份色都按 inventory 配置走

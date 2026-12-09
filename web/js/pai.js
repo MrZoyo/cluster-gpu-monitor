@@ -2010,6 +2010,7 @@ window.Modules?.register({
     try {
       const status = await API.paiStatus();
       this.enabled = status.enabled === true;
+      // 裸金属页面顶部的提示由 PAI 配置下发，随这次探测一并取回，裸金属模块从 GM.state 读取。
       GM.state.baremetalNotice = status.baremetal_notice;
     } catch (error) {
       this.enabled = error?.status === 503;

@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import logging
+
 from fastapi import FastAPI
 
 from .. import __version__
@@ -12,6 +14,8 @@ from .frontend import FrontendFiles
 from .routes import router
 from ..modules import MODULES
 from .public_summary import router as public_router, SummaryService
+
+log = logging.getLogger(__name__)
 
 
 def create_app(*, enable_docs: bool = False) -> FastAPI:
@@ -30,8 +34,12 @@ def create_app(*, enable_docs: bool = False) -> FastAPI:
     application.include_router(router)
     # 模块默认关闭：未在各自配置中明确启用时不注册它的任何路由（一律 404），启用后需重启 Web 生效。
     for module in MODULES:
-        if module.enabled():
-            application.include_router(module.router)
+        try:
+            if module.enabled():
+                application.include_router(module.router)
+        except Exception:
+            # 模块自己的问题不能让整个站点起不来。
+            log.exception("Module %s could not be mounted; it stays off", module.__name__)
 
     # web/ 目录作为静态站点；html=True 让 / 返回 index.html。必须在 API 路由之后挂载。
     web_dir = CODE_ROOT / "web"

@@ -33,7 +33,13 @@ window.Home = (() => {
       note(t(spaced(join(names, "、", "与") + "的用户身份和统计口径不同，分开展示，不合并计算。"),
         join(names, ", ", " and ") + " use different identities and accounting, so they are shown separately and never summed.")),
     ]));
-    const cards = Modules.home().map((m) => m.homeCard(root));
+    // 某个模块的卡片出错时只有它自己显示读取失败。
+    const cards = Modules.home().map((m) => {
+      try { return m.homeCard(root); } catch (error) {
+        console.error(error);
+        return { node: el("section", { class: "home-card" }, [el("h2", {}, [m.label()]), note(t("读取失败", "Load failed"))]) };
+      }
+    });
     root.appendChild(el("div", { class: "home-grid" }, cards.map((c) => c.node)));
     await Promise.allSettled(cards.map((c) => c.loaded));
   } };

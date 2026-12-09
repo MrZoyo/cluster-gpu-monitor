@@ -1206,6 +1206,14 @@ body[data-theme="light"] { --pai: #0b74b5; --pai-dark: #075985; --pai-soft: rgba
 .home-head { margin: 4px 2px 18px; }
 .home-head h1 { margin: 10px 0 6px; font-size: clamp(24px, 3vw, 32px); line-height: 1.15; font-weight: 750; letter-spacing: -.4px; }
 .home-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+/* 三个模块：宽屏排成一行，卡片变窄，指标改成两列；两列时第三张占满一行。 */
+@media (min-width: 1440px) {
+  .home-grid:has(> :nth-child(3):last-child) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .home-grid:has(> :nth-child(3):last-child) .home-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 901px) and (max-width: 1439px) {
+  .home-grid > :nth-child(3):last-child { grid-column: 1 / -1; min-height: 0; }
+}
 .home-card { --home-c: var(--accent); display: flex; flex-direction: column; gap: 16px; padding: 22px 24px 20px; min-height: 300px; color: var(--ink); position: relative; overflow: hidden;
   background: radial-gradient(520px 200px at 100% 0%, color-mix(in srgb, var(--home-c) 10%, transparent), transparent 70%), var(--panel);
   border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-1), var(--edge-top); transition: border-color .15s ease, transform .12s ease, box-shadow .15s ease; }

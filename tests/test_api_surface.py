@@ -115,6 +115,28 @@ def test_snapshot_and_interactive_docs_are_disabled_by_default():
         assert client.get(path).status_code == 404
 
 
+def test_a_module_that_fails_to_mount_does_not_stop_the_site(monkeypatch, caplog):
+    from types import SimpleNamespace
+    from fastapi import APIRouter
+    from gpumon.api import app as app_module
+
+    working = APIRouter()
+    working.add_api_route("/api/working/status", lambda: {"enabled": True})
+
+    def broken():
+        raise RuntimeError("module config exploded")
+
+    monkeypatch.setattr(app_module, "MODULES", (
+        SimpleNamespace(__name__="broken", enabled=broken, router=APIRouter()),
+        SimpleNamespace(__name__="working", enabled=lambda: True, router=working),
+    ))
+    client = TestClient(create_app())
+
+    assert client.get("/api/live").status_code == 200
+    assert client.get("/api/working/status").json() == {"enabled": True}
+    assert "Module broken could not be mounted" in caplog.text
+
+
 def test_interactive_docs_can_be_enabled_explicitly_for_development():
     client = TestClient(create_app(enable_docs=True))
 

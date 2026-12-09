@@ -171,7 +171,7 @@ def pai_ranking(response: Response, window: str = Query("week")):
     result.sort(key=lambda u: (-u["gpu_hours"], -u["cpu_core_hours"], u["username"] or ""))
     # Retain submission quotas in user breakdowns and the separate root row. Feature
     # attribution is an overlapping reporting view; totals come from raw usage once.
-    from ..pai.attribution import membership_status
+    from .attribution import membership_status
     memberships, attribution = membership_status(sources, cfg, now)
     features = {}
     fresh = quota_source.get("state") == "ok" and now - (quota_source.get("fetched_at") or 0) <= cfg.stale_after_s
