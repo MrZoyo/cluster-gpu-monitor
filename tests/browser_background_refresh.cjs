@@ -55,7 +55,7 @@ const loaded='a'.repeat(64);
   await page.goto('http://monitor.test/#/pai/ranking');
   await page.waitForSelector('.pai-feature-toggle');
   await page.locator('.pai-feature-toggle').first().click();
-  await page.evaluate(()=>{window.savedRoot=document.querySelector('#view').firstElementChild;window.savedRow=document.querySelector('tr[data-refresh-key="demo-train"]');window.savedCell=savedRow.querySelector('.c-usage');window.scrollTo(0,300);window.savedY=scrollY;});
+  await page.evaluate(()=>{window.savedRoot=document.querySelector('#view').firstElementChild;window.savedRow=document.querySelector('tr[data-refresh-key="demo-train"]');window.savedCell=savedRow.querySelector('.c-usage');window.scrollTo({top:300,behavior:'instant'});window.savedY=scrollY;});
   const release=await pause('/api/pai/ranking');
   assert(await page.evaluate(()=>document.querySelector('#view').firstElementChild===savedRoot&&savedRow.isConnected&&savedRow.querySelector('details').open));
   const ranked=data['pai_ranking.week.json'];ranked.features[0].gpu_hours+=20;ranked.totals.gpu_hours+=20;
