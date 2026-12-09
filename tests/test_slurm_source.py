@@ -29,7 +29,8 @@ def _node(name="node001", **override):
     return {
         "name": name, "features": ["pool_rack1"], "state": ["MIXED", "DRAIN"],
         "partitions": ["train", "test"], "gres": "ppu:8(S:0-1)", "gres_used": "ppu:2(IDX:0,3)",
-        "cpus": 256, "alloc_cpus": 32, "address": "internal.invalid", **override,
+        "cpus": 256, "alloc_cpus": 32, "real_memory": 2097152, "alloc_memory": 131072,
+        "address": "internal.invalid", **override,
     }
 
 
@@ -101,8 +102,22 @@ def test_normalizes_real_26_05_parser_shape_and_preserves_cpu_jobs():
     assert [(job["requested_gpus"], job["allocated_gpus"]) for job in jobs] == [(2, 2), (0, 0), (4, 0), (0, 0)]
     assert jobs[1]["reason"] == "Priority" and jobs[1]["started_at"] is None
     assert jobs[3]["allocated_cpus"] == 16
+    assert (nodes[0]["total_memory_mib"], nodes[0]["allocated_memory_mib"]) == (2097152, 131072)
+    assert [(job["requested_memory_mib"], job["allocated_memory_mib"]) for job in jobs] == [
+        (131072, 131072), (8192, 0), (8192, 0), (None, None)]
     assert "current_working_directory" not in jobs[0]
     assert allocations["41"] == {"node001": {"ppu": [0, 3]}}
+
+
+def test_host_memory_is_read_in_mib_and_doubtful_amounts_stay_unknown():
+    from gpumon.slurm.source import _tres_memory
+
+    assert [_tres_memory(f"cpu=2,mem={amount},node=1") for amount in ("512", "1024M", "1.50G", "2T", "4096K")] == [
+        512, 1024, 1536, 2097152, 4]
+    assert [_tres_memory(value) for value in ("cpu=2", "mem=lots", "mem=1G,mem=2G", "mem=-1G", None)] == [None] * 5
+    node = normalize_nodes([_node(alloc_memory=4194304)], _config())[0]
+    assert (node["total_memory_mib"], node["allocated_memory_mib"]) == (2097152, None)
+    assert normalize_nodes([_node(real_memory=None)], _config())[0]["total_memory_mib"] is None
 
 
 def test_multinode_details_require_order_and_do_not_infer_physical_index():

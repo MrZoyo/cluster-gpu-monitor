@@ -68,14 +68,139 @@
   height: 3px;
   background: var(--mem);
 }
-.slurm-compute-key { background: linear-gradient(130deg, #5c8a00 30%, #ef9100 57%, #e52020 88%); }
-.slurm-queue .pai-queue-list { list-style: none; padding: 0; margin: 10px 0 0; }
-.slurm-queue .pai-queue-item { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
-.slurm-queue .pai-queue-item a { font-weight: 650; }
-.slurm-queue .slurm-note, .slurm-queue-link { margin: 10px 0 0; }
-.slurm-queue-link { display: inline-block; font-size: 12px; }
+/* 节点块的宽度和格子数跟着每台的卡数走，卡少的节点不会被拉成长条。 */
+.slurm-map .pai-node-grid { grid-template-columns: repeat(auto-fill, minmax(var(--slurm-tile, 272px), 1fr)); }
+.slurm-map .pai-cells { grid-template-columns: repeat(var(--slurm-cols, 8), minmax(0, 1fr)); }
+/* 卡的几种状态，热力图和作业面板共用：没读数的斜纹、已分配但几乎没用的灰块、没分出去的实线空心格、
+   排队作业申请的虚线空心格；所属作业有闲置提醒的加一圈提醒色，环和底色之间留一道缝。 */
+.slurm-stage {
+  --slurm-idle: var(--warning);
+  --slurm-mark: color-mix(in srgb, var(--ink) 75%, transparent);
+  --slurm-hollow: color-mix(in srgb, var(--muted) 55%, transparent);
+  --slurm-dim: color-mix(in srgb, var(--ink) 34%, transparent);
+}
+body[data-theme="light"] .slurm-stage { --slurm-idle: #e07b00; --slurm-hollow: color-mix(in srgb, var(--muted) 34%, transparent); }
+.slurm-map.compact .slurm-cell.unknown, .slurm-squares i.unknown {
+  background: repeating-linear-gradient(135deg, var(--line-strong) 0 3px, transparent 3px 6px);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.slurm-map.compact .slurm-cell.cold, .slurm-squares i.cold, .pai-legend i.slurm-idle-key { background: color-mix(in srgb, var(--ink) 26%, transparent); }
+.slurm-map .slurm-cell.free { border: 1px solid var(--slurm-hollow); background: transparent; }
+.slurm-map.compact .slurm-cell.free, .pai-legend i.slurm-free-key { border: 0; background: transparent; box-shadow: inset 0 0 0 1px var(--slurm-hollow); }
+.slurm-squares i.wait, .pai-legend i.slurm-wait-key { box-sizing: border-box; border: 1px dashed color-mix(in srgb, var(--muted) 80%, transparent); background: transparent; }
+.slurm-map .slurm-cell.idle { box-shadow: inset 0 0 0 1.5px var(--slurm-idle); }
+.slurm-map.compact .slurm-cell.idle { box-shadow: inset 0 0 0 1.5px var(--slurm-idle), inset 0 0 0 2.5px var(--surface-low); }
+.slurm-squares i.idle, .pai-legend i.slurm-idle-key { box-shadow: inset 0 0 0 1.5px var(--slurm-idle), inset 0 0 0 2.5px var(--panel); }
+/* 计算利用率的五档：0–10、10–40、40–70、70–90、90 以上。 */
+.pai-legend i.slurm-compute-key {
+  --slurm-green: #76b900;
+  width: 40px;
+  height: 8px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #5e5e5e 0 20%, var(--slurm-green) 20% 40%, #ef9100 40% 60%, #df6500 60% 80%, #e52020 80%);
+}
+body[data-theme="light"] .pai-legend i.slurm-compute-key { --slurm-green: #5c8a00; }
+/* 两条的顺序和节点块里一样：左 CPU，右内存。 */
+.pai-legend i.slurm-meter-key { width: 30px; height: 4px; border-radius: 0; background: linear-gradient(90deg, var(--muted) 0 12px, transparent 12px 18px, var(--muted) 18px); }
+/* 节点状态的图例是一个节点块的形状，和卡的方格区分开。 */
+.pai-legend i.slurm-alert-key { box-sizing: border-box; width: 20px; height: 9px; border: 1.5px solid var(--warning); border-radius: 3px; background: color-mix(in srgb, var(--warning) 10%, transparent); }
+.pai-legend i.slurm-alert-key.bad { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+/* 节点很多时的紧凑热力图：小方格不写数字，读数在悬停提示里；分组名排在行首，宽屏上一行排一个分组。 */
+.slurm-map.compact .slurm-node-group + .slurm-node-group { margin-top: 6px; }
+.slurm-map.compact .pai-node-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px; }
+.slurm-map.compact .pai-node-tile { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; row-gap: 5px; padding: 6px 8px; border-radius: var(--r-sm); }
+.slurm-map.compact .pai-node-tile-head { margin: 0; font-size: 11px; line-height: 14px; }
+.slurm-map.compact .pai-cells { gap: 3px; }
+.slurm-map.compact .slurm-cell { height: 14px; border: 0; border-radius: 3px; background: var(--util-color, var(--bar-track)); }
+.slurm-map.compact .slurm-cell::after { content: none; }
+.slurm-map.compact .slurm-meters { gap: 8px; margin: 0; }
+.slurm-map.compact .slurm-meter-k { display: none; }
+.slurm-map.compact .slurm-meter-bar {
+  height: 3px;
+  background: linear-gradient(to right, var(--slurm-fill, var(--muted)) var(--slurm-share, 0%), color-mix(in srgb, var(--ink) 18%, transparent) 0);
+}
+/* 需要留意的节点（停止调度、离线等）：边框和短名换成提醒色，文字在悬停提示和图例里。 */
+.slurm-map.compact .pai-node-tile.alert-warn { --slurm-alert: var(--warning); }
+.slurm-map.compact .pai-node-tile.alert-bad { --slurm-alert: var(--danger); }
+.slurm-map.compact .pai-node-tile[class*="alert-"] {
+  border-color: var(--slurm-alert);
+  background: color-mix(in srgb, var(--slurm-alert) 9%, var(--surface-low));
+  box-shadow: inset 0 0 0 .5px var(--slurm-alert);
+}
+.slurm-map.compact .pai-node-tile[class*="alert-"] .slurm-node-name { color: var(--slurm-alert); }
+/* 短名够短：一行里短名在左、方格在右，下面留一条细缝给 CPU、内存条，所有节点块一样高。 */
+.slurm-map.compact.inline .pai-node-tile { grid-template-columns: auto minmax(0, 1fr); grid-template-rows: 14px 3px; column-gap: 8px; }
+.slurm-map.compact.inline .pai-node-tile-head { grid-area: 1 / 1; }
+.slurm-map.compact.inline .slurm-node-name { min-width: var(--slurm-name, 2ch); font-weight: 600; }
+.slurm-map.compact.inline .pai-cells { grid-area: 1 / 2; }
+.slurm-map.compact.inline .slurm-meters { grid-area: 2 / 2; }
+@media (min-width: 760px) {
+  .slurm-map.compact .slurm-node-group { display: grid; grid-template-columns: var(--slurm-group, 6em) minmax(0, 1fr); align-items: start; gap: 8px; }
+  .slurm-map.compact .slurm-node-group h4 { margin: 6px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; font-weight: 600; line-height: 14px; }
+  .slurm-map.compact .slurm-node-group > .pai-node-grid:only-child { grid-column: 1 / -1; }
+  .slurm-map.compact.rack .pai-node-grid { grid-template-columns: repeat(var(--slurm-rack-half), minmax(0, 1fr)); }
+}
+@media (min-width: 1280px) {
+  .slurm-map.compact.rack .pai-node-grid { grid-template-columns: repeat(var(--slurm-rack), minmax(0, 1fr)); }
+}
+/* 节点块底部的 CPU、内存分配条：只画比例，数字在悬停提示里。 */
+.slurm-meters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 9px; }
+.slurm-meter { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); font: 10px/1 var(--mono); }
+.slurm-meter-bar {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--slurm-fill, var(--muted)) var(--slurm-share, 0%), var(--bar-track) 0);
+}
+.slurm-meter.hot { --slurm-fill: var(--warning); }
+/* 作业面板：运行中和排队中各一列，每个作业一块，方格数等于卡数，按所在节点分组。 */
+.slurm-stage .pai-node-tile { transition: border-color .15s ease, background .15s ease, transform .1s ease, opacity .15s ease; }
+.slurm-stage .slurm-cell { transition: opacity .15s ease; }
+.slurm-board { position: relative; }
+.slurm-board-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; }
+.slurm-board-tools a { font-size: 12px; }
+.slurm-lanes { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+.slurm-lane { min-width: 0; container-type: inline-size; }
+.slurm-lane + .slurm-lane { margin-left: 22px; padding-left: 22px; border-left: 1px solid var(--line); }
+.slurm-lane-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; margin-bottom: 10px; font-size: 12px; }
+.slurm-lane-head h4 { margin: 0; font-size: 13px; }
+/* 同一行的作业块等高，内容靠上；占卡多的作业占两列，一行并排两个节点的方格，空出来的格子由后面的小作业补上。 */
+.slurm-lane-jobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); grid-auto-flow: dense; gap: 8px; }
+@container (min-width: 330px) { .slurm-job.wide { grid-column: span 2; } }
+.slurm-job {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 8px 10px;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  transition: opacity .15s ease, border-color .15s ease;
+}
+.slurm-job:hover { border-color: var(--slurm-mark); text-decoration: none; }
+.slurm-job.pending { border-style: dashed; border-color: color-mix(in srgb, var(--muted) 60%, transparent); }
+.slurm-job-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.slurm-job-flag { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--slurm-idle); }
+/* 名字放不下时省略中间：前一段可以收缩，结尾一段始终完整。 */
+.slurm-job-name { display: flex; min-width: 0; white-space: pre; font-size: 12px; font-weight: 600; line-height: 1.35; }
+.slurm-job-name > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.slurm-job-name > span + span { flex: none; }
+.slurm-squares { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+.slurm-job.wide .slurm-squares { max-width: 230px; }
+.slurm-squares-node { display: grid; grid-template-columns: repeat(var(--n, 8), 12px); gap: 2px; }
+.slurm-squares i { width: 12px; height: 12px; border-radius: 2px; background: var(--util-color, var(--line-strong)); }
+.slurm-squares small { flex-basis: 100%; color: var(--muted); font: 10px/1.2 var(--mono); }
+.slurm-job-foot { display: flex; flex-direction: column; gap: 1px; min-width: 0; color: var(--muted); font-size: 11px; line-height: 1.35; }
+.slurm-job-user, .slurm-job-usage { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slurm-job-usage { font-variant-numeric: tabular-nums; }
+.slurm-job-wait { overflow-wrap: anywhere; }
+.slurm-nowrap { white-space: nowrap; }
+.slurm-job-ghost { position: absolute; margin: 0; pointer-events: none; }
+.slurm-more { display: inline-block; margin-top: 10px; font-size: 12px; }
 .slurm-muted { color: var(--muted); }
-.slurm-table, .slurm-meta, .slurm-queue { overflow-wrap: anywhere; }
+.slurm-table, .slurm-meta { overflow-wrap: anywhere; }
 .slurm-meta dd .pai-chip + span { margin-left: 8px; }
 .slurm-pagination { display: flex; gap: 10px; align-items: center; justify-content: flex-end; margin-top: 10px; color: var(--muted); font-size: 12px; }
 .slurm-pagination button:not(:disabled) { cursor: pointer; }
@@ -100,6 +225,8 @@
 }
 @media (max-width: 760px) {
   .slurm-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .slurm-lanes { grid-template-columns: minmax(0, 1fr); }
+  .slurm-lane + .slurm-lane { margin: 14px 0 0; padding: 14px 0 0; border-left: 0; border-top: 1px solid var(--line); }
   .slurm-filters { width: 100%; }
   .slurm-filters input { flex-basis: 100%; }
   .slurm-filters select { flex: 1 1 7rem; }

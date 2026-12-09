@@ -11,6 +11,8 @@ ClusterID = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")]
 Identifier = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[^/\x00-\x1f\x7f]+$")]
 Label = Annotated[str, Field(max_length=512)]
 Count = Annotated[int, Field(ge=0, le=10_000_000)]
+# Host memory in MiB; a job spanning many large nodes passes the count limit.
+Memory = Annotated[int, Field(ge=0, le=2**40)]
 Time = Annotated[int, Field(gt=0, le=2**53 - 1)]
 Metric = Annotated[float, Field(ge=0, le=10_000_000, allow_inf_nan=False)]
 Percent = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
@@ -41,6 +43,8 @@ class Node(BaseModel):
     allocated_gpus: Count | None = None
     total_cpus: Count | None = None
     allocated_cpus: Count | None = None
+    total_memory_mib: Memory | None = None
+    allocated_memory_mib: Memory | None = None
     cards: list[Card] = Field(default_factory=list, max_length=1024)
 
 
@@ -62,6 +66,8 @@ class Job(BaseModel):
     allocated_gpus: Count | None = None
     requested_cpus: Count | None = None
     allocated_cpus: Count | None = None
+    requested_memory_mib: Memory | None = None
+    allocated_memory_mib: Memory | None = None
     nodes: list[Identifier] = Field(default_factory=list, max_length=1024)
     submitted_at: Time | None = None
     started_at: Time | None = None

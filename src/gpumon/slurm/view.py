@@ -46,6 +46,8 @@ def summarize(snapshot: Snapshot, now: int, max_age: int) -> dict:
         "allocated_gpus": total("allocated_gpus") if nodes_complete else None,
         "total_cpus": total("total_cpus") if nodes_complete else None,
         "allocated_cpus": total("allocated_cpus") if nodes_complete else None,
+        "total_memory_mib": total("total_memory_mib") if nodes_complete else None,
+        "allocated_memory_mib": total("allocated_memory_mib") if nodes_complete else None,
         "running": sum(has_state(job, "RUNNING") for job in snapshot.jobs) if jobs_complete else None,
         "pending": sum(has_state(job, "PENDING") for job in snapshot.jobs) if jobs_complete else None,
         "compute_pct": round(sum(samples) / len(samples), 2) if samples else None,

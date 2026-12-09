@@ -15,6 +15,8 @@ from gpumon.slurm.store import ACCOUNTING_RETENTION_S, MAX_RANKING_ROWS, SlurmSt
 from gpumon.slurm.view import overview
 
 STEP = 120
+JOB_MIB_PER_CPU = 4 * 1024   # host memory a demo job asks for with each CPU
+NODE_MIB_PER_CPU = 8 * 1024  # host memory a demo node has for each CPU
 TREND_HOURS = 6  # the overview chart asks for six hours
 CARD_HOURS = 1   # per-card charts ask for one
 
@@ -60,6 +62,10 @@ CLUSTERS = [
 ]
 
 
+def ram(cpus: int) -> int:
+    return cpus * JOB_MIB_PER_CPU
+
+
 def _snapshot(spec: dict, ts: int, now: int) -> Snapshot:
     owners, cpus, jobs = {}, {}, []
     for job_id, name, user, account, minutes, places, job_cpus, util, memory, reason in spec["jobs"]:
@@ -80,6 +86,7 @@ def _snapshot(spec: dict, ts: int, now: int) -> Snapshot:
             "state": "RUNNING" if running else "PENDING", "reason": None if running else reason or "Priority",
             "requested_gpus": cards, "allocated_gpus": cards if running else None,
             "requested_cpus": job_cpus, "allocated_cpus": job_cpus if running else None,
+            "requested_memory_mib": ram(job_cpus), "allocated_memory_mib": ram(job_cpus) if running else None,
             "nodes": nodes, "submitted_at": submitted, "started_at": started if running else None,
             "assigned_cards": [{"node": node, "index": index} for node in nodes for index in places[node]],
         })
@@ -100,12 +107,15 @@ def _snapshot(spec: dict, ts: int, now: int) -> Snapshot:
         nodes.append({"name": name, "group": group, "partitions": [spec["partition"]],
                       "state": "IDLE+DRAIN" if drained else "ALLOCATED" if allocated == spec["cards"] else "MIXED" if allocated else "IDLE",
                       "reason": "演示：计划维护" if drained else None, "total_gpus": spec["cards"], "allocated_gpus": allocated,
-                      "total_cpus": spec["cpus"], "allocated_cpus": cpus.get(name, 0), "cards": cards})
+                      "total_cpus": spec["cpus"], "allocated_cpus": cpus.get(name, 0),
+                      "total_memory_mib": spec["cpus"] * NODE_MIB_PER_CPU, "allocated_memory_mib": ram(cpus.get(name, 0)),
+                      "cards": cards})
     partitions = [{"name": spec["partition"], "state": "UP", "nodes": [name for name, _ in spec["nodes"]]}]
     if cpu_node := spec.get("cpu_node"):
         used = cpus.get(cpu_node, 0)
         nodes.append({"name": cpu_node, "state": "MIXED" if used else "IDLE", "partitions": ["cpu"],
-                      "total_gpus": 0, "allocated_gpus": 0, "total_cpus": 64, "allocated_cpus": used, "cards": []})
+                      "total_gpus": 0, "allocated_gpus": 0, "total_cpus": 64, "allocated_cpus": used,
+                      "total_memory_mib": 64 * NODE_MIB_PER_CPU, "allocated_memory_mib": ram(used), "cards": []})
         partitions.append({"name": "cpu", "state": "UP", "nodes": [cpu_node]})
     finished = [{
         "id": job_id, "allocation_id": f"demo-{job_id}", "name": f"演示 · 历史作业 {job_id}", "user": user, "account": account,

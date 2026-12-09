@@ -25,17 +25,20 @@ def example_snapshot(ts: int, cluster_id="pilot", *, compute=42, jobs_complete=T
         "nodes": [
             {"name": "worker-01", "state": "MIXED", "group": "group-a", "partitions": ["accelerator", "pilot"],
              "total_gpus": 2, "allocated_gpus": 1, "total_cpus": 64, "allocated_cpus": 8,
+             "total_memory_mib": 524288, "allocated_memory_mib": 65536,
              "cards": [{"index": 0, "sampled_at": ts, "compute_pct": compute,
                         "memory_used_mib": 0, "memory_total_mib": 144000, "uuid": "private-device"}]},
             {"name": "cpu-01", "state": "MIXED", "partitions": ["cpu"],
-             "total_gpus": 0, "allocated_gpus": 0, "total_cpus": 32, "allocated_cpus": 8},
+             "total_gpus": 0, "allocated_gpus": 0, "total_cpus": 32, "allocated_cpus": 8,
+             "total_memory_mib": 131072, "allocated_memory_mib": 16384},
         ],
         "jobs": [
             {"id": "30_0", "name": "train", "user": "example-user", "state": "RUNNING",
              "requested_gpus": 1, "allocated_gpus": 1, "nodes": ["worker-01"], "started_at": ts - 600,
              "assigned_cards": [{"node": "worker-01", "index": 0}]},
             {"id": "31", "name": "prepare", "state": "RUNNING", "account": "data",
-             "requested_gpus": 0, "allocated_gpus": 0, "allocated_cpus": 8, "nodes": ["cpu-01"]},
+             "requested_gpus": 0, "allocated_gpus": 0, "allocated_cpus": 8, "allocated_memory_mib": 16384,
+             "nodes": ["cpu-01"]},
             {"id": "32", "name": "queued", "state": "PENDING", "requested_gpus": 1, "reason": "Resources"},
         ],
         "partitions": [
@@ -82,6 +85,8 @@ def test_ingest_and_web_read_one_cluster(local):
     overview = response.json()
     assert overview["state"] == "ok" and overview["summary"]["total_gpus"] == 2
     assert overview["summary"]["total_cpus"] == 96
+    assert (overview["summary"]["allocated_memory_mib"], overview["summary"]["total_memory_mib"]) == (81920, 655360)
+    assert overview["jobs"][1]["allocated_memory_mib"] == 16384 and overview["jobs"][0]["allocated_memory_mib"] is None
     assert overview["summary"]["running"] == 2 and overview["summary"]["pending"] == 1
     assert overview["jobs"][0]["user"] == "masked"
     assert overview["jobs"][1]["allocated_gpus"] == 0 and overview["jobs"][1]["allocated_cpus"] == 8

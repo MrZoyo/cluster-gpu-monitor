@@ -4,8 +4,13 @@
 
 The optional Slurm module is disabled by default. Once enabled, each page reads the snapshot of
 one cluster. With several clusters configured, switch between them at the top of the Slurm page.
-The overview shows a per-card heatmap by hardware group, with drill-down into nodes and jobs. The
-job list includes CPU-only jobs by default and filters by partition, state, and resource type.
+The overview shows a per-card heatmap by hardware group; each node block also carries the share of
+its CPUs and memory that is allocated. Below it, a job panel draws running and queued jobs as
+blocks of squares, one square per card, and pointing at a job marks its nodes and cards. A card
+that is not allocated is drawn hollow, a card a queued job asked for is dashed, and cards of a job
+with an idle notice carry a ring. Above 24 nodes the heatmap switches to small squares without
+digits; the readings stay in the tooltips. Nodes and
+jobs drill down to detail pages. The job list includes CPU-only jobs by default and filters by partition, state, and resource type.
 
 Without `config/slurm.toml`, or with `enabled = false`, the site keeps its existing pages. No
 `/api/slurm/*` route is registered and the page has no Slurm entry. Restart Web after changing
@@ -27,8 +32,8 @@ program; the source service reads card metrics over SSH.
 
 | Data | Source and semantics |
 | --- | --- |
-| Nodes and allocation | `scontrol` JSON. Capacity is deduplicated by execution node. Allocated and unallocated cards are shown separately from node states such as DRAIN and DOWN. |
-| Jobs and queue | `squeue` JSON. Shows the Slurm state, reason, account, partition, QoS, CPUs, and accelerator count. Pending arrays keep Slurm's condensed record. |
+| Nodes and allocation | `scontrol` JSON, covering accelerators, CPUs and memory (`real_memory`, `alloc_memory`). Capacity is deduplicated by execution node. Allocated and unallocated cards are shown separately from node states such as DRAIN and DOWN. |
+| Jobs and queue | `squeue` JSON. Shows the Slurm state, reason, account, partition, QoS, and the CPU, memory and accelerator amounts; memory comes from `mem` in the TRES strings. Pending arrays keep Slurm's condensed record. |
 | Per-card metrics | The source service runs a read-only SSH query on each configured node. It uses `nvidia-smi` or `ppu-smi`, depending on the node's vendor, to read compute utilization and memory. Cells without a fresh sample show as unknown. |
 | Jobs and physical cards | Configure an explicit mapping from Slurm GRES slot to card UUID for each host. It is matched against the devices read in the same round. NVIDIA nodes map the `gpu` GRES and PPU nodes map `ppu`. Card index, username, and a job's card count are not enough to establish the link. |
 | History charts | Local snapshots are kept for 24 hours. Charts can be queried by node, card, or job. A collection gap breaks the line. |

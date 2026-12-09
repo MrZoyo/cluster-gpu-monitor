@@ -281,6 +281,21 @@ def _tres(value: object) -> dict[str, int | None] | None:
     return fields
 
 
+MEMORY_UNITS = {"": 1, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1024**2, "P": 1024**3}
+
+
+def _tres_memory(value: object) -> int | None:
+    """MiB from the `mem` entry of a TRES string such as `cpu=8,mem=64G,node=1`."""
+    if not isinstance(value, str):
+        return None
+    amounts = [item.strip()[4:] for item in value.split(",") if item.strip().startswith("mem=")]
+    match = re.fullmatch(r"([0-9]{1,10}(?:\.[0-9]{1,3})?)([KMGTP]?)", amounts[0]) if len(amounts) == 1 else None
+    if not match:
+        return None
+    mib = round(float(match[1]) * MEMORY_UNITS[match[2]])
+    return mib if mib <= 2**40 else None
+
+
 def _tres_gpus(fields: dict[str, int | None] | None, names: tuple[str, ...]) -> int | None:
     if fields is None:
         return None
@@ -316,6 +331,10 @@ def normalize_nodes(records: list[dict], config: SourceConfig) -> list[dict]:
             allocated = None
         if total is not None and allocated is not None and allocated > total:
             allocated = None
+        memory = _count(record.get("real_memory"))
+        memory_used = _count(record.get("alloc_memory"))
+        if memory is not None and memory_used is not None and memory_used > memory:
+            memory_used = None
         nodes.append({
             "name": name,
             "group": groups[0] if len(groups) == 1 else None,
@@ -326,6 +345,8 @@ def normalize_nodes(records: list[dict], config: SourceConfig) -> list[dict]:
             "allocated_gpus": allocated,
             "total_cpus": _count(record.get("cpus")),
             "allocated_cpus": _count(record.get("alloc_cpus")),
+            "total_memory_mib": memory,
+            "allocated_memory_mib": memory_used,
             "cards": [],
         })
     return nodes
@@ -467,6 +488,8 @@ def normalize_jobs(
             "allocated_gpus": 0 if pending else alloc_gpus,
             "requested_cpus": (requested or {}).get("cpu", _count(record.get("cpus"))),
             "allocated_cpus": 0 if pending else (allocated or {}).get("cpu", _count(_object(record.get("job_resources")).get("cpus"))),
+            "requested_memory_mib": _tres_memory(record.get("tres_req_str")),
+            "allocated_memory_mib": 0 if pending else _tres_memory(record.get("tres_alloc_str")),
             "nodes": nodes,
             "submitted_at": _time(record.get("submit_time")),
             "started_at": None if pending else _time(record.get("start_time")),
