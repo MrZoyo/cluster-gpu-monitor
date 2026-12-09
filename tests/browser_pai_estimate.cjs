@@ -23,7 +23,8 @@ const capture=async(target,name)=>{
         window.locale=locale;window.I18n={getLocale:()=>locale,t:key=>key};
         window.GM={crumb(){},setSourceHealth(){},state:{window:'24h'}};
       },locale);
-      for(const file of ['refresh.js','components.js','pai-estimate.js','pai.js'])await page.addScriptTag({path:path.join(web,'js',file)});
+      for(const file of ['refresh.js','components.js','modules.js','home.js','baremetal.js','pai-estimate.js','pai.js'])await page.addScriptTag({path:path.join(web,'js',file)});
+      await page.evaluate(()=>{Modules.get('pai').enabled=true;});
       await page.evaluate(()=>{
         const makeWorkload=(id,status,count)=>({WorkloadId:id,WorkloadName:id==='saving'?'Checkpoint example':'Training example',
           WorkloadType:'dlc',WorkloadStatus:status,UserId:'owner',UserName:'Example owner',scheduled:true,

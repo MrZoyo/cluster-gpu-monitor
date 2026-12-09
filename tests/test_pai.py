@@ -116,7 +116,7 @@ def add_retained_jobs(store):
 
 @pytest.mark.parametrize("legacy_round", [False, True], ids=["current", "legacy"])
 def test_overview_with_retained_jobs(store, cfg, monkeypatch, legacy_round):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     from gpumon.api.app import create_app
 
     seed(store)
@@ -143,7 +143,7 @@ def test_overview_with_retained_jobs(store, cfg, monkeypatch, legacy_round):
 
 
 def test_ranking_with_retained_jobs(store, cfg, monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     from gpumon.api.app import create_app
 
     seed(store)
@@ -644,7 +644,7 @@ def test_read_only_store_cannot_write(store):
 
 
 def test_pai_disabled_registers_no_api_routes(monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     from gpumon.api.app import create_app
     monkeypatch.setattr(pai, "load_pai_settings", lambda: PaiSettings())
     client = TestClient(create_app())
@@ -655,15 +655,15 @@ def test_pai_disabled_registers_no_api_routes(monkeypatch):
 
 
 def test_invalid_pai_config_keeps_api_off(monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     def broken():
         raise ValueError("Enabled PAI requires account_id, workspace_id and quota_id")
     monkeypatch.setattr(pai, "load_pai_settings", broken)
-    assert pai.pai_enabled() is False
+    assert pai.enabled() is False
 
 
 def test_pai_enabled_registers_routes(monkeypatch, cfg, tmp_path):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     from gpumon.api.app import create_app
     cfg.db_path = str(tmp_path / "missing.db")
     monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
@@ -673,7 +673,7 @@ def test_pai_enabled_registers_routes(monkeypatch, cfg, tmp_path):
 
 
 def test_response_contains_no_credentials_and_masks_names(store, cfg, monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     seed(store)
     cfg.db_path = str(store.path)
     monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
@@ -748,7 +748,7 @@ def test_usage_counts_only_observed_time_and_splits_hours(store):
 
 
 def test_ranking_api_aggregates_users(store, cfg, monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     cfg.db_path = str(store.path)
     store.save("quotas", [{"quota_id": "q", "quota_name": "research"}])
     now = 10 * 3600
@@ -912,7 +912,7 @@ def test_quota_history_time_weighted_capacity_gaps_failure_and_unknown(store):
 
 
 def test_feature_ranking_attribution_oversold_zero_quota_and_deleted_quota(store, cfg, monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     now = 10 * 3600
     cfg.db_path = str(store.path)
     quotas = [{"quota_id": "q", "quota_name": "feature", "gpu_capacity": 8, "gpu_used": 4},
@@ -948,7 +948,7 @@ def test_feature_ranking_attribution_oversold_zero_quota_and_deleted_quota(store
 
 def test_reporting_weeks_use_china_monday_and_exclude_next_week(store, cfg, monkeypatch):
     from datetime import datetime, timezone
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     # Monday 2026-10-12 00:00:00 China = Sunday 16:00 UTC
     monday = datetime(2026, 10, 11, 16, tzinfo=timezone.utc).timestamp()
     cfg.db_path = str(store.path)
@@ -971,7 +971,7 @@ def test_quota_history_read_before_additive_migration(store):
 
 
 def test_ranking_http_default_week_and_no_history_is_unknown(store, cfg, monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     from gpumon.api.app import create_app
     cfg.db_path = str(store.path)
     store.save("quotas", [{"quota_id": "feature", "quota_name": "Feature", "gpu_capacity": 8, "gpu_used": 0}])
@@ -1047,7 +1047,7 @@ def test_ongoing_hour_is_not_discounted_again(store):
 
 def test_http_reporting_config_controls_window_and_metadata(store, cfg, monkeypatch):
     from datetime import datetime
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     from gpumon.api.app import create_app
     cfg.db_path = str(store.path)
     cfg.ranking_timezone, cfg.ranking_week_start, cfg.ranking_reset_time = 'Asia/Kolkata', 'friday', '08:45'
@@ -1126,7 +1126,7 @@ def test_cluster_history_preserves_coverage_capacity_changes_and_gaps(store):
 
 
 def test_efficiency_uses_measured_gpu_time_not_full_missing_hour(store,cfg,monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     cfg.db_path=str(store.path)
     with store.connect() as c:
         c.execute("INSERT INTO usage_hour(hour,workload_id,user_id,quota_id,gpu_s,oversold_gpu_s,compute_sum,compute_n) VALUES (0,'a','u','q',3600,3600,50,1)")
@@ -1163,7 +1163,7 @@ def test_paused_borrowing_and_failed_snapshots_do_not_accrue_gpu_time(store):
 
 
 def test_current_pool_counts_borrowed_once_and_keeps_quota_counters_separate(store, cfg, monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     cfg.db_path = str(store.path)
     monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
     monkeypatch.setattr(pai.time, "time", lambda: 3600)
@@ -1229,7 +1229,7 @@ def test_workspace_role_transport_is_bounded_readonly(cfg):
 
 @pytest.mark.parametrize("state,age", [("ok", 0), ("error", 0), ("ok", 601), ("missing", 0)])
 def test_root_attribution_conserves_totals_and_metrics(store, cfg, monkeypatch, state, age):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     now = 36000
     cfg.db_path = str(store.path)
     store.save("quotas", [{"quota_id": cfg.quota_id, "quota_name": "training", "gpu_capacity": 8, "gpu_used": 6},
@@ -1317,7 +1317,7 @@ def test_membership_failure_retains_snapshot_but_usage_collection_continues(stor
 
 @pytest.mark.parametrize("age,error,expected", [(40, False, "ok"), (601, False, "stale"), (40, True, "error")])
 def test_membership_health_matches_attribution_in_status_api(store, cfg, monkeypatch, age, error, expected):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     now = 1000
     cfg.db_path = str(store.path)
     seed(store)
@@ -1394,7 +1394,7 @@ def test_quota_presence_excludes_only_successful_absence_and_bounds_outages(stor
 
 
 def test_quota_coverage_existing_missing_new_absent_and_legacy(store, cfg, monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     now = 86400
     cfg.db_path = str(store.path)
     monkeypatch.setattr(pai, 'load_pai_settings', lambda: cfg)
@@ -1434,7 +1434,7 @@ def test_quota_coverage_existing_missing_new_absent_and_legacy(store, cfg, monke
 
 
 def test_historical_absence_changes_denominator_only_and_respects_boundaries(store, cfg, monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     now = 86400
     cfg.db_path = str(store.path)
     monkeypatch.setattr(pai, 'load_pai_settings', lambda: cfg)
@@ -1452,7 +1452,7 @@ def test_historical_absence_changes_denominator_only_and_respects_boundaries(sto
 
 
 def test_multi_role_users_direct_submissions_are_not_ambiguous(store, cfg, monkeypatch):
-    from gpumon.api import pai
+    from gpumon.pai import api as pai
     now = 36000
     cfg.db_path = str(store.path)
     monkeypatch.setattr(pai, 'load_pai_settings', lambda: cfg)

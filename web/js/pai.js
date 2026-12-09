@@ -1996,33 +1996,37 @@ window.PaiUI = (() => {
     sourcesPanel, docsPanel, queueBanner, healText, rankingPanel, strategyText, specText, dur, doc, oversoldChip, stateCell, nodeChips, OVERSOLD_TIP, drawSeries, metaList, miniMetrics, rangeText, conflictFlag };
 })();
 
-// ── 首页：两个平台入口，各自显示来源新鲜度，不合并统计 ─────────────
-Views.home = { async render(root) {
-  const { el, t, note, chip, pct, ago } = PaiUI;
-  GM.crumb(t("首页", "Home"), root);
-  const stat = (k, v, hint) => el("div", { class: "mini-metric", title: hint || null }, [el("span", {}, [k]), el("b", {}, [v])]);
-  const shell = (cls, eyebrow, title, desc, path, go) => {
-    const body = el("div", { class: "home-body" }, [note(t("读取中…", "Loading…"))]);
-    const status = el("div", { class: "home-status" });
-    const card = el("section", { class: "home-card " + cls }, [
-      el("div", { class: "home-card-head" }, [el("div", {}, [el("div", { class: "eyebrow" }, [eyebrow]), el("h2", {}, [el("a", {class:"home-main-link",href:"#"+path}, [title])]), note(desc)]), status]),
-      body,
-      el("div", { class: "home-foot" }, [el("a", { class: "home-go", href:"#"+path }, [go])]),
-    ]);
-    return { card, body, status };
-  };
-  root.appendChild(el("section", { class: "home-head" }, [
-    el("div", { class: "eyebrow" }, ["GPU MONITOR"]),
-    el("h1", {}, [t("算力资源", "Compute resources")]),
-    note(t("裸金属与 PAI 的用户身份和统计口径不同，分开展示，不合并计算。", "Bare-metal and PAI use different identities and accounting, so they are shown separately and never summed.")),
-  ]));
-  const pai = shell("pai-scope", "PAI", t("PAI 平台", "PAI platform"), t("配额 · 节点与单卡 · DSW / DLC 任务 · 用户", "Quotas · nodes & GPUs · DSW / DLC · users"), "/pai", t("进入 PAI →", "Open PAI →"));
-  const bare = shell("bm", "BARE METAL", t("裸金属", "Bare metal"), t("主机 · 单卡 · 历史统计 · 用户排行", "Hosts · GPUs · history · user ranking"), "/baremetal", t("进入裸金属 →", "Open bare metal →"));
-  root.appendChild(el("div", { class: "home-grid" }, [pai.card, bare.card]));
-  const stripOf = (values) => el("div", { class: "home-strip" }, values.map((v) => el("i", {
-    class: v === "free" ? "free" : v == null ? "none" : "", style: typeof v === "number" ? `--c:${UI.utilColor(v).bg}` : "" })));
-  await Promise.allSettled([
-    API.paiOverview().then((raw) => {
+// ── 模块登记：地址、首页卡片、状态灯来源和排行入口 ─────────────────
+// 单独加载本文件（如测试）时没有登记表，跳过登记。
+window.Modules?.register({
+  key: "pai",
+  enabled: false,
+  order: 10,
+  interactive: ".pai-seg, .sortable, .pai-rank-more, .pai-link-btn",
+  label: () => "PAI",
+  path: () => "/pai",
+  // 只有接口明确返回 enabled=true，或返回 503（已启用但快照暂不可用）时才显示 PAI；其余一律按未启用处理。
+  async init() {
+    try {
+      const status = await API.paiStatus();
+      this.enabled = status.enabled === true;
+      GM.state.baremetalNotice = status.baremetal_notice;
+    } catch (error) {
+      this.enabled = error?.status === 503;
+      GM.state.baremetalNotice = "";
+    }
+  },
+  route: (seg) => ({ view: "pai", params: { tab: seg[0] || "overview", id: seg.slice(1).map(decodeURIComponent).join("/") } }),
+  refresh: () => 120,
+  health: { source: "pai", label: "PAI", sourcesId: "paiSources",
+    title: () => PaiUI.t("PAI 采集状态；裸金属状态见裸金属页面", "PAI collection status; bare-metal status is on its own page") },
+  // 排行使用独立的周报时间窗，不用顶栏时间窗。
+  ranking: { label: () => PaiUI.t("排行", "Ranking"), path: "/pai/ranking", active: (view, params) => params.tab === "ranking" },
+  homeCard(root) {
+    const { el, t, note, chip, pct, ago } = PaiUI;
+    const { stat, strip } = Home;
+    const pai = Home.card("pai-scope", "PAI", t("PAI 平台", "PAI platform"), t("配额 · 节点与单卡 · DSW / DLC 任务 · 用户", "Quotas · nodes & GPUs · DSW / DLC · users"), "/pai", t("进入 PAI →", "Open PAI →"));
+    const loaded = API.paiOverview().then((raw) => {
       if (!root.isConnected) return;
       if (!raw.nodes) { GM.refreshFailed?.(root); pai.status.replaceChildren(chip(raw.state)); pai.body.replaceChildren(note(t("暂无快照", "No snapshot yet"))); return; }
       const m = PaiUI.prepare(raw), s = m.sx;
@@ -2037,33 +2041,15 @@ Views.home = { async render(root) {
           stat(t("计算均值（任务）", "Compute mean (tasks)"), pct(m.summary.task_compute_mean), PaiUI.taskMeanHint(m.summary)),
           stat(t("运行任务", "Running"), String(s.running)),
         ]),
-        stripOf(m.cardsFlat.map((c) => c.state === "free" ? "free" : c.compute ? c.compute.value : null)),
+        strip(m.cardsFlat.map((c) => c.state === "free" ? "free" : c.compute ? c.compute.value : null)),
         note([t(`每格一张物理卡（${s.physical}）。`, `One square per physical GPU (${s.physical}). `),
           s.oversoldGpu ? t(`闲时任务占用 ${s.oversoldGpu} 卡，已确认物理映射 ${s.borrowedMapped} 卡；属于图中自有池容量，不额外增加卡数。`, `Idle-time tasks occupy ${s.oversoldGpu} GPUs; ${s.borrowedMapped} have confirmed physical mappings. They belong to the owned pool and add no capacity. `) : "",
           s.unmapped.length ? t(`${s.unmapped.length} 个配额内任务未关联到节点。`, `${s.unmapped.length} in-quota workloads lack node mapping.`) : ""].join("")),
       );
-    }).catch(() => { if (root.isConnected) { if (!GM.refreshFailed?.(root)) PageRecovery.show(); pai.status.replaceChildren(chip("error")); pai.body.replaceChildren(note(t("PAI 快照读取失败", "Failed to read PAI snapshot"))); } }),
-    API.overview(GM.state.window).then((ov) => {
-      if (!root.isConnected) return;
-      const s = ov.summary || {};
-      const all = (ov.clusters || []).flatMap((c) => c.hosts || []).filter((h) => h.status !== "planned");
-      const age = all.map((h) => h.last_ok_ts).filter(Boolean);
-      const last = age.length ? Math.max(...age) : null;
-      const online = s.hosts_online || 0;
-      bare.status.replaceChildren(chip(online ? "ok" : "stale"), el("small", {}, [ago(last)]));
-      bare.body.replaceChildren(
-        el("div", { class: "home-stats" }, [
-          stat(t("在线主机", "Online hosts"), `${online} / ${s.hosts_total ?? "—"}`),
-          stat(t("在用 GPU", "Busy GPUs"), `${s.cards_busy ?? "—"} / ${s.cards_total ?? "—"}`),
-          stat(t("瞬时利用率", "Utilization"), pct(s.util_now_avg)),
-          stat(t(`${s.window || GM.state.window} 均值`, `${s.window || GM.state.window} avg`), pct(s.util_avg)),
-        ]),
-        stripOf(all.flatMap((h) => (h.gpus || []).map((g) => (h.online ? g.util_recent ?? null : null)))),
-        GM.state.baremetalNotice ? el("div", { class: "pai-note" }, [GM.state.baremetalNotice]) : note(t("每格一张 GPU，颜色为近 10 分钟利用率。", "One square per GPU, colored by 10-minute utilization.")),
-      );
-    }).catch(() => { if (root.isConnected) { if (!GM.refreshFailed?.(root)) PageRecovery.show(); bare.status.replaceChildren(chip("error")); bare.body.replaceChildren(note(t("裸金属数据读取失败", "Failed to read bare-metal data"))); } }),
-  ]);
-}};
+    }).catch(() => { if (root.isConnected) { if (!GM.refreshFailed?.(root)) PageRecovery.show(); pai.status.replaceChildren(chip("error")); pai.body.replaceChildren(note(t("PAI 快照读取失败", "Failed to read PAI snapshot"))); } });
+    return { node: pai.node, loaded };
+  },
+});
 
 // ── PAI 模块 ───────────────────────────────────────────────
 Views.pai = { async render(root, params) {

@@ -51,6 +51,26 @@ idle-time capacity are distinct; see the [PAI guide](PAI.en.md) for semantics an
 The weekly API reads hourly history using the configured IANA timezone, first weekday and rollover time.
 The page, CSV and synthetic demo share that calendar rule; fractional boundary hours are apportioned by overlap.
 
+## Modules
+
+Bare-metal monitoring is the base. A platform such as PAI is an optional module next to it, with
+its own configuration, collector process and database. Modules never read each other's data, and
+a failing module does not affect the rest.
+
+| Part | Location | Contents |
+| --- | --- | --- |
+| Backend | `src/gpumon/<module>/` | Configuration, collector, store and API; `api.py` exposes `router` and `enabled()` |
+| Backend list | `src/gpumon/modules.py` | Lists every module; a module that is not enabled registers no routes |
+| Pages | `web/js/<module>.js` | Calls `Modules.register` with its addresses, pages, home card, health light and ranking entry |
+| Page list | `web/index.html` | One `<script>` line per module |
+
+The shell `web/js/app.js` and the home page `web/js/home.js` build the module switch, routes, home
+cards and health light from that registry and contain no platform code. The fields are described at
+the top of `web/js/modules.js`. With bare metal alone there is no home page or module switch, and
+the interface is the same as without modules.
+
+To add a platform, create a package under `src/gpumon/`, add it to `modules.py`, write the page
+script and include it in `index.html`. API calls used by the page go in `web/js/api.js`.
 
 ## Collection model
 

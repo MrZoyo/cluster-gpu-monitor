@@ -6,20 +6,20 @@ import time
 
 from fastapi import APIRouter, HTTPException, Query, Response
 
+from ..api.deps import mask_username, valid_window
+from ..api.query_control import bounded_query
 from ..db.store import WINDOWS
-from ..pai.config import load_pai_settings
-from ..pai.store import PaiStore
-from ..pai.values import number
-from ..pai.reporting import reporting_period, reporting_metadata
-from ..pai.view import overview
-from .deps import mask_username, valid_window
-from .query_control import bounded_query
+from .config import load_pai_settings
+from .store import PaiStore
+from .values import number
+from .reporting import reporting_period, reporting_metadata
+from .view import overview
 
 router = APIRouter(prefix="/api/pai", tags=["pai"])
 log = logging.getLogger(__name__)
 
 
-def pai_enabled() -> bool:
+def enabled() -> bool:
     """Register /api/pai/* only when pai.toml explicitly enables PAI.
 
     Disabled (the public default) means the routes do not exist at all: every PAI path is a
