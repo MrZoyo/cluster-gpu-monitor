@@ -871,10 +871,9 @@ window.SlurmUI = (() => {
     // 卡按编号排，图例从 #0 读起
     const lines = cardView ? [...curves.entries()].sort((a, b) => a[0] - b[0]).map(([, line]) => line) : [...curves.values()];
     const fallback = UI.Palette.seriesColors(lines.length);
-    // 分配趋势：总卡数是灰色虚线（容量），已分配用墨色实线（蓝色在本站只给 PAI）；图例样本跟着线色走
-    const ink = getComputedStyle(document.body).getPropertyValue("--ink").trim() || fallback[0];
+    // 分配趋势：总卡数是灰色虚线（容量），已分配是强调蓝的实线（两条线的区分色：灰 + 蓝）；图例样本跟着线色走
     const colors = lines.map((line, at) => cardView ? palette?.get(line.index) || fallback[at]
-      : line === curves.get("allocated") ? ink : fallback[0]);
+      : line === curves.get("allocated") ? fallback[1] : fallback[0]);
     const charts = cardView ? [["compute", t("计算 %", "Compute %")], ["memory", t("显存 %", "Memory %")]] : [["cards", t("卡数", "Cards")]];
     // 先把每张图的格子都放进版面，再逐个初始化：第一张图在第二个格子加进来之前初始化，会按整行宽度画，压到第二张上。
     const drawn = [];
