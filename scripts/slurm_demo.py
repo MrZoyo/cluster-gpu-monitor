@@ -212,6 +212,9 @@ def _big_jobs() -> list[tuple]:
 # demo-ppu has hardware groups and every optional feature. demo-nvidia is a plain cluster without
 # groups, accounting, idle notices or documentation links, so both shapes of the page stay covered.
 # demo-big has 64 nodes in eight racks: the compact heatmap and a history long enough to be truncated.
+# It is shaped like a push-mode cluster: its card telemetry has no memory figures (idle is judged by
+# compute utilization alone), and the sender left out low-priority queued jobs past its row limit,
+# sending the queue's true running and pending totals instead.
 # Documentation links come from the cluster settings' defaults (the bundled placeholder page).
 CLUSTERS = [
     {
@@ -243,8 +246,10 @@ CLUSTERS = [
     },
     {
         "settings": {"id": "demo-big", "name": "演示大集群（64 节点）", "group_label": {"zh": "机柜", "en": "Rack"},
-                     "history_enabled": True, "ranking_enabled": True, "idle_enabled": True},
-        "partition": "big", "model": "Demo PPU 96G", "memory_mib": 96 * 1024, "cards": 8, "cpus": 256,
+                     "history_enabled": True, "ranking_enabled": True, "idle_enabled": True,
+                     "card_memory": False, "idle_uses_memory": False},
+        "partition": "big", "model": "Demo PPU 96G", "memory_mib": None, "cards": 8, "cpus": 256,
+        "omitted_pending": 146,  # queued CPU-only array tasks the sender did not list
         "nodes": [(f"demo-big-{n:02d}", f"rack-{'abcdefgh'[(n - 1) // 8]}") for n in range(1, 65)],
         "cpu_node": "demo-bigcpu-01", "drained": "demo-big-64", "missing": ("demo-big-40", 7),
         "jobs": _big_jobs(), "history": _big_history,
@@ -289,9 +294,11 @@ def _snapshot(spec: dict, ts: int, now: int, finished: list[dict]) -> Snapshot:
             missing = (name, index) == spec.get("missing")
             # 同一作业的各卡显存略有差别，曲线不会完全重合。
             share = min(1, memory * (0.9 + (index * 7 + len(name)) % 6 * 0.03) + 0.01 * math.sin(ts / 2400 + index)) if memory else 0
+            # A cluster without card memory (memory_mib None) reports compute utilization only.
+            used = None if missing or spec["memory_mib"] is None else round(spec["memory_mib"] * share)
             cards.append({"index": index, "model": spec["model"], "sampled_at": ts, "memory_total_mib": spec["memory_mib"],
                           "compute_pct": None if missing else round(max(0, min(100, util + wave)), 1),
-                          "memory_used_mib": None if missing else round(spec["memory_mib"] * share)})
+                          "memory_used_mib": used})
         allocated = sum((name, index) in owners for index in range(spec["cards"]))
         drained = name == spec.get("drained")
         nodes.append({"name": name, "group": group, "partitions": [spec["partition"]],
@@ -310,10 +317,15 @@ def _snapshot(spec: dict, ts: int, now: int, finished: list[dict]) -> Snapshot:
     # The first snapshot reports every allocation that had closed by then, later ones only what closed since.
     first = ts == now - TREND_HOURS * 3600
     recent = [job for job in finished if job["ended_at"] <= ts and (first or job["ended_at"] > ts - STEP)]
-    sources = ["nodes", "jobs", "partitions", "telemetry", *(["accounting"] if "history" in spec else [])]
+    sources = {key: {"state": "ok", "at": ts}
+               for key in ["nodes", "jobs", "partitions", "telemetry", *(["accounting"] if "history" in spec else [])]}
+    if omitted := spec.get("omitted_pending"):
+        # As a push sender does past max_job_rows: the rows left out, and the whole queue's totals.
+        sources["jobs"].update(omitted=omitted, running=sum(job["state"] == "RUNNING" for job in jobs),
+                               pending=sum(job["state"] == "PENDING" for job in jobs) + omitted)
     return Snapshot.model_validate({
         "version": 1, "cluster_id": spec["settings"]["id"], "collected_at": ts, "jobs_complete": True,
-        "sources": {key: {"state": "ok", "at": ts} for key in sources},
+        "sources": sources,
         "nodes": nodes, "jobs": jobs, "partitions": partitions, "finished": recent,
     })
 

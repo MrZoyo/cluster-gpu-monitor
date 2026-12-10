@@ -256,6 +256,15 @@ def test_slurm_demo_history_and_ranking_have_enough_fictional_data():
     big = data["slurm_overview.demo-big.json"]
     assert len([node for node in big["nodes"] if node["cards"]]) == 64
     assert big["docs"]["queue"] == "./help/cluster.html#queue"
+    # Shaped like a push-mode cluster: no card memory, and a queue with records left out whose
+    # true totals replace the listed counts.
+    assert big["features"]["card_memory"] is False
+    assert all(card["memory_used_mib"] is None for node in big["nodes"] for card in node["cards"])
+    jobs = big["sources"]["jobs"]
+    listed_pending = sum(job["state"] == "PENDING" for job in big["jobs"])
+    assert jobs["omitted"] > 0 and jobs["pending"] == listed_pending + jobs["omitted"]
+    assert big["summary"]["pending"] == jobs["pending"] and big["summary"]["running"] == jobs["running"]
+    assert [job["idle"]["state"] for job in big["jobs"] if job["name"] == "演示 · 交互调试（未使用）"] == ["would_cancel"]
     for cluster in ("demo-ppu", "demo-big"):
         history = data[f"slurm_history.{cluster}.json"]
         jobs = history["jobs"]

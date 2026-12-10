@@ -6,42 +6,132 @@
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self'; base-uri 'none'; connect-src 'none'; font-src 'self'; form-action 'none'; frame-src 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'" />
   <meta name="robots" content="noindex" />
-  <title>集群使用说明（占位）· Cluster guide (placeholder)</title>
+  <title>集群说明 · Cluster guide</title>
   <link rel="icon" type="image/svg+xml" href="../icons/rocket.svg" />
   <link rel="stylesheet" href="../css/style.css" />
   <link rel="stylesheet" href="../css/slurm.css" />
 </head>
 <!-- Slurm 页面上的"集群文档"链接默认指向这一页。部署时在 Slurm 配置里给集群填上真实的说明地址
      （[clusters.docs]），或用 docs = false 关掉，这一页就不会再被链接到。
-     资源都用相对路径，站点放在根路径或子路径下都能打开；唯一的脚本是同目录的 theme.js，用来跟随站点主题。 -->
-<body class="slurm-help">
+     "闲置规则"和"卡时口径"两节写的是 GPU Monitor 自己的算法，改代码时要一起改；另两节是通用的 Slurm 常识。
+     资源都用相对路径，站点放在根路径或子路径下都能打开；唯一的脚本是同目录的 theme.js，用来跟随站点的主题和语言。 -->
+<body class="slurm-help" data-title-zh="集群说明 · GPU Monitor" data-title-en="Cluster guide · GPU Monitor">
   <script src="theme.js"></script>
   <div class="wrap">
     <header class="slurm-help-head">
-      <h1>集群使用说明 <span lang="en">Cluster guide</span></h1>
-      <p>这是一张占位页面。部署时把 Slurm 页面里的文档链接换成你们自己的说明地址。
-        <span lang="en">Placeholder page. Point the Slurm documentation links at your own guide when you deploy.</span></p>
+      <span class="slurm-help-lang">
+        <a href="#" data-lang="en" data-switch-locale="zh" lang="zh-CN">中文</a>
+        <a href="#" data-lang="zh" data-switch-locale="en" lang="en">English</a>
+      </span>
+      <h1 data-lang="zh">集群说明</h1>
+      <h1 data-lang="en" lang="en">Cluster guide</h1>
+      <p data-lang="zh">这个集群的管理员还没有给监控页面配上自己的说明，所以链接到了 GPU Monitor 自带的这一页。“闲置规则”和“卡时口径”写的是监控页面怎么算；登录、提交和排队的具体规定，以集群管理员的通知为准。</p>
+      <p data-lang="en" lang="en">This cluster's administrators have not linked their own documentation yet, so the
+        monitoring page links to this page, which ships with GPU Monitor. "Idle rules" and "Card-hour accounting"
+        describe how the monitoring page computes its figures; for how to log in, submit jobs and queue, the
+        cluster's own rules apply.</p>
     </header>
+
     <section class="panel" id="guide">
-      <h3>使用说明 <span lang="en">User guide</span></h3>
-      <p>在这里填写集群的使用说明：怎么登录、怎么提交作业、有哪些分区和 QoS。
-        <span lang="en">Describe how to log in, submit jobs, and which partitions and QoS exist.</span></p>
+      <h3 data-lang="zh">使用说明</h3>
+      <h3 data-lang="en" lang="en">User guide</h3>
+      <p data-lang="zh">怎么登录、有哪些分区和 QoS、每人能用多少资源，由各个集群自己规定，请向集群管理员索取。常用的 Slurm 命令：</p>
+      <p data-lang="en" lang="en">How to log in, which partitions and QoS exist, and how much each person may use are
+        set by each cluster; ask its administrators. Common Slurm commands:</p>
+      <ul data-lang="zh">
+        <li><code>sinfo</code> 查看分区和节点状态；<code>squeue --me</code> 查看自己的作业。</li>
+        <li><code>sbatch</code> 提交批处理脚本，<code>srun</code> 运行交互或并行任务，<code>scancel</code> 取消作业。</li>
+        <li>入门教程见 Slurm 官方的 <a href="https://slurm.schedmd.com/quickstart.html" rel="noreferrer">Quick Start User Guide</a>。</li>
+      </ul>
+      <ul data-lang="en" lang="en">
+        <li><code>sinfo</code> shows partitions and node states; <code>squeue --me</code> shows your own jobs.</li>
+        <li><code>sbatch</code> submits a batch script, <code>srun</code> runs an interactive or parallel task, and <code>scancel</code> cancels a job.</li>
+        <li>For a walkthrough, see Slurm's <a href="https://slurm.schedmd.com/quickstart.html" rel="noreferrer">Quick Start User Guide</a>.</li>
+      </ul>
     </section>
+
     <section class="panel" id="queue">
-      <h3>排队说明 <span lang="en">Queueing</span></h3>
-      <p>在这里填写排队规则：优先级怎么算、常见的排队原因各表示什么、等多久算不正常。
-        <span lang="en">Explain how priority works, what the common pending reasons mean, and how long a wait is unusual.</span></p>
+      <h3 data-lang="zh">排队说明</h3>
+      <h3 data-lang="en" lang="en">Queueing</h3>
+      <p data-lang="zh">排队中的作业在 Slurm 里是 PENDING，监控页面显示 Slurm 给出的原因和已经等了多久，虚线方格是它申请的卡。常见原因：</p>
+      <p data-lang="en" lang="en">A queued job is PENDING in Slurm. The monitoring page shows the reason Slurm gives and
+        how long the job has waited; dashed squares are the cards it asked for. Common reasons:</p>
+      <ul data-lang="zh">
+        <li><code>Priority</code>：前面有优先级更高的作业。</li>
+        <li><code>Resources</code>：在等足够的空闲资源，通常排在下一批。</li>
+        <li><code>Dependency</code>：在等它依赖的作业结束。</li>
+        <li><code>QOSMax…</code>、<code>AssocGrp…</code>：达到了 QoS 或账户的限额，等自己的作业释放资源。</li>
+      </ul>
+      <ul data-lang="en" lang="en">
+        <li><code>Priority</code>: jobs with a higher priority are ahead of it.</li>
+        <li><code>Resources</code>: it waits for enough free resources and is usually next in line.</li>
+        <li><code>Dependency</code>: it waits for a job it depends on to finish.</li>
+        <li><code>QOSMax…</code>, <code>AssocGrp…</code>: a QoS or account limit is reached; it waits until your own jobs release resources.</li>
+      </ul>
+      <p data-lang="zh">完整列表见 Slurm 文档 <a href="https://slurm.schedmd.com/job_reason_codes.html" rel="noreferrer">Job Reason Codes</a>。优先级怎么算、等多久算不正常，以集群管理员的说明为准。</p>
+      <p data-lang="en" lang="en">The full list is in Slurm's <a href="https://slurm.schedmd.com/job_reason_codes.html" rel="noreferrer">Job Reason Codes</a>.
+        How priority is computed and how long a wait is unusual is up to the cluster.</p>
     </section>
+
     <section class="panel" id="idle">
-      <h3>闲置规则 <span lang="en">Idle rules</span></h3>
-      <p>在这里填写闲置提醒的规则：多长时间几乎不用算闲置、提醒发给谁、达到什么条件会取消作业。
-        <span lang="en">State when an allocation counts as idle, who is notified, and when a job may be cancelled.</span></p>
+      <h3 data-lang="zh">闲置规则</h3>
+      <h3 data-lang="en" lang="en">Idle rules</h3>
+      <p data-lang="zh">集群开启闲置判断后，监控页面按作业分到的每一张卡计时：</p>
+      <p data-lang="en" lang="en">When idle tracking is on for a cluster, the monitoring page times each job across
+        every card it was allocated:</p>
+      <ul data-lang="zh">
+        <li>作业的所有卡都没有计算利用率（集群同时看显存时，显存也没有用）才算闲置；任何一张卡在用，就是在用。</li>
+        <li>每张卡都要有新的读数才计时。缺读数、或卡和作业对不上时，状态显示“未知”，连续计时从头算。</li>
+        <li>从启动起就没用过卡的作业：闲置 30 分钟显示“闲置告警”，60 分钟显示“达到取消阈值”。</li>
+        <li>用过之后又闲下来的作业：60 分钟显示“闲置告警”，120 分钟显示“达到取消阈值”。</li>
+        <li>第一次读到时就已经闲着、又看不出启动后是否用过的作业（例如开启监控前就在运行），只显示“观察中”和闲置时长，不告警。</li>
+      </ul>
+      <ul data-lang="en" lang="en">
+        <li>A job is idle only when none of its cards shows compute utilization (and, where the cluster also counts
+          memory, no card memory in use). One busy card means the job is in use.</li>
+        <li>Every card needs a new reading for the timer to advance. A missing reading, or a card that cannot be
+          matched to the job, shows "Unknown" and restarts the count.</li>
+        <li>A job that has not used its cards since it started shows "Idle warning" after 30 minutes and "At
+          cancellation threshold" after 60.</li>
+        <li>A job that was in use and then went idle shows "Idle warning" after 60 minutes and "At cancellation
+          threshold" after 120.</li>
+        <li>A job that is already idle when first read, with no way to tell whether it was used since it started
+          (for example one running before monitoring began), shows only "Observing" and the idle time, without a warning.</li>
+      </ul>
+      <p data-lang="zh">这些状态只在网页上显示。监控页面不会取消作业，也不发通知；是否提醒、是否取消，由集群管理员决定。</p>
+      <p data-lang="en" lang="en">These states are shown on the web page only. The monitoring page does not cancel
+        jobs or send notices; whether to remind anyone or cancel a job is up to the cluster's administrators.</p>
     </section>
+
     <section class="panel" id="accounting">
-      <h3>卡时口径 <span lang="en">Card-hour accounting</span></h3>
-      <p>在这里填写卡时的统计口径：卡数 × 运行时长、只计已结束的分配、按哪个时区和哪一天开始算一周。
-        <span lang="en">Define card-hours (cards × run time), which allocations count, and the timezone and start of the reporting week.</span></p>
+      <h3 data-lang="zh">卡时口径</h3>
+      <h3 data-lang="en" lang="en">Card-hour accounting</h3>
+      <ul data-lang="zh">
+        <li>卡时 = 分到的加速卡数 × Slurm 记账的运行时长，只算已经结束的分配；运行中的作业结束后才计入。</li>
+        <li>一段分配跨过统计窗口的边界时，只算落在窗口里的部分。按用户和 Account 分别汇总。</li>
+        <li>“本周”从页面所示时区的星期一 0 点算起，“上周”是此前完整的七天。</li>
+        <li>记录有冲突或无法安全拆分（例如挂起后又跨过窗口边界）的分配不计入，页面会写明有几条未计入。</li>
+      </ul>
+      <ul data-lang="en" lang="en">
+        <li>Card-hours are the accelerators allocated × the run time in Slurm's accounting, for finished
+          allocations only; a running job counts once it ends.</li>
+        <li>An allocation that crosses the edge of the window counts only for the part inside it. Totals are
+          kept by user and by account.</li>
+        <li>"This week" starts on Monday at 00:00 in the time zone the page shows; "last week" is the full
+          seven days before it.</li>
+        <li>Allocations whose records conflict or cannot be split safely (for example a suspended job that
+          crosses the window edge) are not counted; the page says how many were left out.</li>
+      </ul>
+      <p data-lang="zh">卡时是监控观测到的用量，不是账单。</p>
+      <p data-lang="en" lang="en">Card-hours are observed usage, not a bill.</p>
     </section>
+
+    <footer class="slurm-help-foot">
+      <p data-lang="zh">管理员：在 Slurm 配置的 <code>[clusters.docs]</code> 里把这四个链接换成自己的地址，或写 <code>docs = false</code> 不显示，见 <a href="https://github.com/MrZoyo/cluster-gpu-monitor/blob/main/docs/SLURM.md#集群文档链接" rel="noreferrer">Slurm 指南</a>。</p>
+      <p data-lang="en" lang="en">Administrators: point these four links at your own pages under
+        <code>[clusters.docs]</code> in the Slurm configuration, or hide them with <code>docs = false</code>; see the
+        <a href="https://github.com/MrZoyo/cluster-gpu-monitor/blob/main/docs/SLURM.en.md#cluster-doc-links" rel="noreferrer">Slurm guide</a>.</p>
+    </footer>
   </div>
 </body>
 </html>

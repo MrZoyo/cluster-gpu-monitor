@@ -614,11 +614,19 @@ body[data-theme="light"] .slurm-cell::after { background: color-mix(in srgb, var
 .slurm-help .wrap { max-width: 760px; }
 .slurm-help-head { margin: 8px 0 24px; }
 .slurm-help-head h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; }
-.slurm-help h1 span, .slurm-help h3 span { color: var(--faint); font-weight: 400; font-size: .7em; }
-.slurm-help p { margin: 0; color: var(--table-ink); font-size: 13.5px; line-height: 1.65; }
-.slurm-help p span { display: block; margin-top: 4px; color: var(--muted); font-size: 12.5px; }
+.slurm-help p, .slurm-help li { margin: 0; color: var(--table-ink); font-size: 13.5px; line-height: 1.65; }
+.slurm-help p + p, .slurm-help p + ul, .slurm-help ul + p { margin-top: 10px; }
+.slurm-help ul { margin: 0; padding-left: 1.3em; }
+.slurm-help li + li { margin-top: 4px; }
+.slurm-help code { font-family: var(--mono); font-size: .92em; }
+.slurm-help a { color: inherit; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--faint); }
 .slurm-help .panel { scroll-margin-top: 24px; }
 .slurm-help .panel:target { border-top-color: var(--ink); }
+.slurm-help-foot { margin: 24px 0 8px; }
+.slurm-help-foot p { color: var(--muted); font-size: 12.5px; }
+.slurm-help-lang { float: right; margin-left: 16px; color: var(--muted); font-size: 12.5px; }
+/* theme.js 按站点语言只留一种；脚本没运行时两种都显示 */
+.slurm-help[data-locale="en"] [data-lang="zh"], .slurm-help[data-locale="zh"] [data-lang="en"] { display: none; }
 /* 已完成作业的明细在窄屏上：一张卡片里作业、用户各占一行，其余六项排成三列两行（标签在上），一页 20 个不至于拖得太长 */
 @media (max-width: 760px) {
   .slurm-h-table tbody tr:not(.slurm-h-day) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px; padding: 12px 0 14px; }
