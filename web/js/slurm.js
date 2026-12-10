@@ -688,12 +688,17 @@ window.SlurmUI = (() => {
     const pending = jobs.filter(isPending);
     // 运行中的作业：有闲置提醒的排前面，其余按占卡多少排。
     const running = jobs.filter(job => !isPending(job)).sort((a, b) => flagged(b) - flagged(a) || cardsOf(b) - cardsOf(a));
+    // 省略了作业时，先写整个队列的总数，再写列出了几个。
+    const totals = omittedJobs(raw) && number(raw.sources.jobs.running) != null && number(raw.sources.jobs.pending) != null;
+    const jobCount = (key, rows) => totals
+      ? `${plural(raw.sources.jobs[key], "个作业", "job", "jobs")} · ${t(`列出 ${count(rows.length)} 个`, `${count(rows.length)} listed`)}`
+      : plural(rows.length, "个作业", "job", "jobs");
     const lanes = jobs.length ? el("div", { class: "slurm-lanes" }, [
       lane("running", t("运行中", "Running"), running,
-        `${plural(running.length, "个作业", "job", "jobs")} · ${t(`${cards(running)} 卡`, `${cards(running)} ${cards(running) === "1" ? "card" : "cards"}`)}`,
+        `${jobCount("running", running)} · ${t(`${cards(running)} 卡`, `${cards(running)} ${cards(running) === "1" ? "card" : "cards"}`)}`,
         t("没有运行中的作业", "No running jobs")),
       lane("pending", t("排队中", "Queued"), pending,
-        `${plural(pending.length, "个作业", "job", "jobs")} · ${t(`申请 ${cards(pending)} 卡`, `${cards(pending)} ${cards(pending) === "1" ? "card" : "cards"} requested`)}`,
+        `${jobCount("pending", pending)} · ${t(`申请 ${cards(pending)} 卡`, `${cards(pending)} ${cards(pending) === "1" ? "card" : "cards"} requested`)}`,
         omittedJobs(raw) && number(raw.sources.jobs.pending) > 0
           ? t(`排队的 ${count(raw.sources.jobs.pending)} 个作业未列出`, `${count(raw.sources.jobs.pending)} queued jobs not listed`)
           : t("没有排队的作业", "No queued jobs")),
@@ -777,8 +782,8 @@ window.SlurmUI = (() => {
         },
       }, [label]);
       UI.live(host).replaceChildren(
-        jobTable(cluster, visible.slice(from, from + PAGE_SIZE), features.idle,
-          t("没有符合条件的作业", "No matching jobs")),
+        jobTable(cluster, visible.slice(from, from + PAGE_SIZE), features.idle, omittedJobs(raw)
+          ? t("列出的作业里没有符合条件的。", "No matching jobs among those listed.") : t("没有符合条件的作业", "No matching jobs")),
         last ? el("div", { class: "slurm-pagination" }, [
           page(t("上一页", "Previous"), -1, ui.page === 0),
           el("span", { "aria-live": "polite" }, [`${from + 1}–${Math.min(from + PAGE_SIZE, visible.length)} / ${visible.length}`]),

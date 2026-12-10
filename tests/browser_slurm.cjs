@@ -220,6 +220,26 @@ const web = path.resolve(__dirname, '../web');
       // The job panel's legend only adds what the heatmap legend above it has not explained.
       assert.deepEqual(await board.locator('.pai-legend i').evaluateAll(keys => keys.map(key => key.className)), ['slurm-wait-key']);
       assert.match(await running.locator('[data-job="job-ppu"]').textContent(), /<img src=x onerror=alert\(1\)>/);
+      // Lane captions count the listed rows; when a push left jobs out they lead with the true totals.
+      const caption = lane => lane.locator('.slurm-lane-head .slurm-muted').textContent();
+      assert.equal(await caption(running), locale === 'zh' ? '2 个作业 · 2 卡' : '2 jobs · 2 cards');
+      assert.equal(await caption(queued), locale === 'zh' ? '2 个作业 · 申请 4 卡' : '2 jobs · 4 cards requested');
+      await page.evaluate(() => {
+        window.kept = structuredClone(window.sample);
+        window.sample.jobs = window.sample.jobs.filter(job => job.state === 'RUNNING');
+        window.sample.sources.jobs = { state: 'ok', at: window.sample.collected_at, omitted: 18010, running: 16010, pending: 2000 };
+        return window.draw('overview');
+      });
+      assert.equal(await caption(running), locale === 'zh' ? '16,010 个作业 · 列出 2 个 · 2 卡' : '16,010 jobs · 2 listed · 2 cards');
+      assert.equal(await caption(queued), locale === 'zh' ? '2,000 个作业 · 列出 0 个 · 申请 0 卡' : '2,000 jobs · 0 listed · 0 cards requested');
+      assert.equal(await queued.locator('.note').textContent(), locale === 'zh' ? '排队的 2,000 个作业未列出' : '2,000 queued jobs not listed');
+      await page.evaluate(() => window.draw('jobs'));
+      await page.locator('.slurm-filters select').filter({ has: page.locator('option[value="pending"]') }).selectOption('pending');
+      assert.equal(await page.locator('.slurm-job-results tbody tr').count(), 0);
+      assert.match(await page.locator('.slurm-job-results').textContent(),
+        locale === 'zh' ? /列出的作业里没有符合条件的。/ : /No matching jobs among those listed\./);
+      await page.locator('.slurm-filters select').filter({ has: page.locator('option[value="pending"]') }).selectOption('');
+      await page.evaluate(() => { window.sample = window.kept; return window.draw('overview'); });
       assert.equal(await board.locator('img').count(), 0);
       assert.equal(await running.locator('[data-job="job-cpu"] .slurm-squares').count(), 0);
       assert.match(await running.locator('[data-job="job-cpu"] .slurm-job-usage').textContent(), /^8 (核|cores) · 16 GiB$/);
