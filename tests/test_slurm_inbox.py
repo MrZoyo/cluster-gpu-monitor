@@ -244,6 +244,62 @@ def test_watchdog_marks_an_inbox_cluster_once_per_stale_period(tmp_path):
     assert receiver.check_stale(time.monotonic() + 10) == []
 
 
+class _Gate:
+    """A write lock that signals once a second caller is waiting for it."""
+
+    def __init__(self):
+        import threading
+
+        self._lock = threading.Lock()
+        self._entries = 0
+        self.contended = threading.Event()
+
+    def __enter__(self):
+        self._entries += 1
+        if self._entries >= 2:
+            self.contended.set()
+        self._lock.acquire()
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+
+def test_watchdog_does_not_mark_a_cluster_whose_push_is_being_stored(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("GPUMON_TEST_PUSH_SECRET", SHARED_KEY)
+    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_inbox_cluster(card_memory=False)])
+    store = SlurmStore(settings.db_path)
+    store.init()
+    gate = _Gate()
+    receiver = Inbox(store, settings, lock=gate, port=0)
+    port = receiver.start()
+    ingesting = threading.Event()
+    original = store.ingest
+
+    def ingest(*args):
+        ingesting.set()
+        assert gate.contended.wait(5)  # The watchdog now waits for the write lock this push holds.
+        return original(*args)
+
+    monkeypatch.setattr(store, "ingest", ingest)
+    marked = []
+
+    def watchdog():
+        assert ingesting.wait(5)
+        marked.extend(receiver.check_stale(receiver._accepted[CLUSTER] + settings.stale_after_s))
+
+    thread = threading.Thread(target=watchdog)
+    thread.start()
+    try:
+        assert _post(port, json.dumps(_live()).encode())[0] == 204
+        thread.join(5)
+    finally:
+        receiver.close()
+    assert not thread.is_alive() and marked == []
+    assert store.latest(CLUSTER)[1] is False
+
+
 def test_once_refuses_inbox_only_configuration(tmp_path, monkeypatch, caplog):
     path = tmp_path / "slurm.toml"
     path.write_text(f'enabled = true\ndb_path = "{tmp_path / "slurm.db"}"\n[[clusters]]\nid = "pilot"\n'

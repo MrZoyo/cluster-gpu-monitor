@@ -144,6 +144,7 @@ class Inbox:
     def __init__(self, store: SlurmStore, settings: SlurmSettings, *, lock=None, port: int | None = None):
         self.store = store
         self.settings = settings
+        # Lock order wherever several are held: _work, then lock (the store's writer), then _state.
         self.lock = lock or threading.Lock()
         self.clusters = {cluster.id: cluster for cluster in settings.clusters if cluster.inbox}
         self.port = settings.inbox_port if port is None else port
@@ -179,16 +180,18 @@ class Inbox:
 
     def check_stale(self, now: float | None = None) -> list[str]:
         """Mark each inbox cluster without an accepted envelope for stale_after_s, once per period."""
-        now = time.monotonic() if now is None else now
         period = self.settings.stale_after_s
-        with self._state:
-            due = [cluster_id for cluster_id, at in self._accepted.items()
-                   if now - at >= period and now - self._marked[cluster_id] >= period]
+        # Under the writer lock, which an accepted push holds until its acceptance is recorded, the
+        # decision cannot go stale before the mark is written.
+        with self.lock:
+            now = time.monotonic() if now is None else now
+            with self._state:
+                due = [cluster_id for cluster_id, at in self._accepted.items()
+                       if now - at >= period and now - self._marked[cluster_id] >= period]
+                for cluster_id in due:
+                    self._marked[cluster_id] = now
             for cluster_id in due:
-                self._marked[cluster_id] = now
-        for cluster_id in due:
-            log.warning("No Slurm envelope accepted for %s in %s s", cluster_id, period)
-            with self.lock:
+                log.warning("No Slurm envelope accepted for %s in %s s", cluster_id, period)
                 self.store.mark_failure(cluster_id)
         return due
 
@@ -240,10 +243,9 @@ class Inbox:
             return 422
         with self.lock:
             stored = self.store.ingest(snapshot, cluster, self.settings)
-        if not stored:
-            return 409
-        self.accepted(cluster.id)
-        return 204
+            if stored:
+                self.accepted(cluster.id)
+        return 204 if stored else 409
 
 
 class InboxServer(ThreadingMixIn, HTTPServer):
