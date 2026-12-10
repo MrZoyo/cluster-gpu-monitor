@@ -179,8 +179,12 @@ class Inbox:
             self._accepted[cluster_id] = time.monotonic()
 
     def check_stale(self, now: float | None = None) -> list[str]:
-        """Mark each inbox cluster without an accepted envelope for stale_after_s, once per period."""
+        """Mark each inbox cluster without an accepted envelope for stale_after_s, once per period.
+
+        Return the clusters marked; one whose mark could not be stored is tried again at the next check.
+        """
         period = self.settings.stale_after_s
+        marked = []
         # Under the writer lock, which an accepted push holds until its acceptance is recorded, the
         # decision cannot go stale before the mark is written.
         with self.lock:
@@ -188,12 +192,17 @@ class Inbox:
             with self._state:
                 due = [cluster_id for cluster_id, at in self._accepted.items()
                        if now - at >= period and now - self._marked[cluster_id] >= period]
-                for cluster_id in due:
-                    self._marked[cluster_id] = now
             for cluster_id in due:
                 log.warning("No Slurm envelope accepted for %s in %s s", cluster_id, period)
-                self.store.mark_failure(cluster_id)
-        return due
+                try:
+                    self.store.mark_failure(cluster_id)
+                except Exception as exc:  # noqa: BLE001 - the collector loop must go on
+                    log.error("Slurm inbox %s could not be marked failed (%s)", cluster_id, type(exc).__name__)
+                    continue
+                with self._state:
+                    self._marked[cluster_id] = now
+                marked.append(cluster_id)
+        return marked
 
     def receive(self, cluster_id: str, headers, read_body) -> int:
         """Check, verify, normalize and store one request; return the HTTP status."""

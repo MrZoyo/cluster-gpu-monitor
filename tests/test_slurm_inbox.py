@@ -253,6 +253,28 @@ def test_watchdog_marks_an_inbox_cluster_once_per_stale_period(tmp_path):
     assert receiver.check_stale(time.monotonic() + 10) == []
 
 
+def test_watchdog_survives_a_storage_error_and_retries(tmp_path, monkeypatch, caplog):
+    import sqlite3
+
+    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_inbox_cluster()])
+    store = SlurmStore(settings.db_path)
+    store.init()
+    receiver = Inbox(store, settings, port=0)
+    stale = receiver._accepted[CLUSTER] + settings.stale_after_s
+    original = store.mark_failure
+
+    def locked(cluster_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "mark_failure", locked)
+    assert receiver.check_stale(stale) == []
+    assert "OperationalError" in caplog.text
+    monkeypatch.setattr(store, "mark_failure", original)
+    # The failed mark is retried at the next check, not a whole period later.
+    assert receiver.check_stale(stale + 1) == [CLUSTER]
+    assert store.latest(CLUSTER)[1] is True
+
+
 class _Gate:
     """A write lock that signals once a second caller is waiting for it."""
 
