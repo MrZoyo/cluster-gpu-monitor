@@ -172,9 +172,26 @@ def test_job_hostlists_share_one_expansion_budget(monkeypatch):
                     job_resources={"nodes": {"list": every_node, "count": 1024}, "cpus": 16})
                for job_id in range(1, 5001)]
     with pytest.raises(source_module.SnapshotTooLarge):
-        normalize_jobs(records, _config())
+        normalize_jobs(records, _config(), source_module.NameBudget())
     # Expansion stops at the budget instead of naming 5000 x 2 x 1024 nodes.
     assert expanded[0] <= source_module.MAX_JOB_NODE_NAMES
+
+
+def test_the_source_service_takes_queues_beyond_the_push_budgets():
+    # 5000 running jobs on seven nodes each name 70,000 nodes: more than a pushed envelope may.
+    hostlists = [f"node[{j * 7 % 1017 + 1:04d}-{j * 7 % 1017 + 7:04d}]" for j in range(5000)]
+    jobs = [_job(j + 1, nodes=hostlist, gres_detail=[], tres_req_str="cpu=16", tres_alloc_str="cpu=16",
+                 job_resources={"nodes": {"list": hostlist, "count": 7}, "cpus": 16}) for j, hostlist in enumerate(hostlists)]
+    outputs = {"nodes": _envelope("nodes", [_node()]), "partitions": _envelope("partitions", [_partition()]),
+               "jobs": _envelope("jobs", jobs)}
+
+    async def command(argv, **kwargs):
+        return next(outputs[field] for field, args in SLURM_COMMANDS.items() if argv == args)
+
+    source = SlurmSource(_config(), command=command)
+    asyncio.run(source.poll())
+    assert source.sources["jobs"]["state"] == "ok"
+    assert len(json.loads(source.body)["jobs"]) == 5000
 
 
 def test_a_realistic_queue_fits_the_expansion_budget():
@@ -222,10 +239,11 @@ def test_repeated_gres_entries_for_one_node_stop_accumulating(monkeypatch):
 def test_job_card_indices_share_one_budget(monkeypatch):
     monkeypatch.setattr(source_module, "MAX_JOB_CARDS", 4)
     _, locations = normalize_jobs([_job(gres_detail=["ppu:2(IDX:0,3)"]), _job(42, gres_detail=["ppu:2(IDX:1,2)"])],
-                                  _config())
+                                  _config(), source_module.NameBudget())
     assert locations == {"41": {"node001": {"ppu": [0, 3]}}, "42": {"node001": {"ppu": [1, 2]}}}
     with pytest.raises(source_module.SnapshotTooLarge):
-        normalize_jobs([_job(job_id, gres_detail=["ppu:2(IDX:0,3)"]) for job_id in (41, 42, 43)], _config())
+        normalize_jobs([_job(job_id, gres_detail=["ppu:2(IDX:0,3)"]) for job_id in (41, 42, 43)], _config(),
+                       source_module.NameBudget())
 
 
 def test_device_lists_stop_expanding_past_one_node_of_cards(monkeypatch):

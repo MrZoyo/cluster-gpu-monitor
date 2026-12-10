@@ -237,7 +237,8 @@ class Inbox:
             if envelope.cluster_id != cluster.id:
                 return 422
             snapshot = normalize(envelope, cluster, int(time.time()))
-        except SnapshotTooLarge:
+        except SnapshotTooLarge as exc:
+            log.warning("Slurm envelope for %s is too large: %s", cluster.id, exc)  # Fixed text, no content.
             return 413
         except (ValueError, RecursionError):
             return 422

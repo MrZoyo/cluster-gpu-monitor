@@ -15,7 +15,7 @@ from .config import ClusterSettings
 from .model import ClusterID, Snapshot, Time
 from .source import (
     MAX_CARDS_PER_NODE, MAX_NODES, MAX_ROWS, SLURM_COMMANDS, SLURM_OUTPUT_LIMIT, GresName, SourceConfig,
-    SnapshotTooLarge, SourceError, _cards, _metric, build_snapshot, normalize_section, slurm_section, telemetry_state,
+    NameBudget, SnapshotTooLarge, SourceError, _cards, _metric, build_snapshot, normalize_section, slurm_section, telemetry_state,
     validate_rows,
 )
 
@@ -193,7 +193,7 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
             records, partial = slurm_section(
                 field, section.rows, cluster.id, data_parser=section.data_parser, cluster=section.cluster,
                 errors=section.errors, warnings=section.warnings)
-            normalized, found = normalize_section(field, records, config)
+            normalized, found = normalize_section(field, records, config, NameBudget())
             rows[field] = validate_rows(field, normalized)
         except SnapshotTooLarge:
             raise

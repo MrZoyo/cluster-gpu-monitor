@@ -29,6 +29,7 @@ TELEMETRY_OUTPUT_LIMIT = 128 * 1024
 MAX_NODES = 1024
 MAX_ROWS = {"nodes": MAX_NODES, "jobs": 5000, "partitions": 128, "accounting": 5000}
 MAX_CARDS_PER_NODE = 256
+# Budgets for one pushed jobs section; the source service reads its own controller and has none.
 # Node names expanded from the hostlists of one jobs section. A running job names its nodes twice
 # (`nodes` and `job_resources.nodes.list`), so this admits 32 jobs that each span MAX_NODES nodes,
 # or 5000 jobs on six nodes each. At 128-byte names that is about 8 MiB of names, the size of a
@@ -425,7 +426,7 @@ def _job_id(record: dict) -> str:
 
 
 def _allocated_details(
-    record: dict, nodes: list[str], names: tuple[str, ...], budget: NameBudget,
+    record: dict, nodes: list[str], names: tuple[str, ...], budget: NameBudget | None,
 ) -> tuple[int | None, dict[str, dict[str, list[int]]]]:
     # 26.05 emits one GRES detail string for each node in job_resources.nodes.list.
     resources = _object(_object(record.get("job_resources")).get("nodes"))
@@ -457,7 +458,8 @@ def _allocated_details(
                 if set(found).intersection(parsed):
                     repeated.add(name)
                     continue
-                budget.take_cards(len(parsed))
+                if budget is not None:
+                    budget.take_cards(len(parsed))
                 found.extend(parsed)
         indices = {name: found for name, found in by_name.items() if name not in repeated}
         if indices:
@@ -497,11 +499,10 @@ def _requested_gpus(record: dict, tres: dict[str, int | None] | None, names: tup
 
 
 def normalize_jobs(
-    records: list[dict], config: SourceConfig,
+    records: list[dict], config: SourceConfig, budget: NameBudget | None = None,
 ) -> tuple[list[dict], dict[str, dict[str, dict[str, list[int]]]]]:
     jobs = []
     assignments = {}
-    budget = NameBudget()
     for record in records:
         states = _strings(record.get("job_state"))
         state = "+".join(states) or "UNKNOWN"
@@ -716,12 +717,13 @@ def _slurm_rows(output: str, field: str, cluster_id: str) -> tuple[list[dict], b
     )
 
 
-def normalize_section(field: str, records: list[dict], config: SourceConfig) -> tuple[list[dict], dict]:
+def normalize_section(field: str, records: list[dict], config: SourceConfig,
+                      budget: NameBudget | None = None) -> tuple[list[dict], dict]:
     """Normalize one core section; for jobs, also return the GRES device indices each job holds."""
     if field == "nodes":
         return normalize_nodes(records, config), {}
     if field == "jobs":
-        return normalize_jobs(records, config)
+        return normalize_jobs(records, config, budget)
     return normalize_partitions(records), {}
 
 
@@ -807,9 +809,11 @@ class SlurmSource:
         self._rows[field] = validate_rows(field, rows)
         self.sources[field] = {"state": "partial" if partial else "ok", "at": int(time.time())}
 
-    def _failed(self, field: str) -> None:
+    def _failed(self, field: str, error: Exception | None = None) -> None:
         self.sources[field] = {"state": "error", "at": self.sources.get(field, {}).get("at")}
-        LOG.warning("Slurm %s collection failed", field)
+        # A SourceError says what failed in fixed words; other errors may quote output, so only their type.
+        reason = str(error) if isinstance(error, SourceError) else type(error).__name__ if error else "no readings"
+        LOG.warning("Slurm %s collection failed (%s)", field, reason)
 
     async def _accounting(self, env: dict[str, str]) -> None:
         if not self.config.accounting_lookback_hours:
@@ -829,8 +833,8 @@ class SlurmSource:
         try:
             result = await self.command(args, timeout=self.config.command_timeout_seconds, limit=SLURM_OUTPUT_LIMIT, env=env)
             self._record("accounting", parse_sacct(result, gres_names=self.config.gres_names))
-        except ValueError:
-            self._failed("accounting")
+        except ValueError as exc:
+            self._failed("accounting", exc)
 
     async def _telemetry(self, nodes: list[dict], env: dict[str, str]) -> dict[str, list[dict]]:
         enabled = self.config.telemetry_nodes
@@ -900,8 +904,8 @@ class SlurmSource:
                 if section == "jobs":
                     assigned = found
                 self._record(section, rows, partial=partial)
-            except ValueError:
-                self._failed(section)
+            except ValueError as exc:
+                self._failed(section, exc)
         await self._accounting(env)
         if not all(section in self._rows for section in SLURM_COMMANDS):
             return
