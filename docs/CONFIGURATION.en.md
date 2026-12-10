@@ -15,6 +15,8 @@ Bare-metal monitoring uses the following two private configuration files (`.giti
 
 Optional PAI monitoring uses a separate `config/pai.toml`, not fields in `settings.toml`. See [PAI configuration](PAI.en.md#configuration) for fields and defaults. `gpumon config-check` validates bare-metal settings; the PAI collector validates its own configuration on startup.
 
+Optional Slurm also uses a file of its own, `config/slurm.toml`; see [slurm.toml](#slurmtoml-optional-slurm) below.
+
 Start by copying from examples:
 
 ```bash
@@ -379,6 +381,43 @@ Validation also requires `max_concurrency * ssh_output_limit_bytes <= 64 MiB` so
 SSH output cannot grow without bound. Parsing retains at most 4,096 process samples per host
 and 65,536 per round. On abnormal overflow, GPU/host metrics are kept while that host's process
 details are omitted and a warning is stored in collector status.
+
+## slurm.toml (optional Slurm)
+
+Optional Slurm uses a separate `config/slurm.toml` (or the file named by `GPUMON_SLURM_CONFIG`),
+copied from [slurm.example.toml](../config/slurm.example.toml). Without the file, or with
+`enabled = false`, no Slurm route is registered. The Monitor-side collector validates it on
+startup; data flow, push mode and idle tracking are described in the [Slurm guide](SLURM.en.md).
+
+| Top-level key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Restart Web after changing it |
+| `db_path` | `data/slurm.db` | Relative paths resolve from `GPUMON_ROOT` |
+| `poll_interval_s` | `120` | Pull interval, 30–900 seconds; also the snapshot interval of clusters without `interval_s` |
+| `request_timeout_s` | `8` | Pull request timeout, 1–30 seconds |
+| `stale_after_s` | `480` | Age after which a snapshot is stale, 60–3600 seconds; at least twice `poll_interval_s` and every `interval_s` |
+| `retention_hours` | `24` | How long snapshots are kept, 1–72 hours |
+| `ranking_timezone` | `Asia/Shanghai` | Time zone for the weeks and days of the ranking and finished jobs |
+| `inbox_host` / `inbox_port` | `127.0.0.1` / `9897` | Push receiver address, loopback only; listens only when a cluster sets `inbox = true` |
+
+Each `[[clusters]]` entry (at most 16):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `id`, `name` | required | `id` matches the source service or push sender |
+| `group_label` | "Hardware group" | Page name for node groups; takes a [localized map](#localized-custom-text) |
+| `source_url` + `token_env` / `replay_file` / `inbox = true` + `secret_env` | exactly one | Pull from a source service / read a replay file / receive pushes; the secret behind `secret_env` needs at least 32 bytes |
+| `gres_names`, `group_feature_prefix`, `jobs_complete` | `["gpu", "ppu"]`, `""`, `false` | Used when the Monitor normalizes a push cluster; a pulled cluster takes them from its source service |
+| `card_memory` | `true` | Set `false` when card telemetry has no memory; the page then shows none |
+| `idle_uses_memory` | `true` | Set `false` to judge idle by compute utilization alone |
+| `interval_s` | unset | This cluster's snapshot interval (such as its push interval), 30–900 seconds |
+| `history_enabled`, `ranking_enabled` | `false` | Finished jobs and ranking; need accounting data |
+| `idle_enabled` | `false` | Idle tracking; needs `jobs_complete = true` |
+| `[clusters.docs]` / `docs = false` | placeholder page | The four doc links at the page bottom; see [cluster doc links](SLURM.en.md#cluster-doc-links) |
+
+The cluster-side source service has its own
+[slurm-source.example.toml](../config/slurm-source.example.toml); the push sender is configured as
+described in [contrib/slurm-push](../contrib/slurm-push/README.md).
 
 ---
 

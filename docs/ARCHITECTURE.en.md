@@ -51,6 +51,20 @@ idle-time capacity are distinct; see the [PAI guide](PAI.en.md) for semantics an
 The weekly API reads hourly history using the configured IANA timezone, first weekday and rollover time.
 The page, CSV and synthetic demo share that calendar rule; fractional boundary hours are apportioned by overlap.
 
+## Optional Slurm data flow
+
+Slurm snapshots arrive by one of two routes into one separate `slurm.db`. When pulling, a read-only
+source service on the cluster side reads the Slurm CLI and per-card metrics, and the Monitor-side
+collector fetches its snapshot on a timer. When pushing, a standard-library script on a cluster
+host signs trimmed raw output and POSTs it to the Monitor, where the Monitor-side collector checks
+the signature on a loopback port and builds the snapshot with the same parsing functions. Web only
+reads the database: it holds no token or secret, receives no pushes, and page requests never query
+Slurm. Disabled Slurm has no registered routes.
+
+Jobs are attributed to Slurm usernames and are not merged with bare-metal or PAI usage. Snapshots
+are kept for 24 hours by default; finished allocations feed the finished-job list and the
+card-hour ranking. Endpoints, limits and idle tracking are described in the [Slurm guide](SLURM.en.md).
+
 ## Modules
 
 Bare-metal monitoring is the base. A platform such as PAI or Slurm is an optional module next to it, with

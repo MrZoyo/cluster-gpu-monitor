@@ -27,8 +27,9 @@ need no agent, scheduler, or root access.
 Optionally monitor Alibaba Cloud PAI quotas, nodes, DSW/DLC workloads, and user usage, or a Slurm
 cluster's nodes, job queue, and per-card heatmap. Each resource type keeps separate accounting. Both
 modules are disabled by default, and installations without them retain the bare-metal UI and setup.
-The Slurm module needs one extra read-only source service on the cluster side; compute nodes still
-run no resident program.
+Slurm data comes either from a read-only source service on the cluster side that the Monitor pulls,
+or from a standard-library script on a cluster host that pushes it; compute nodes run no resident
+program either way.
 
 [Live demo](https://mrzoyo.github.io/cluster-gpu-monitor/) ·
 [Documentation](docs/README.en.md) ·
@@ -69,7 +70,7 @@ fleets, second-level alerts, quotas, or billing.
 - **NVIDIA and AMD:** auto-detect `nvidia-smi`, `amd-smi`, or `rocm-smi`; set `vendor` in the
   inventory for known hosts to skip the extra per-round detection.
 - **Optional PAI monitoring:** read cloud APIs into a separate SQLite snapshot for quotas, GPUs, workload charts, and weekly feature/user audits of occupied GPU time, compute efficiency and borrowing within owned capacity (configurable weekly rollover); disabled by default.
-- **Optional Slurm monitoring:** a read-only service on the cluster side reads Slurm and per-card metrics into a snapshot; pages show the node heatmap, jobs, and queue, with CPU-only jobs in the same list. Compute nodes run no resident program; disabled by default.
+- **Optional Slurm monitoring:** the Monitor pulls snapshots from a read-only service on the cluster side or receives signed pushes from a cluster host; pages show the node heatmap, jobs and queue (CPU-only jobs in the same list), the allocation trend, idle notices, finished jobs and a card-hour ranking. Compute nodes run no resident program; disabled by default.
 - **Page recovery guidance:** loading failures and incompatible responses show the force-reload shortcut for the operating system.
 - **Small self-hosted stack:** SQLite, FastAPI, vanilla JavaScript, and bundled ECharts; no frontend
   build step.
@@ -122,10 +123,20 @@ The PAI data in the [live demo](https://mrzoyo.github.io/cluster-gpu-monitor/) i
 
 ## Enable Slurm (optional)
 
-Follow the [Slurm guide](docs/SLURM.en.md) to run the read-only source service on the cluster side,
-then configure `config/slurm.toml` and the Monitor-side pull process. Web reads the local snapshot
-and never queries Slurm on a page refresh. Ordinary installations need no Slurm configuration and
-expose neither Slurm navigation nor `/api/slurm/*` routes.
+Data arrives one of two ways; pick the one the cluster's network allows. See the
+[Slurm guide](docs/SLURM.en.md) for details:
+
+- **Pull:** run the read-only source service on the cluster side; the Monitor-side collector fetches
+  its snapshot on a timer. Use it when the Monitor can reach into the cluster.
+- **Push:** a cluster host runs the single-file script in [contrib/slurm-push](contrib/slurm-push/README.md)
+  (Python 3.6 or later, standard library only), which signs trimmed Slurm output and POSTs it to the
+  Monitor on a timer. The Monitor-side collector receives it on a loopback port behind a reverse proxy
+  that forwards only `POST /ingest/slurm/*`. Use it when the cluster can only connect outward and
+  cannot run the source service.
+
+Both need `config/slurm.toml` and a long-running Monitor-side collector. Web reads the local
+snapshot and never queries Slurm on a page refresh. Ordinary installations need no Slurm
+configuration and expose neither Slurm navigation nor `/api/slurm/*` routes.
 
 ## Two deployment paths
 
@@ -221,8 +232,9 @@ and rollback.
   validation on real AMD hardware.
 - The Slurm module targets Slurm 26.05 and reads per-card metrics from NVIDIA and PPU cards. Node,
   partition and accounting parsing has been checked against output from one real Slurm 26.05
-  cluster. Per-card attribution of running jobs and card telemetry are tested against constructed
-  samples only, and the module has not yet been verified end to end on a real cluster. Jobs are
+  cluster, and push mode (with a PPU per-card digest) runs on one real Slurm 26.05 cluster. The
+  pull-mode source service, its card telemetry over SSH and the NVIDIA adapter are tested against
+  constructed samples only. Jobs are
   attributed by Slurm username and are not merged with bare-metal or PAI usage.
 - SQLite suits small and medium self-managed fleets, not thousand-node high-frequency telemetry.
 - The project has no built-in login, authorization system, or alerting engine. Network controls and

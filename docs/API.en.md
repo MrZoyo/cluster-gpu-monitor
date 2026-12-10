@@ -2,7 +2,9 @@
 
 [简体中文](API.md) | English | [Documentation index](README.en.md)
 
-This page documents the bare-metal summary. PAI has separate [API documentation](PAI.en.md#read-only-api) and is excluded from the anonymous summary.
+This page documents the bare-metal summary. PAI has separate [API documentation](PAI.en.md#read-only-api);
+the Slurm read-only API and push endpoint are listed under [Slurm API](#slurm-api) at the end. Neither is
+part of the anonymous summary.
 
 `GET /api/v1/gpu-summary` returns recent utilization for all non-retired hosts in one
 JSON response. It accepts no query parameters. Operators can make this one GET
@@ -177,3 +179,34 @@ GPU failures or expired samples yield null utilization while `sampled_at` retain
 observation. Host heartbeats and collection attempts expire after `max(120,4*poll_interval_s)` seconds,
 including cached responses. Recent averages use per-observation sampling weights.
 See [adaptive probing](ADAPTIVE_PROBING.en.md) for settings, dependencies and upgrade notes.
+
+## Slurm API
+
+With Slurm enabled, Web registers these read-only endpoints. Like the pages, they sit behind the
+authenticated site and are not part of the anonymous summary:
+
+| Endpoint | Content |
+| --- | --- |
+| `/api/slurm/status` | Enabled state, poll interval and the configured clusters |
+| `/api/slurm/{id}/overview` | One cluster's current snapshot: nodes, card readings, jobs, partitions, source states, summary and doc links |
+| `/api/slurm/{id}/series` | Allocation trend or per-card curves; `hours` 1–24 (default 1), optional `node`, `index` (needs `node`) or `job` |
+| `/api/slurm/{id}/history` | Finished jobs, newest first; `limit` 1–1000 (default 200); needs `history_enabled` |
+| `/api/slurm/{id}/ranking` | Card-hour ranking, `window=week` (default) or `last_week`; needs `ranking_enabled` |
+
+The push-mode endpoint is not served by Web: the Monitor-side Slurm collector receives
+`POST /ingest/slurm/{id}` on a loopback port (default `127.0.0.1:9897`) behind a reverse proxy. A
+request needs `Content-Length` (chunked transfer is refused), is signed with `X-Gpumon-Timestamp`
+and `X-Gpumon-Signature` (HMAC-SHA256), and may be gzip-compressed. Main limits:
+
+| Item | Limit | Beyond it |
+| --- | --- | --- |
+| Body on the wire | 2 MiB | 413 |
+| Decompressed JSON | 8 MiB | 413 |
+| Timestamp versus the receiver's clock | ±120 seconds | 401 (a wrong key is also 401) |
+| `collected_at` | Newer than the stored snapshot, at most 150 seconds ahead | 409 / 422 |
+| Connections read at once | 4 | 503 |
+| Per-card digest | 16,384 cards in all | 422 |
+
+Success is 204 with no body. The signature format, the limits on expanded node names and card
+indices, and the sender's rules for leaving jobs out are in
+[push mode in the Slurm guide](SLURM.en.md#push-mode).

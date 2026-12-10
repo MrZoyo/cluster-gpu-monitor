@@ -2,11 +2,11 @@
 
 简体中文 | [English](SLURM.en.md) | [文档目录](README.md) | [项目首页](../README.md)
 
-Slurm 模块默认关闭。启用后，每个页面读取一个集群的快照。配置多个集群时，从 Slurm 页顶部切换。总览按物理分组显示逐卡热图，每个节点块带 CPU 和内存的分配比例；热图下面的作业面板把运行中和排队中的作业画成一块块方格，一格一张卡，指到一个作业会标出它所在的节点和卡。没分出去的卡是空心格，排队作业申请的卡是虚线格，有闲置提醒的作业所占的卡带一圈提醒色。节点超过 24 台时热图换成不写数字的小方格，读数在悬停提示里。节点与作业可下钻。作业列表默认包含 CPU-only 作业，支持按 Partition、状态和资源类型筛选。
+Slurm 模块默认关闭。启用后，每个页面读取一个集群的快照。配置多个集群时，从 Slurm 页顶部切换；首页为每个集群放一张卡片，显示分配、实测计算均值和运行、排队作业数。Slurm 页分总览、节点、作业，以及按需开启的已完成作业和排行。总览顶部是加速卡、CPU、内存的分配和作业数；左边按物理分组显示逐卡热图，每个节点块带 CPU 和内存的分配比例；右边的作业面板把运行中和排队中的作业画成一块块方格，一格一张卡，指到一个作业会标出它所在的节点和卡。作业面板比一屏长时，热图在滚动时停在屏幕上。加速卡分配趋势横跨在两栏下面。没分出去的卡是空心格，排队作业申请的卡是虚线格，有闲置提醒的作业所占的卡带一圈提醒色。节点超过 24 台时热图换成不写数字的小方格，读数在悬停提示里。节点与作业可下钻，单卡和作业有各自的曲线。作业列表默认包含 CPU-only 作业，支持按 Partition、状态和资源类型筛选。
 
 不创建 `config/slurm.toml`，或保持 `enabled = false`，即可继续使用原有页面。此时不注册 `/api/slurm/*`，页面上也没有 Slurm 入口。修改启用状态后须重启 Web。
 
-节点、分区和记账的解析已用一个真实 Slurm 26.05 集群的输出核对；运行中作业的逐卡归属和卡指标采集目前只有构造样本测试，整套流程尚未在真实集群上闭环验证。
+节点、分区和记账的解析已用一个真实 Slurm 26.05 集群的输出核对。推送模式（含 PPU 逐卡摘要和按 GRES 序号的作业归属）已在一个真实 Slurm 26.05 集群上运行。拉取模式的采集服务、它经 SSH 读取的卡指标和 UUID 映射，以及 NVIDIA 适配，目前只有构造样本测试，尚未在真实集群上闭环验证。
 
 ## 数据链路
 
@@ -30,7 +30,7 @@ Slurm 模块默认关闭。启用后，每个页面读取一个集群的快照�
 ## 控制侧服务
 
 1. 在 Slurm 控制节点，或其他装有本集群 Slurm 客户端的可信主机上，用专用服务身份运行采集服务。客户端版本须与集群匹配。首版适配 Slurm 26.05 的 `data_parser/v0.0.45`。
-2. 复制 [slurm-source.example.toml](../config/slurm-source.example.toml) 为私有配置。填入集群 ID、监控的 GRES 名称和采集范围。逐卡指标需要填写 `telemetry_vendor`（`nvidia` 或 `ppu`，单个节点可用 `vendor` 覆盖）、允许查询的计算节点、SSH 身份及已核对的槽位映射。NVIDIA 适配按 `nvidia-smi` 的 CSV 输出实现，尚未在真实的 Slurm NVIDIA 集群上验证；未配置映射时照常显示逐卡指标，作业归属留空。`gres_names` 需要包含该厂商对应的 GRES 名称。每个节点只按一个厂商读取，启用 MIG 的 NVIDIA 卡未做适配。节点需要 Bash、GNU coreutils 和 util-linux `flock`，以限制探测时间并避免堆叠驱动查询。
+2. 复制 [slurm-source.example.toml](../config/slurm-source.example.toml) 为私有配置。填入集群 ID、监控的 GRES 名称和采集范围。逐卡指标需要填写 `telemetry_vendor`（`nvidia` 或 `ppu`，单个节点可用 `vendor` 覆盖）、允许查询的计算节点、SSH 身份及已核对的槽位映射。NVIDIA 适配按 `nvidia-smi` 的 CSV 输出实现，尚未在真实的 Slurm NVIDIA 集群上验证；未配置映射时照常显示逐卡指标，作业归属留空。`gres_names` 需要包含该厂商对应的 GRES 名称。每个节点只按一个厂商读取，启用 MIG 的 NVIDIA 卡未做适配。节点需要 Bash、coreutils 的 `timeout` 和 util-linux `flock`，以限制探测时间并避免堆叠驱动查询。GNU 版和 Ubuntu 25.10 起默认的 Rust 版 `timeout` 都可以：后者超时只结束直接子进程，探测脚本会自己结束整个进程组。卡在内核里的驱动调用仍可能留下来并占着锁，在它退出之前，这台节点的探测都会因拿不到锁而失败，读数显示未知。
 3. 以一个进程启动服务。默认绑定回环地址。跨主机访问可经受控代理转发 HTTPS，或由服务绑定私网地址并配置 TLS。生产的 Monitor 客户端须能验证服务端证书，Bearer token 由双方的运行环境提供。
 
 ```sh
@@ -77,7 +77,7 @@ accounting = ""   # 空字符串表示不显示这一条
 - 集群主机运行 [contrib/slurm-push](../contrib/slurm-push/README.md) 里的单文件脚本（Python 3.6 起可用）。它执行与采集服务相同的 `scontrol`、`squeue` 查询和可选的 `sacct`，只保留解析需要的字段，命令行、工作目录、脚本、环境变量和输出路径都不出集群。站点已有的逐卡数据可以整理成一份摘要随同发送。
 - Monitor 侧采集进程在回环地址上监听，校验签名后用采集服务的同一套解析函数生成版本 1 快照，再写入 `slurm.db`。Web 进程不参与接收，也不多出写接口。
 
-推送内容是一个 JSON 信封（`kind = "gpumon-slurm-raw"`，`version = 1`），含 `cluster_id`、`collected_at`，`sections` 下是 `nodes`、`partitions`、`jobs`（各带 `at`、`ok`、data parser、集群名、警告、错误数和保留下来的原始记录；警告只有空队列的 `Zero jobs to dump` 保留原文，其余只以 `null` 占位）以及可选的 `accounting`（`sacct --parsable2` 原文），另有可选的 `telemetry`。很忙的集群不会因此失败：作业多于发送端的 `max_job_rows`（默认 5000，即 Monitor 的上限）时，发送端先去掉 Monitor 本来就跳过的已结束记录，再按顺序保留：占着设备且不在排队的作业（全部保留）、申请设备的排队作业、其他不在排队的作业、其他排队作业，同类按作业号从小到大；省略的条数随 `jobs` 部分的 `omitted` 发来，同时带上整个队列的运行和排队总数（`running_total`、`pending_total`），进入快照和 overview 接口（`sources.jobs.omitted`、`running`、`pending`），页面和曲线上的运行、排队作业数按总数显示，页面在作业列表上方提示“另有 N 个作业未显示”。占设备的作业都在，所以逐卡归属和闲置判断照常有效；只有这些作业本身就超过上限时，`jobs` 部分才按失败发送。发送前，发送端还按 Monitor 的各项上限（8 MiB JSON、2 MiB 压缩后、JSON 值的个数、快照大小的上界 8 MiB）自查，超出时继续按同样的顺序省略作业，不会发出 Monitor 会拒收的信封。`ok` 为 false 的部分记为采集失败，若还带着发送端保留的上次记录，记录照用，没有记录时这一部分为空并标为失败；节点、作业、分区三部分缺任何一个，整次推送都被拒绝，已有快照保留。逐卡摘要里的 `index` 就是 `telemetry.gres` 这一 GRES 的 Slurm 设备序号，作业的 `gres_detail` 序号直接对应到卡，不需要 UUID 映射表；同一张卡被两个作业认领时，两边都不归属。每一轮都必须先取逐卡摘要、再查询队列：`sampled_at` 比 `jobs` 部分的 `at` 晚 5 秒以上的卡，读数照常显示，但不归属任何作业，因为它可能已属于这份队列里还没有的作业。
+推送内容是一个 JSON 信封（`kind = "gpumon-slurm-raw"`，`version = 1`），含 `cluster_id`、`collected_at`，`sections` 下是 `nodes`、`partitions`、`jobs`（各带 `at`、`ok`、data parser、集群名、警告、错误数和保留下来的原始记录；警告只有空队列的 `Zero jobs to dump` 保留原文，其余只以 `null` 占位）以及可选的 `accounting`（`sacct --parsable2` 原文），另有可选的 `telemetry`。很忙的集群不会因此失败：作业多于发送端的 `max_job_rows`（默认 5000，即 Monitor 的上限）时，发送端先去掉 Monitor 本来就跳过的已结束记录，再按顺序保留：占着设备且不在排队的作业（全部保留）、申请设备的排队作业、其他不在排队的作业、其他排队作业，同类按作业号从小到大；省略的条数随 `jobs` 部分的 `omitted` 发来，同时带上整个队列的运行和排队总数（`running_total`、`pending_total`），进入快照和 overview 接口（`sources.jobs.omitted`、`running`、`pending`），页面和曲线上的运行、排队作业数按总数显示，总览和作业页提示“作业太多，只列出 N 个中的 M 个；占卡的作业都在”。占设备的作业都在，所以逐卡归属和闲置判断照常有效；只有这些作业本身就超过上限时，`jobs` 部分才按失败发送。发送前，发送端还按 Monitor 的各项上限（8 MiB JSON、2 MiB 压缩后、JSON 值的个数、快照大小的上界 8 MiB）自查，超出时继续按同样的顺序省略作业，不会发出 Monitor 会拒收的信封。`ok` 为 false 的部分记为采集失败，若还带着发送端保留的上次记录，记录照用，没有记录时这一部分为空并标为失败；节点、作业、分区三部分缺任何一个，整次推送都被拒绝，已有快照保留。逐卡摘要里的 `index` 就是 `telemetry.gres` 这一 GRES 的 Slurm 设备序号，作业的 `gres_detail` 序号直接对应到卡，不需要 UUID 映射表；同一张卡被两个作业认领时，两边都不归属。每一轮都必须先取逐卡摘要、再查询队列：`sampled_at` 比 `jobs` 部分的 `at` 晚 5 秒以上的卡，读数照常显示，但不归属任何作业，因为它可能已属于这份队列里还没有的作业。
 
 请求是 `POST /ingest/slurm/{cluster_id}`，正文为 JSON，可用 gzip 压缩。请求头 `X-Gpumon-Timestamp` 是 Unix 秒，`X-Gpumon-Signature` 是 HMAC-SHA256（共享密钥，`"{timestamp}\n{cluster_id}\n{正文按发送原样计算的 SHA-256 十六进制}"`）的十六进制值。发送端的 `User-Agent` 是 `gpumon-slurm-push/1`：有的 CDN 会直接拒收 Python 默认的客户端名。Monitor 先验签再解压和解析；时间戳与本机相差超过 120 秒（两端时钟须在 ±120 秒以内；时钟偏差和密钥不对都回 401）、`collected_at` 不比已存快照新（409）、超过 150 秒的未来时间、线上正文超过 2 MiB 或解压后超过 8 MiB（413）都会被拒绝。所有作业的节点列表合计最多展开 65536 个节点名（64 × 1024，足够 5000 个作业各占六台节点，或 32 个作业各占满 1024 台），所有作业持有的卡序号合计最多 262144 个（1024 台 × 256 张，一张卡同一时刻只属于一个作业）；任一项超出时在生成快照之前就以 413 拒绝，并在日志里写明是哪一项。这两项上限只用于推送；采集服务读的是自己的控制器，不受限制。解析 JSON 之前，Monitor 先数一遍字符串以外的数组、对象和逗号，超出最大合法信封所需（按 1024 个节点、5000 个作业、128 个分区和逐卡摘要上限推算）也以 413 拒绝。逐卡摘要合计最多 16384 张卡，超出时整次推送 422（发送端会先把它按失败发送）。主机列表、GRES、TRES 等原始字符串超过 16384 个字符时按无法解析处理，不再拆分。成功返回 204。
 
@@ -135,4 +135,50 @@ server {
         proxy_read_timeout 30s;
     }
 }
+```
+
+## 生产部署
+
+仓库自带的 systemd 单元和 Compose 只运行裸金属服务。和 PAI 一样，Slurm 的 Monitor 侧采集进程由部署方另行安装；
+同一个进程负责拉取（`source_url`）和接收推送（`inbox = true`）。部署时应：
+
+- 用独立的无登录服务账号运行 `python -m gpumon.slurm.collector`，`GPUMON_ROOT` 和 `GPUMON_SLURM_CONFIG` 与 Web 相同。
+  `db_path` 可写绝对路径，放在独立数据目录（例如 setgid 的 `/var/lib/gpumon-slurm`，属组为 Web 所在的组）；
+  UMask 0027 让 Web 能读库、WAL 和 SHM。一个数据库同时只能有一个采集进程，第二个会报错退出。
+- 共享密钥（`secret_env`）或 Bearer token（`token_env`）只注入采集进程，例如 root 0600 的 `EnvironmentFile`；Web 不需要它们。
+- 只有推送集群时，接收进程只在回环地址上收请求，不需要任何出站连接，可以再加 `IPAddressDeny=any`、`IPAddressAllow=localhost`；
+  拉取集群需要能连到采集服务。
+- 按集群规模设内存上限：空闲进程约 45 MiB；解析上限附近的信封（1024 节点、5000 个作业）时峰值约 250 MiB。几十台节点的集群远低于此。
+- Web 在启动时按配置决定是否注册 Slurm 路由，所以先放好 `config/slurm.toml` 再重启 Web；之后每个请求读当前配置，
+  改文档链接这类设置不用重启。回滚到不含 Slurm 的旧版时，停掉 Slurm 采集进程，保留数据库和配置。
+- 推送入口用反向代理转发，Caddy 的写法见[部署指南](DEPLOYMENT.md#65-可选slurm-推送入口)，nginx 的写法见上一节。
+
+```ini
+# /etc/systemd/system/gpumon-slurm-collector.service（示例，按自己的布局改路径）
+[Unit]
+Description=GPU Monitor Slurm collector
+After=network.target
+
+[Service]
+Type=simple
+User=gpumon-slurm
+Group=gpumon
+WorkingDirectory=<ROOT>/current
+Environment=GPUMON_ROOT=<ROOT>
+Environment=GPUMON_SLURM_CONFIG=<ROOT>/config/slurm.toml
+# GPUMON_SLURM_PUSH_SECRET=... 或 GPUMON_SLURM_SOURCE_TOKEN=...；root 0600
+EnvironmentFile=/etc/gpumon-slurm/collector.env
+ExecStart=<ROOT>/current/.venv/bin/python -m gpumon.slurm.collector
+Restart=on-failure
+RestartSec=30
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/gpumon-slurm
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target
 ```

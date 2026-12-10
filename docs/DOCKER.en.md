@@ -3,6 +3,7 @@
 [简体中文](DOCKER.md) | English | [Documentation](README.en.md) | [Project home](../README.en.md)
 
 The supplied Compose configuration deploys bare-metal services. PAI is disabled by default; the image includes neither a cloud CLI nor a configured PAI collector service. See [PAI deployment](PAI.en.md#production-deployment) for the additional setup.
+Slurm is also off by default and Compose runs no Slurm collector; to add one, see [Slurm production deployment](SLURM.en.md#production-deployment).
 
 The project supports two persistent deployment paths:
 

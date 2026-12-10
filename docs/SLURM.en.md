@@ -3,22 +3,30 @@
 [简体中文](SLURM.md) | English | [Documentation](README.en.md) | [Project home](../README.en.md)
 
 The optional Slurm module is disabled by default. Once enabled, each page reads the snapshot of
-one cluster. With several clusters configured, switch between them at the top of the Slurm page.
-The overview shows a per-card heatmap by hardware group; each node block also carries the share of
-its CPUs and memory that is allocated. Below it, a job panel draws running and queued jobs as
-blocks of squares, one square per card, and pointing at a job marks its nodes and cards. A card
+one cluster. With several clusters configured, switch between them at the top of the Slurm page;
+the home page has a card per cluster with its allocation, measured compute mean and running and
+queued job counts. The Slurm page has Overview, Nodes and Jobs tabs, plus Finished jobs and
+Ranking when they are enabled. The overview opens with the allocation of accelerators, CPUs and
+memory and the job counts. On the left, a per-card heatmap by hardware group; each node block also
+carries the share of its CPUs and memory that is allocated. On the right, a job panel draws running
+and queued jobs as blocks of squares, one square per card, and pointing at a job marks its nodes
+and cards. When the job panel is longer than the screen, the heatmap stays on screen while the
+page scrolls. The accelerator allocation trend runs across both columns below them. A card
 that is not allocated is drawn hollow, a card a queued job asked for is dashed, and cards of a job
 with an idle notice carry a ring. Above 24 nodes the heatmap switches to small squares without
-digits; the readings stay in the tooltips. Nodes and
-jobs drill down to detail pages. The job list includes CPU-only jobs by default and filters by partition, state, and resource type.
+digits; the readings stay in the tooltips. Nodes and jobs drill down to detail pages, with curves
+per card and per job. The job list includes CPU-only jobs by default and filters by partition,
+state, and resource type.
 
 Without `config/slurm.toml`, or with `enabled = false`, the site keeps its existing pages. No
 `/api/slurm/*` route is registered and the page has no Slurm entry. Restart Web after changing
 the enabled state.
 
 Node, partition and accounting parsing has been checked against output from one real Slurm 26.05
-cluster. Per-card attribution of running jobs and card telemetry are tested against constructed
-samples only, and the module has not yet been verified end to end on a real cluster.
+cluster. Push mode, including a PPU per-card digest and job attribution by GRES index, runs on one
+real Slurm 26.05 cluster. The pull-mode source service, the card telemetry it reads over SSH with
+its UUID mapping, and the NVIDIA adapter are tested against constructed samples only and have not
+yet been verified end to end on a real cluster.
 
 ## Data flow
 
@@ -62,8 +70,11 @@ coverage. SlurmDBD decides access to history separately. Usernames on the page f
    verified on a real Slurm cluster with NVIDIA cards. Without a mapping, per-card metrics still
    appear and job attribution stays empty. `gres_names` must include the GRES name for that
    vendor. Each node is read as one vendor, and MIG-enabled NVIDIA cards are not supported. Nodes
-   need Bash, GNU coreutils, and util-linux `flock`, which bound the probe time and keep driver
-   queries from piling up.
+   need Bash, the coreutils `timeout`, and util-linux `flock`, which bound the probe time and keep
+   driver queries from piling up. Both GNU `timeout` and the Rust `timeout` that Ubuntu ships from
+   25.10 work: the latter only ends its direct child on timeout, so the probe ends the whole process
+   group itself. A driver call stuck in the kernel can still survive and hold the lock; until it exits,
+   probes of that node fail on the lock and its readings show as unknown.
 3. Start the service as one process. It binds to the loopback address by default. For access from
    another host, forward HTTPS through a controlled proxy, or bind the service to a private
    address and configure TLS. In production the Monitor client must be able to verify the server
@@ -168,7 +179,7 @@ first within each class: every job that is not pending and holds devices (all of
 jobs asking for devices, other jobs that are not pending, other pending jobs. The number left out
 comes as `omitted` in the `jobs` section with the whole queue's running and pending totals
 (`running_total`, `pending_total`), reaches the snapshot and the overview API (`sources.jobs.omitted`,
-`running`, `pending`), the running and queued counts on the page and in the trend use those totals, and the page says "N more jobs not shown" above the job list. Every job
+`running`, `pending`), the running and queued counts on the page and in the trend use those totals, and the overview and job list say "Too many jobs: showing M of N. Every job holding accelerators is listed." Every job
 holding devices is present, so card attribution and idle tracking stay valid; only when those jobs
 alone exceed the limit is the `jobs` section sent as failed. Before sending, the sender also checks
 the Monitor's limits (8 MiB of JSON, 2 MiB compressed, the number of JSON values, an upper bound of
@@ -270,4 +281,60 @@ server {
         proxy_read_timeout 30s;
     }
 }
+```
+
+## Production deployment
+
+The systemd units and Compose file in the repository run the bare-metal services only. As with
+PAI, the deployment installs the Monitor-side Slurm collector itself; the same process pulls
+(`source_url`) and receives pushes (`inbox = true`). When deploying:
+
+- Run `python -m gpumon.slurm.collector` under a dedicated service account without a login, with
+  the same `GPUMON_ROOT` and `GPUMON_SLURM_CONFIG` as Web. `db_path` may be absolute; put it in a
+  data directory of its own (for example a setgid `/var/lib/gpumon-slurm` owned by Web's group) so
+  that, with UMask 0027, Web can read the database, WAL and SHM. Only one collector may run per
+  database; a second one exits with an error.
+- Give the shared secret (`secret_env`) or bearer token (`token_env`) to the collector only, for
+  example through a root-only `EnvironmentFile`; Web does not need them.
+- With push clusters only, the receiver listens on loopback and needs no outbound connection, so
+  `IPAddressDeny=any` with `IPAddressAllow=localhost` can be added; pulled clusters need a route to
+  the source service.
+- Size the memory limit to the cluster: the idle process takes about 45 MiB, and an envelope near
+  the parsing limits (1024 nodes, 5000 jobs) peaks at about 250 MiB. A cluster of a few dozen nodes
+  stays far below that.
+- Web decides at start whether to register the Slurm routes, so put `config/slurm.toml` in place
+  before restarting Web; afterwards every request reads the current configuration, and settings
+  such as doc links need no restart. When rolling back to a release without Slurm, stop the Slurm
+  collector and keep its database and configuration.
+- Route the push endpoint through the reverse proxy: Caddy in the
+  [deployment guide](DEPLOYMENT.en.md#65-optional-slurm-push-endpoint), nginx in the previous section.
+
+```ini
+# /etc/systemd/system/gpumon-slurm-collector.service (an example; adjust the paths to your layout)
+[Unit]
+Description=GPU Monitor Slurm collector
+After=network.target
+
+[Service]
+Type=simple
+User=gpumon-slurm
+Group=gpumon
+WorkingDirectory=<ROOT>/current
+Environment=GPUMON_ROOT=<ROOT>
+Environment=GPUMON_SLURM_CONFIG=<ROOT>/config/slurm.toml
+# GPUMON_SLURM_PUSH_SECRET=... or GPUMON_SLURM_SOURCE_TOKEN=...; root 0600
+EnvironmentFile=/etc/gpumon-slurm/collector.env
+ExecStart=<ROOT>/current/.venv/bin/python -m gpumon.slurm.collector
+Restart=on-failure
+RestartSec=30
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/gpumon-slurm
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target
 ```

@@ -14,6 +14,8 @@
 
 可选 PAI 使用独立的 `config/pai.toml`，不加入 `settings.toml`。启用方式、字段与默认值见 [PAI 配置](PAI.md#配置)。`gpumon config-check` 校验裸金属配置；PAI 在采集器启动时单独校验。
 
+可选 Slurm 同样使用独立的 `config/slurm.toml`，字段见下文 [slurm.toml](#slurmtoml可选-slurm)。
+
 先从样例复制：
 
 ```bash
@@ -391,6 +393,41 @@ Docker 的手工与定时命令见 [Docker Compose 指南](DOCKER.md#7-备份与
 配置校验还要求 `max_concurrency * ssh_output_limit_bytes <= 64 MiB`，避免同时保留过多
 SSH 输出。解析后每台最多保留 4096 条进程样本，整轮最多 65536 条；异常超量时优先
 保留 GPU/主机指标，省略该机进程明细并在采集状态里给出告警。
+
+## slurm.toml（可选 Slurm）
+
+可选 Slurm 使用独立的 `config/slurm.toml`（或环境变量 `GPUMON_SLURM_CONFIG` 指向的文件），从
+[slurm.example.toml](../config/slurm.example.toml) 复制。文件不存在或 `enabled = false` 时不注册 Slurm 路由。
+它在 Monitor 侧采集进程启动时校验；数据链路、推送和闲置判断的细节见 [Slurm 指南](SLURM.md)。
+
+| 顶层键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 改动后重启 Web |
+| `db_path` | `data/slurm.db` | 相对路径从 `GPUMON_ROOT` 解析 |
+| `poll_interval_s` | `120` | 拉取间隔，30–900 秒；也是没写 `interval_s` 的集群的快照间隔 |
+| `request_timeout_s` | `8` | 拉取请求超时，1–30 秒 |
+| `stale_after_s` | `480` | 多久没有新快照算陈旧，60–3600 秒；至少是 `poll_interval_s` 和每个 `interval_s` 的两倍 |
+| `retention_hours` | `24` | 快照保留时长，1–72 小时 |
+| `ranking_timezone` | `Asia/Shanghai` | 排行和已完成作业按这个时区划分周和天 |
+| `inbox_host` / `inbox_port` | `127.0.0.1` / `9897` | 推送接收地址，只接受回环地址；有 `inbox = true` 的集群时才监听 |
+
+每个 `[[clusters]]`（最多 16 个）：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `id`、`name` | 必填 | `id` 与采集服务或推送端一致 |
+| `group_label` | “硬件分组” | 节点分组在页面上的叫法，可写[多语言映射](#多语言自定义文案) |
+| `source_url` + `token_env` / `replay_file` / `inbox = true` + `secret_env` | 三选一 | 拉取采集服务 / 读回放文件 / 接收推送；`secret_env` 指向的密钥至少 32 字节 |
+| `gres_names`、`group_feature_prefix`、`jobs_complete` | `["gpu", "ppu"]`、`""`、`false` | 推送集群在 Monitor 侧解析时用；拉取集群由采集服务的配置决定 |
+| `card_memory` | `true` | 卡指标没有显存时设 `false`，页面不显示显存 |
+| `idle_uses_memory` | `true` | 设 `false` 后闲置只看计算利用率 |
+| `interval_s` | 不设 | 这个集群的快照间隔（如推送间隔），30–900 秒 |
+| `history_enabled`、`ranking_enabled` | `false` | 已完成作业和排行，需要记账数据 |
+| `idle_enabled` | `false` | 闲置判断，需要 `jobs_complete = true` |
+| `[clusters.docs]` / `docs = false` | 占位页 | 页面底部四个文档链接，见[集群文档链接](SLURM.md#集群文档链接) |
+
+集群侧采集服务另有 [slurm-source.example.toml](../config/slurm-source.example.toml)，推送发送端的配置见
+[contrib/slurm-push](../contrib/slurm-push/README.md)。
 
 ---
 

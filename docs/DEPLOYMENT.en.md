@@ -3,6 +3,7 @@
 [简体中文](DEPLOYMENT.md) | English | [Documentation](README.en.md) | [Project home](../README.en.md)
 
 This guide deploys the bare-metal services. See [PAI deployment](PAI.en.md#production-deployment) for the optional cloud CLI, dedicated identity, separate data directory and service limits.
+See [Slurm production deployment](SLURM.en.md#production-deployment) for the optional Slurm collector and [section 6.5](#65-optional-slurm-push-endpoint) for the push-mode reverse proxy entry.
 
 Install cluster-gpu-monitor on a machine that stays online (hereinafter **monitor host**). It polls each GPU node via SSH and runs a web service for your team. Target nodes **install nothing** and need no root access.
 
@@ -441,6 +442,81 @@ curl -I https://<YOUR_DOMAIN>/                              # Expect 401 (no cre
 curl -u 'team:<your password>' https://<YOUR_DOMAIN>/api/health   # Expect {"ok":true,"status":"ok",...}
 curl -sSI -u 'team:<your password>' https://<YOUR_DOMAIN>/ | grep -Ei \
   'content-security-policy|strict-transport-security|x-content-type-options|cache-control'
+```
+
+### 6.5 Optional: Slurm push endpoint
+
+Only Slurm push mode needs this step (see the [Slurm guide](SLURM.en.md#push-mode)). A cluster host
+posts signed envelopes to `/ingest/slurm/<cluster-id>`, and the Monitor-side Slurm collector
+receives them on `127.0.0.1:9897`. That process is not among the systemd units in the repository;
+see [Slurm production deployment](SLURM.en.md#production-deployment) to install it. Pushes carry no
+Basic Auth: the HMAC signature on every envelope is their authentication, so only this one path is
+taken out of the password protection:
+
+```caddyfile
+{
+	admin off
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+		}
+	}
+}
+
+<YOUR_DOMAIN> {
+	import gpumon_security_headers
+	header Strict-Transport-Security "max-age=31536000"
+
+	@gpumon_private not path /ingest/slurm/*
+	basic_auth @gpumon_private {
+		team {$GPUMON_BASIC_HASH}
+	}
+
+	handle /ingest/slurm/* {
+		@slurm_push {
+			method POST
+			path_regexp ^/ingest/slurm/[A-Za-z0-9][A-Za-z0-9_.-]*$
+		}
+		handle @slurm_push {
+			request_body {
+				max_size 2MiB
+			}
+			reverse_proxy 127.0.0.1:9897 {
+				request_buffers 4MiB
+			}
+		}
+		respond 404 {
+			close
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8848
+	}
+
+	log {
+		output file /var/log/caddy/gpumon.log
+	}
+}
+```
+
+- Only `POST /ingest/slurm/<cluster-id>` reaches port 9897; any other method or path under it gets
+  404 and the connection is closed. Pages and the API still need the password.
+- `request_body` caps the body at 2 MiB, and `request_buffers` makes Caddy read the whole body
+  before it contacts the receiver, so a slow client cannot hold one of the receiver's four
+  connection slots. The global read timeouts do not affect the pages.
+- Standard Caddy has no rate limiting. To limit requests per source address, use a Caddy build
+  with a rate-limit plugin, or a firewall or CDN in front.
+- The snippet is written for Caddy 2.7 and later; on Caddy 2.6.2 and earlier write
+  `buffer_requests` with `max_buffer_size 4MiB` instead of `request_buffers 4MiB`. Run
+  `caddy validate` first, then the controlled restart described above.
+
+Check: an unsigned push gets 401 from the receiver, and every other path still gets 401 (password):
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Length: 0' https://<YOUR_DOMAIN>/ingest/slurm/<cluster-id>  # 401
+curl -s -o /dev/null -w '%{http_code}\n' https://<YOUR_DOMAIN>/                                                  # 401
 ```
 
 ---

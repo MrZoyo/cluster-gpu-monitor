@@ -3,6 +3,7 @@
 简体中文 | [English](DEPLOYMENT.en.md) | [文档目录](README.md) | [项目首页](../README.md)
 
 本页介绍裸金属服务的原生部署。可选 PAI 的 CLI、专用账号、独立数据目录和服务资源边界见 [PAI 部署](PAI.md#生产部署)。
+可选 Slurm 的采集进程见 [Slurm 生产部署](SLURM.md#生产部署)，推送模式的反向代理入口见 [6.5 节](#65-可选slurm-推送入口)。
 
 把 cluster-gpu-monitor 装到一台常开的机器上（下称 **监控机**），它通过 SSH 轮询各 GPU 节点，
 自己跑一个网页服务给团队看。目标节点上**不装任何东西**，也不需要 root。
@@ -440,6 +441,75 @@ curl -I https://<YOUR_DOMAIN>/                              # 期望 401（没�
 curl -u 'team:<你的口令>' https://<YOUR_DOMAIN>/api/health   # 期望 {"ok":true,"status":"ok",...}
 curl -sSI -u 'team:<你的口令>' https://<YOUR_DOMAIN>/ | grep -Ei \
   'content-security-policy|strict-transport-security|x-content-type-options|cache-control'
+```
+
+### 6.5 可选：Slurm 推送入口
+
+只有 Slurm 推送模式需要这一步（见 [Slurm 指南](SLURM.md#推送模式)）。集群主机把签名信封 POST 到
+`/ingest/slurm/<集群 id>`，Monitor 侧 Slurm 采集进程在 `127.0.0.1:9897` 接收；这个进程不在仓库自带的
+systemd 单元里，安装方法见 [Slurm 生产部署](SLURM.md#生产部署)。推送不带 Basic Auth，每份信封的 HMAC
+签名就是它的认证，所以只把这一个路径从口令保护里拿出来：
+
+```caddyfile
+{
+	admin off
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+		}
+	}
+}
+
+<YOUR_DOMAIN> {
+	import gpumon_security_headers
+	header Strict-Transport-Security "max-age=31536000"
+
+	@gpumon_private not path /ingest/slurm/*
+	basic_auth @gpumon_private {
+		team {$GPUMON_BASIC_HASH}
+	}
+
+	handle /ingest/slurm/* {
+		@slurm_push {
+			method POST
+			path_regexp ^/ingest/slurm/[A-Za-z0-9][A-Za-z0-9_.-]*$
+		}
+		handle @slurm_push {
+			request_body {
+				max_size 2MiB
+			}
+			reverse_proxy 127.0.0.1:9897 {
+				request_buffers 4MiB
+			}
+		}
+		respond 404 {
+			close
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8848
+	}
+
+	log {
+		output file /var/log/caddy/gpumon.log
+	}
+}
+```
+
+- 只有 `POST /ingest/slurm/<集群 id>` 转发到 9897，其他方法和路径回 404 并关闭连接；网页和 API 仍要口令。
+- `request_body` 把请求体限制在 2 MiB；`request_buffers` 让 Caddy 收齐请求体后再连接接收进程，
+  慢速客户端占不住接收进程的 4 个连接名额。全局的读取超时对网页没有影响。
+- 标准 Caddy 不带限流，需要按来源限制频率时，用带限流插件的 Caddy 或在前面的防火墙、CDN 上做。
+- 写法按 Caddy 2.7 及以后；Caddy 2.6.2 及更早把 `request_buffers 4MiB` 写成 `buffer_requests` 加
+  `max_buffer_size 4MiB`。改完先 `caddy validate`，再按上文受控 restart。
+
+验证：未签名的推送应由接收进程回 401，其余路径仍是 401（要口令）：
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Length: 0' https://<YOUR_DOMAIN>/ingest/slurm/<集群 id>  # 401
+curl -s -o /dev/null -w '%{http_code}\n' https://<YOUR_DOMAIN>/                                                 # 401
 ```
 
 ---
