@@ -12,6 +12,8 @@ window.SlurmUI = (() => {
   const number = value => Number.isFinite(value) ? value : null;
   const value = input => input == null || input === "" ? dash : input;
   const count = input => number(input) == null ? dash : input.toLocaleString(I18n.getLocale());
+  // 推送端省略了作业时，jobs 来源带着省略的条数和整个队列的运行、排队总数。
+  const omittedJobs = raw => number(raw?.sources?.jobs?.omitted) ?? 0;
   const instant = ts => number(ts) != null && Math.abs(ts) <= 8_640_000_000_000 ? new Date(ts * 1000) : null;
   const clock = ts => instant(ts)?.toLocaleString(I18n.getLocale()) || dash;
   const age = ts => UI.ago(Math.floor(ts));
@@ -648,7 +650,8 @@ window.SlurmUI = (() => {
       rows.length > BOARD_JOBS ? el("a", {
         class: "slurm-more", href: href(cluster, "jobs"),
         onclick: () => { Object.assign(ui, { jobState: key, query: "", partition: "", kind: "", page: 0 }); },
-      }, [t(`查看全部 ${count(rows.length)} 个`, `Open all ${count(rows.length)}`)]) : null,
+      }, [omittedJobs(raw) ? t(`查看列出的 ${count(rows.length)} 个`, `View the ${count(rows.length)} listed`)
+        : t(`查看全部 ${count(rows.length)} 个`, `Open all ${count(rows.length)}`)]) : null,
     ]);
     const cards = rows => count(rows.reduce((sum, job) => sum + cardsOf(job), 0));
     const pending = jobs.filter(isPending);
@@ -660,7 +663,9 @@ window.SlurmUI = (() => {
         t("没有运行中的作业", "No running jobs")),
       lane("pending", t("排队中", "Queued"), pending,
         `${plural(pending.length, "个作业", "job", "jobs")} · ${t(`申请 ${cards(pending)} 卡`, `${cards(pending)} ${cards(pending) === "1" ? "card" : "cards"} requested`)}`,
-        t("没有排队的作业", "No queued jobs")),
+        omittedJobs(raw) && number(raw.sources.jobs.pending) > 0
+          ? t(`排队的 ${count(raw.sources.jobs.pending)} 个作业未列出`, `${count(raw.sources.jobs.pending)} queued jobs not listed`)
+          : t("没有排队的作业", "No queued jobs")),
     ]) : note(t("没有运行或排队的作业", "No running or queued jobs"));
     // 方格的颜色和上面的热力图是同一把尺，那边的图例解释过的不再重复，这里只补它没有的。
     const keys = [seen.wait ? waitKey() : null, seen.idle && !drawn.idle ? idleKey() : null,
@@ -943,7 +948,11 @@ window.SlurmUI = (() => {
 
   async function jobDetail(root, cluster, job, raw, ui) {
     const tools = link(t("作业列表", "All jobs"), href(cluster, "jobs"));
-    if (!job) { root.appendChild(panel(t("作业未找到", "Job not found"), [], tools)); return; }
+    if (!job) {
+      const hint = omittedJobs(raw) ? [note(t("它可能在未列出的作业里。", "It may be among the jobs not listed."))] : [];
+      root.appendChild(panel(t("作业未找到", "Job not found"), hint, tools));
+      return;
+    }
     const nodes = (job.nodes || []).map(name => nodeLink(cluster, name));
     root.appendChild(panel(job.name || job.id, [metaList([
       [t("作业 ID", "Job ID"), job.id], [t("用户", "User"), job.user], ["Account", job.account],
@@ -1583,11 +1592,11 @@ window.SlurmUI = (() => {
           [t("当前作业列表不完整。", "The job list is incomplete.")]));
       }
       // 推送端按行数上限省略的作业：占卡的作业都在，省略的只是 CPU 作业和排队作业。
-      const omitted = number(raw.sources?.jobs?.omitted);
-      if (omitted > 0 && ["overview", "jobs"].includes(tab)) {
+      if (omittedJobs(raw) > 0 && ["overview", "jobs"].includes(tab)) {
+        const listed = count(jobs.length), total = count(jobs.length + omittedJobs(raw));
         root.appendChild(el("div", { class: "pai-note warn", role: "status" }, [t(
-          `另有 ${count(omitted)} 个作业未显示（超过推送行数上限；占卡的作业都已列出）。`,
-          `${count(omitted)} more jobs not shown (over the push row limit; every job holding cards is listed).`)]));
+          `作业太多，只列出 ${total} 个中的 ${listed} 个；占卡的作业都在。`,
+          `Too many jobs: showing ${listed} of ${total}. Every job holding accelerators is listed.`)]));
       }
       if (tab === "nodes") root.appendChild(nodesPanel(cluster, raw));
       else if (tab === "node") await nodeDetail(root, cluster, nodes.find(node => node.name === id), raw, ui);
