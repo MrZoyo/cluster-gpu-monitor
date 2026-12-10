@@ -111,7 +111,68 @@ const web = path.resolve(__dirname, '../web');
       assert.match(await page.locator('.slurm-node-name').first().getAttribute('title'), /^accelerator-execution-node-0 · .* 3 \/ 8$/);
       // The squares are the count; the figure itself is only in the tooltip.
       assert.equal(await page.locator('.slurm-map .slurm-node-count').count(), 0);
-      assert.equal(await page.locator('.slurm-node-group h4').first().textContent(), 'Physical node 1');
+      // Group names: the full name is the tooltip and the heading's accessible name. Where the name sits in a column at the start of
+      // each row (a heatmap panel at least 560px wide), a long one is shortened; above its grid (phone) it shows in full.
+      const groupLabels = () => page.locator('.slurm-map').evaluate(map => ({
+        mapWidth: map.getBoundingClientRect().width, inner: map.clientWidth - parseFloat(getComputedStyle(map).paddingLeft) - parseFloat(getComputedStyle(map).paddingRight),
+        column: parseFloat(getComputedStyle(map.querySelector('.slurm-node-group')).gridTemplateColumns),
+        tile: map.querySelector('.pai-node-tile').getBoundingClientRect().width,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        labels: [...map.querySelectorAll('.slurm-node-group h4')].map(head => ({
+          shown: head.innerText, title: head.title, name: head.getAttribute('aria-label') || head.textContent,
+          fits: head.scrollWidth <= head.clientWidth, right: head.getBoundingClientRect().right,
+        })),
+      }));
+      const groupsOf = names => page.evaluate(names => {
+        window.sample.nodes.forEach((node, n) => { if (node.total_gpus) node.group = names[Math.floor(n / 8)]; });
+        return window.draw('overview');
+      }, names);
+      const checkGroups = async (names, expected, state) => {
+        const seen = await groupLabels();
+        const info = `${state}: ${JSON.stringify(seen)}`;
+        assert.deepEqual(seen.labels.map(label => label.title), names, info);
+        assert.deepEqual(seen.labels.map(label => label.name), names, info);
+        assert.deepEqual(seen.labels.map(label => label.shown), expected, info);
+        assert.equal(new Set(expected).size, names.length, info);
+        assert(seen.labels.every(label => label.fits && label.right <= width), info);
+        assert(seen.overflow <= 0, info);
+        return seen;
+      };
+      // Eight long names in pairs that differ only in the last digit (fictional): the shared prefix goes, both rows of a pair stay apart.
+      const long = ['sn_k7m52qa4x01', 'sn_k7m52qa4x02', 'sn_p3t52ub9d01', 'sn_p3t52ub9d02', 'sn_w8c52he1n01', 'sn_w8c52he1n02', 'sn_z5r52yo6f01', 'sn_z5r52yo6f02'];
+      const short = ['rack-a', 'rack-b', 'rack-c', 'rack-d', 'rack-e', 'rack-f', 'rack-g', 'rack-h'];
+      const physical = Array.from({ length: 8 }, (_, n) => `Physical node ${n + 1}`);
+      if (width < 560) {
+        await checkGroups(physical, physical, 'phone');
+        await groupsOf(long);
+        await checkGroups(long, long, 'phone, long names');
+        await groupsOf(short);
+        await checkGroups(short, short, 'phone, short names');
+      } else {
+        // Half-width heatmap beside the jobs (the page as wide as the site's at this window size, about 620px for the map),
+        // then a full-width one in the stacked layout.
+        for (const [size, half] of [[width, true], [1100, false]]) {
+          await page.setViewportSize({ width: size, height: 900 });
+          await page.evaluate(() => { document.getElementById('view').style.maxWidth = 'none'; });
+          await groupsOf(physical);
+          const { mapWidth, inner } = await groupLabels();
+          assert(half ? inner >= 560 && mapWidth < 700 : mapWidth > 1000, `map width ${mapWidth} (${inner} inside) at ${size}px`);
+          // Short names show in full in the narrow 46px column.
+          await groupsOf(short);
+          const narrow = await checkGroups(short, short, `${size}px, short names`);
+          assert.equal(narrow.column, 46, JSON.stringify(narrow));
+          // The common part of these names is a whole word and the rest is one character, so they are shortened in the middle instead.
+          await groupsOf(physical);
+          const middle = await checkGroups(physical, physical.map(name => name.replace('Physical node ', 'Physi…node ')), `${size}px, middle cut`);
+          await groupsOf(long);
+          const wide = await checkGroups(long, long.map(name => name.slice(3)), `${size}px, long names`);
+          assert(wide.column > 46 && wide.column <= 86 && middle.column <= 86, JSON.stringify([wide.column, middle.column]));
+          assert(wide.tile >= narrow.tile - (wide.column - narrow.column) / 4 - 1, JSON.stringify([narrow.tile, wide.tile]));
+        }
+        await page.setViewportSize({ width, height: 900 });
+        await page.evaluate(() => { document.getElementById('view').style.maxWidth = '1280px'; });
+      }
+      await groupsOf(physical);
       // A node whose state needs attention keeps the same block height: its border and name change colour, the text is in the tooltip and the legend.
       await page.evaluate(() => { window.sample.nodes[5].state = 'IDLE+DRAIN'; return window.draw('overview'); });
       assert.equal(await page.locator('.slurm-map .pai-node-tile.alert-warn').count(), 1);
@@ -600,6 +661,9 @@ const web = path.resolve(__dirname, '../web');
       assert.equal(await card.locator('.home-strip i.none').count(), 5);
       assert.match(await card.locator('.slurm-home-strip > .note').textContent(), locale === 'zh' ? /每格一张卡/ : /One square per card/);
       assert.equal(await card.locator('.home-body > .note').count(), 0);
+      // Nothing stray under the strip (an empty slot once came out as the word "null").
+      assert.doesNotMatch(await card.textContent(), /null|undefined/);
+      assert.deepEqual(await card.locator('.home-body').evaluate(body => [...body.childNodes].filter(node => node.nodeType !== 1).map(node => node.textContent)), []);
       await page.evaluate(() => { API.slurmOverview = async () => { throw new Error('offline'); }; });
       card = await home();
       assert.match(await card.locator('.slurm-home-cluster').textContent(), locale === 'zh' ? /快照读取失败/ : /Unable to read snapshot/);

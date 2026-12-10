@@ -141,7 +141,7 @@ body[data-theme="light"] .slurm-stage { --slurm-idle: #d98200; --slurm-hollow: c
 /* 热力图面板按自身宽度排版（并排时它只有半屏宽）：分组名放行首，一柜放得下就排一行，否则排两行。 */
 .slurm-map { container-type: inline-size; }
 @container (min-width: 560px) {
-  .slurm-map.compact .slurm-node-group { display: grid; grid-template-columns: var(--slurm-group, 6em) minmax(0, 1fr); align-items: start; gap: 10px; }
+  .slurm-map.compact .slurm-node-group { display: grid; grid-template-columns: calc(var(--slurm-group-em, 5.6) * 12px + 5px) minmax(0, 1fr); align-items: start; gap: 10px; }
   .slurm-map.compact .slurm-node-group h4 { margin: 7px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; font-weight: 500; line-height: 14px; }
   .slurm-map.compact .slurm-node-group > .pai-node-grid:only-child { grid-column: 1 / -1; }
   .slurm-map.compact.rack .pai-node-grid { grid-template-columns: repeat(var(--slurm-rack-half), minmax(0, 1fr)); }
@@ -353,9 +353,14 @@ body[data-theme="light"] .slurm-meter-bar { --slurm-track: color-mix(in srgb, va
 .slurm-map.compact .slurm-meter-bar { height: 3px; }
 .slurm-map.compact .slurm-meters { gap: 4px; }
 .slurm-map.compact .slurm-cell.free { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--slurm-hollow) 80%, transparent); }
+/* 行首分组名一栏：至少 46px，名字长就跟着放宽（JS 写 --slurm-group-em，名字已缩到 7.2em 以内，约 12 个等宽字），全名在悬停提示里。
+   缩短了的名字窄屏上仍显示全名（分组名在方格上方，放得下）。 */
+.slurm-node-group h4 .slurm-group-short { display: none; }
 @container (min-width: 560px) {
-  .slurm-map.compact .slurm-node-group { grid-template-columns: 46px minmax(0, 1fr); gap: 8px; }
+  .slurm-map.compact .slurm-node-group { grid-template-columns: max(46px, calc(var(--slurm-group-em, 0) * 11px + 6px)) minmax(0, 1fr); gap: 8px; }
   .slurm-map.compact .slurm-node-group h4 { margin: 3px 0 0; font-size: 11px; color: var(--faint); font-weight: 400; }
+  .slurm-map.compact .slurm-node-group h4 .slurm-group-full { display: none; }
+  .slurm-map.compact .slurm-node-group h4 .slurm-group-short { display: inline; }
 }
 .slurm-map.compact .slurm-node-group + .slurm-node-group { margin-top: 10px; }
 /* 作业块：更紧一点的内边距，块间 8px */

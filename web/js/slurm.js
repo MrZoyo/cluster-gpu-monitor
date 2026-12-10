@@ -243,6 +243,27 @@ window.SlurmUI = (() => {
   // 一段文字大约多宽（em）：汉字等全角字符算 1，其余约 0.6。
   const textEm = text => [...text].reduce((sum, char) => sum + (char.codePointAt(0) > 0x2e7f ? 1 : 0.6), 0);
 
+  // 紧凑热力图行首的分组名一栏最多约 12 个等宽字（7.2em），再宽就挤窄节点块。
+  const GROUP_EM = 7.2;
+  // 放不下时从中间省略，留头和尾：成对的名字往往只差在末尾。
+  function middleCut(text, budget) {
+    if (textEm(text) <= budget + 1e-6) return text;
+    const chars = [...text], room = budget - 0.6;
+    let head = 0, used = 0, tail = chars.length;
+    while (head < chars.length && used + textEm(chars[head]) <= room / 2 - 0.3 + 1e-6) used += textEm(chars[head++]);
+    while (tail > head && used + textEm(chars[tail - 1]) <= room + 1e-6) used += textEm(chars[--tail]);
+    return chars.slice(0, head).join("") + "…" + chars.slice(tail).join("");
+  }
+  // 分组名全都放得下就原样显示（rack-a 不会变成 a）；放不下时先去掉各组共有的前缀（只在 - _ . / : 空格处切开，
+  // 剩下的每个名字至少 3 个字），还放不下再从中间省略。全名在悬停提示和读屏文字里。
+  function groupLabels(names) {
+    if (names.every(name => textEm(name) <= GROUP_EM + 1e-6)) return names;
+    const prefix = sharedPrefix(names);
+    const cut = prefix.slice(0, Math.max(...[..."-_./: "].map(char => prefix.lastIndexOf(char))) + 1);
+    const rest = cut && names.every(name => [...name.slice(cut.length)].length >= 3) ? names.map(name => name.slice(cut.length)) : names;
+    return rest.map(name => middleCut(name, GROUP_EM));
+  }
+
   const idleFlagged = job => ["warning", "would_cancel"].includes(job?.idle?.state);
 
   // 一张卡的格子。free：确定没有分给任何作业，画成空心（上面有明显读数时仍按读数上色）。
@@ -387,8 +408,18 @@ window.SlurmUI = (() => {
         meters.length ? el("div", { class: "slurm-meters" }, meters) : null,
       ]);
     };
+    // 紧凑显示时分组名排在行首一栏，名字长就缩短（规则见 groupLabels）；窄屏上分组名在方格上方，仍显示全名。
+    const named = [...groups.keys()].filter(Boolean);
+    const shortNames = new Map(compact ? groupLabels(named).map((label, index) => [named[index], label]) : []);
+    const groupHead = group => {
+      const full = group || t("其他节点", "Other nodes");
+      const label = shortNames.get(group) ?? full;
+      if (label === full) return el("h4", { title: group || null }, [full]);
+      return el("h4", { title: full, "aria-label": full }, [
+        el("span", { class: "slurm-group-full" }, [full]), el("span", { class: "slurm-group-short" }, [label])]);
+    };
     const content = [...groups].map(([group, members]) => el("section", { class: "slurm-node-group", "data-refresh-key": `group:${group}` }, [
-      groups.size > 1 || group ? el("h4", { title: group || null }, [group || t("其他节点", "Other nodes")]) : null,
+      groups.size > 1 || group ? groupHead(group) : null,
       el("div", { class: "pai-node-grid" }, members.map(nodeTile)),
     ]));
     // 图例只列画出来了的东西。
@@ -412,12 +443,12 @@ window.SlurmUI = (() => {
     if (compact) section.classList.add("compact");
     if (inline) section.classList.add("inline");
     if (rack) section.classList.add("rack");
-    // 行首分组名一栏的宽度按最长的名字定，上限 9em。
-    const label = Math.min(9, Math.max(...[...groups.keys()].map(group => textEm(group || t("其他节点", "Other nodes")))) + 0.4);
+    // 行首分组名一栏的宽度按最长的（缩短后的）名字定，单位是分组名自己的字号（em）；样式表里再定下限。
+    const label = Math.max(...[...groups.keys()].map(group => textEm(shortNames.get(group) ?? (group || t("其他节点", "Other nodes")))));
     // 节点块的最小宽度跟着每台的卡数走，卡少的节点不会被拉成长条。
     const widest = Math.max(1, ...shown.map(node => Math.min(8, Math.max(node.cards?.length || 0, node.total_gpus || 0))));
     section.style.cssText = [`--slurm-tile:${Math.max(150, widest * 34)}px`, `--slurm-name:${nameWidth}ch`,
-      groups.size ? `--slurm-group:${label.toFixed(1)}em` : null,
+      groups.size ? `--slurm-group-em:${label.toFixed(1)}` : null,
       rack ? `--slurm-rack:${rack};--slurm-rack-half:${Math.ceil(rack / 2)}` : null].filter(Boolean).join(";");
     return section;
   }
@@ -1687,7 +1718,9 @@ window.SlurmUI = (() => {
       // 读数字号按各栏里最宽的读数定（所有栏同一个字号，数字仍在一条线上）：真实数据里"1,024 / 2,048"这类长数字也不越出格子
       const widest = Math.max(3, ...snapshots.flatMap(raw => raw.summary ? [resourcePair(raw.summary.allocated_gpus, raw.summary.total_gpus),
         fmtPct(number(raw.summary.compute_pct)), count(raw.summary.running), count(raw.summary.pending)] : []).map(figureEm));
-      home.body.replaceChildren(el("div", { class: "slurm-home-clusters", style: `--slurm-home-em:${widest.toFixed(2)}` }, blocks), many ? legend : null);
+      home.body.replaceChildren(el("div", { class: "slurm-home-clusters", style: `--slurm-home-em:${widest.toFixed(2)}` }, blocks),
+        // replaceChildren 会把 null 写成文字"null"，所以没有共用说明时什么都不传。
+        ...(many && legend ? [legend] : []));
       // 顶栏状态灯取各集群里最差的一个。
       const worst = snapshots.reduce((a, b) => ((SEVERITY[b.state] ?? 2) > (SEVERITY[a.state] ?? 2) ? b : a));
       GM.setSourceHealth("slurm", worst.state || "waiting", worst.collected_at ?? null, root);
