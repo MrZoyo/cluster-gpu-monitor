@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import importlib.util
+import io
 import json
 import os
 import re
@@ -171,6 +172,19 @@ def test_over_long_strings_are_sent_as_the_receiver_reads_them(sender):
         normalize_jobs([kept], config)
     del job["nodes"], kept["nodes"]
     assert normalize_jobs([kept], config) == normalize_jobs([job], config)
+
+
+@pytest.mark.parametrize("chunk", [1, 3, 64 * 1024])
+def test_records_are_decoded_one_at_a_time_across_chunk_boundaries(sender, monkeypatch, chunk):
+    monkeypatch.setattr(sender, "READ_CHUNK", chunk)
+    jobs = [*_jobs(), _job(46, name="训练任务 ✓", tasks=_slurm_value(1234567890))]
+    text = json.dumps(json.loads(_envelope("jobs", jobs, cluster=CLUSTER)), indent=3, ensure_ascii=False)
+    section = sender.slurm_section("jobs", io.BytesIO(text.encode()), 1)
+    assert section["rows"] == [sender.keep(job, sender.TREES["jobs"]) for job in json.loads(text)["jobs"]]
+    for broken in (text.replace("1234567890", "NaN"), text + "{}", text.replace('"jobs": [', '"jobs": [1,'),
+                   text.replace('"jobs": [', '"jobs": {"a": 1}, "x": [')):
+        with pytest.raises((ValueError, sender.PushError)):
+            sender.slurm_section("jobs", io.BytesIO(broken.encode()), 1)
 
 
 def test_only_the_empty_queue_warning_text_is_sent(sender):
@@ -497,10 +511,10 @@ def test_accounting_interval_counts_from_the_sacct_run(sender, tmp_path, monkeyp
     monkeypatch.setattr(sender.time, "time", lambda: clock[0])
     original = sender.run_command
 
-    def run_command(argv, *args):
+    def run_command(argv, *args, **kwargs):
         if slow[0] and os.path.basename(argv[0]) != "sacct":
             clock[0] += 60  # Each core query takes a minute in the first round.
-        return original(argv, *args)
+        return original(argv, *args, **kwargs)
 
     monkeypatch.setattr(sender, "run_command", run_command)
     assert sender.main(["collect", "--config", str(config), "--output", str(sections)]) == 0

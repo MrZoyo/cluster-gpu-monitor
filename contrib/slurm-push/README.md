@@ -11,7 +11,9 @@ allowlist of raw fields and GPU Monitor normalizes them. See [push mode](../../d
 `scontrol show partitions`, `squeue --states=all`, all with `--json=v0.0.45`, and an optional
 bounded `sacct`), each with a timeout and an output cap and a scrubbed environment. It keeps only
 the fields GPU Monitor reads; command lines, working directories, scripts, environment and output
-paths are dropped. A count or time keeps only `set`, `infinite` and `number`, an object or list
+paths are dropped. `squeue` and `sacct` may print up to 256 MiB (a queue at MaxJobCount 10,000 is
+about 80 MiB); their output goes to a temporary file beside the sections file and is read one record
+at a time, so memory does not grow with the queue. A count or time keeps only `set`, `infinite` and `number`, an object or list
 found inside a kept field is sent empty, and every warning text except Slurm's `Zero jobs to dump`
 is sent as `null`, so only the number of warnings goes out. A string longer than 16,384 characters,
 which GPU Monitor would not read, is sent as an empty object. It writes the result atomically with mode 0640. A query that fails, including

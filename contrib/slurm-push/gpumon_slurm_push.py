@@ -6,6 +6,7 @@ writes the kept fields to a file; `send` signs that file, with optional per-card
 posts it. GPU Monitor parses everything; this script only selects fields.
 """
 import argparse
+import codecs
 import gzip
 import hashlib
 import hmac
@@ -79,6 +80,10 @@ MAX_DIGEST_NODES = 1024
 MAX_NODE_NAME = 128
 MAX_CARDS_PER_NODE = 256
 OUTPUT_LIMIT = 16 * 1024 * 1024
+# squeue and sacct grow with the queue: at MaxJobCount 10,000 squeue prints about 80 MiB. Their output
+# goes to a temporary file and is read a record or a line at a time, so memory does not grow with it.
+LARGE_OUTPUT_LIMIT = 256 * 1024 * 1024
+READ_CHUNK = 256 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_WIRE_BYTES = 2 * 1024 * 1024
 MAX_WARNINGS = 64
@@ -206,8 +211,11 @@ def command_env():
     return env
 
 
-def run_command(argv, timeout, limit, env):
-    """Run one command with a deadline and an output cap; kill its process group on overrun."""
+def run_command(argv, timeout, limit, env, sink=None):
+    """Run one command with a deadline and an output cap; kill its process group on overrun.
+
+    Return the output as text, or write it to the binary file `sink` and return None.
+    """
     try:
         process = subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -216,6 +224,7 @@ def run_command(argv, timeout, limit, env):
     except OSError:
         raise PushError("could not start {}".format(os.path.basename(argv[0])))
     output = bytearray()
+    written = 0
     deadline = time.monotonic() + timeout
     try:
         descriptor = process.stdout.fileno()
@@ -229,9 +238,13 @@ def run_command(argv, timeout, limit, env):
             chunk = os.read(descriptor, 65536)
             if not chunk:
                 break
-            output.extend(chunk)
-            if len(output) > limit:
+            written += len(chunk)
+            if written > limit:
                 raise PushError("{} output exceeds the size limit".format(os.path.basename(argv[0])))
+            if sink is None:
+                output.extend(chunk)
+            else:
+                sink.write(chunk)
         if process.wait(timeout=max(deadline - time.monotonic(), 0.01)) != 0:
             raise PushError("{} failed".format(os.path.basename(argv[0])))
     except subprocess.TimeoutExpired:
@@ -244,6 +257,9 @@ def run_command(argv, timeout, limit, env):
                 pass
             process.wait()
         process.stdout.close()
+    if sink is not None:
+        sink.seek(0)
+        return None
     try:
         return output.decode("utf-8")
     except UnicodeError:
@@ -261,16 +277,112 @@ def _warning(description):
     return EMPTY_QUEUE_WARNING if description == EMPTY_QUEUE_WARNING else None
 
 
+class _JSONStream(object):
+    """Decode one JSON document from a binary file a value at a time, holding only what one value needs."""
+
+    def __init__(self, source):
+        self.file = source
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.json = json.JSONDecoder(parse_constant=_no_constant)
+        self.text = ""
+        self.at = 0
+        self.eof = False
+
+    def _more(self):
+        if self.eof:
+            return False
+        # Grow the read with the value being decoded, so a long value is not decoded again and again.
+        chunk = self.file.read(max(READ_CHUNK, len(self.text) - self.at))
+        self.text = self.text[self.at:] + self.decoder.decode(chunk, final=not chunk)
+        self.at = 0
+        self.eof = not chunk
+        return True
+
+    def peek(self):
+        """The next character that is not white space, or "" at the end."""
+        while True:
+            while self.at < len(self.text) and self.text[self.at] in " \t\r\n":
+                self.at += 1
+            if self.at < len(self.text):
+                return self.text[self.at]
+            if not self._more():
+                return ""
+
+    def take(self, expected):
+        found = self.peek()
+        if found not in expected:
+            raise ValueError("unexpected JSON")
+        self.at += 1
+        return found
+
+    def value(self):
+        self.peek()
+        while True:
+            try:
+                value, end = self.json.raw_decode(self.text, self.at)
+            except ValueError:
+                if self._more():
+                    continue
+                raise
+            if end == len(self.text) and self._more():
+                continue  # A number may go on in the next chunk.
+            self.at = end
+            return value
+
+
+def read_result(source, field, record):
+    """Read a Slurm JSON result from a binary file, passing each element of `field` to `record`.
+
+    Return the other top-level members, with `field` set to True when it was a list.
+    """
+    stream = _JSONStream(source)
+    stream.take("{")
+    members = {}
+    if stream.peek() == "}":
+        stream.take("}")
+    else:
+        while True:
+            key = stream.value()
+            if not isinstance(key, str):
+                raise ValueError("unexpected JSON")
+            stream.take(":")
+            if key == field and stream.peek() == "[":
+                stream.take("[")
+                if stream.peek() == "]":
+                    stream.take("]")
+                else:
+                    while True:
+                        record(stream.value())
+                        if stream.take(",]") == "]":
+                            break
+                members[key] = True
+            else:
+                members[key] = stream.value()
+            if stream.take(",}") == "}":
+                break
+    if stream.peek():
+        raise ValueError("unexpected JSON")
+    return members
+
+
 def slurm_section(field, output, now):
-    """Keep a result's metadata, its warnings (only the empty-queue one with its text) and allowlisted records."""
-    result = loads(output)
-    if not isinstance(result, dict):
-        raise PushError("{} output is not a JSON object".format(field))
+    """Keep a result's metadata, its warnings (only the empty-queue one with its text) and allowlisted records.
+
+    `output` is the result as text or as a binary file.
+    """
+    rows = []
+
+    def record(row):
+        if not isinstance(row, dict):
+            raise PushError("{} output has no records".format(field))
+        rows.append(keep(row, TREES[field]))
+
+    source = io.BytesIO(output.encode("utf-8")) if isinstance(output, str) else output
+    result = read_result(source, field, record)
     # GPU Monitor rejects a result with errors, so it counts as a failed query, even after exit status 0.
     if result.get("errors"):
         raise PushError("{} output reports errors".format(field))
-    rows = result.get(field)
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+    if result.get(field) is not True:
         raise PushError("{} output has no records".format(field))
     meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
     plugin = meta.get("plugin") if isinstance(meta.get("plugin"), dict) else {}
@@ -283,7 +395,7 @@ def slurm_section(field, output, now):
         descriptions = [None]
     return {
         "at": now, "ok": True, "data_parser": _text(plugin.get("data_parser")), "cluster": _text(slurm.get("cluster")),
-        "warnings": descriptions, "errors": 0, "rows": [keep(row, TREES[field]) for row in rows],
+        "warnings": descriptions, "errors": 0, "rows": rows,
     }
 
 
@@ -377,14 +489,21 @@ def collect(config, output, from_dir=None):
     now = int(time.time())
     sections = {}
     failures = 0
+    scratch = os.path.dirname(os.path.abspath(output))
     for field, argv in SLURM_COMMANDS:
+        limit = LARGE_OUTPUT_LIMIT if field == "jobs" else OUTPUT_LIMIT
         try:
             if from_dir is not None:
-                text = read_limited(os.path.join(from_dir, field + ".json"), OUTPUT_LIMIT).decode("utf-8")
+                path = os.path.join(from_dir, field + ".json")
+                if os.path.getsize(path) > limit:
+                    raise PushError("{} exceeds the size limit".format(os.path.basename(path)))
+                with open(path, "rb") as source:
+                    sections[field] = slurm_section(field, source, now)
             else:
                 command = (os.path.join(config["slurm_bin_dir"], argv[0]),) + argv[1:]
-                text = run_command(command, config["command_timeout_seconds"], OUTPUT_LIMIT, env)
-            sections[field] = slurm_section(field, text, now)
+                with tempfile.TemporaryFile(prefix=".gpumon-slurm-", dir=scratch) as source:
+                    run_command(command, config["command_timeout_seconds"], limit, env, sink=source)
+                    sections[field] = slurm_section(field, source, now)
         except (PushError, OSError, ValueError) as error:
             detail = str(error) if isinstance(error, PushError) else type(error).__name__
             sys.stderr.write("gpumon-slurm-push: {} collection failed: {}\n".format(field, detail))
