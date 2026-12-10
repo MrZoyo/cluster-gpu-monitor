@@ -20,7 +20,7 @@ from typing import Annotated, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, field_validator, model_validator
 
-from .accounting import SACCT_FIELDS, TERMINAL_STATES, parse_sacct
+from .accounting import SACCT_FIELDS, TERMINAL_STATES, keep_finished, parse_sacct
 from .model import MAX_SNAPSHOT_BYTES, ClusterID, FinishedJob, GresName, Job, Node, Partition, Snapshot
 
 PARSER = "v0.0.45"
@@ -809,9 +809,11 @@ class SlurmSource:
         )
         return _slurm_rows(output, field, self.config.cluster_id)
 
-    def _record(self, field: str, rows: list[dict], *, partial: bool = False) -> None:
+    def _record(self, field: str, rows: list[dict], *, partial: bool = False, omitted: int = 0) -> None:
         self._rows[field] = validate_rows(field, rows)
         self.sources[field] = {"state": "partial" if partial else "ok", "at": int(time.time())}
+        if omitted:
+            self.sources[field]["omitted"] = omitted
 
     def _failed(self, field: str, error: Exception | None = None) -> None:
         self.sources[field] = {"state": "error", "at": self.sources.get(field, {}).get("at")}
@@ -836,7 +838,8 @@ class SlurmSource:
         )
         try:
             result = await self.command(args, timeout=self.config.command_timeout_seconds, limit=SLURM_OUTPUT_LIMIT, env=env)
-            self._record("accounting", parse_sacct(result, gres_names=self.config.gres_names))
+            finished, omitted = keep_finished(parse_sacct(result, gres_names=self.config.gres_names), MAX_ROWS["accounting"])
+            self._record("accounting", finished, omitted=omitted)
         except ValueError as exc:
             self._failed("accounting", exc)
 

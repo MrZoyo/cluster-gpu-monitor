@@ -107,6 +107,19 @@ def parse_sacct(text: str, *, gres_names: tuple[str, ...] = ("gpu", "ppu")) -> l
     return list(jobs.values())
 
 
+def keep_finished(jobs: list[FinishedJob], limit: int) -> tuple[list[FinishedJob], int]:
+    """Keep at most `limit` rows, those that may hold accelerators first, then the newest.
+
+    Return the kept rows in their order and how many were left out. Ranking only counts rows with
+    accelerators, so it is unchanged while those fit.
+    """
+    if len(jobs) <= limit:
+        return jobs, 0
+    ranked = sorted(range(len(jobs)), key=lambda i: (jobs[i]["allocated_gpus"] != 0, jobs[i]["ended_at"], -i),
+                    reverse=True)
+    return [jobs[i] for i in sorted(ranked[:limit])], len(jobs) - limit
+
+
 def _overlapping_attempts(jobs: Iterable[FinishedJob]) -> set[str]:
     by_id: dict[str, list[FinishedJob]] = defaultdict(list)
     for job in jobs:

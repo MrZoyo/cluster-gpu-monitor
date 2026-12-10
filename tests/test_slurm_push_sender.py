@@ -752,3 +752,48 @@ def test_a_pulled_snapshot_carries_no_omitted_count():
 
     snapshot = Snapshot.model_validate(example_snapshot(NOW))
     assert all("omitted" not in source for source in json.loads(snapshot.model_dump_json())["sources"].values())
+
+
+def _finished(job_id, *, gpus, ended):
+    end = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ended))
+    start = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ended - 600))
+    tres = "cpu=2,mem=8G" + (f",gres/ppu={gpus}" if gpus else "")
+    return f"{job_id}|s{job_id}|run|user{job_id % 7}|team{job_id % 3}|train|normal|COMPLETED|{start}|{end}|600|{tres}\n"
+
+
+def test_twenty_thousand_finished_rows_keep_every_accelerator_row(sender, tmp_path, monkeypatch):
+    from gpumon.slurm.accounting import parse_sacct, usage_ranking
+
+    gpu_rows = [_finished(1 + i, gpus=2, ended=NOW - 40000 + i) for i in range(500)]
+    cpu_rows = [_finished(10000 + i, gpus=0, ended=NOW - 30000 + i) for i in range(19500)]
+    config, saved, _ = _busy(tmp_path, device=8)
+    (saved / "sacct.txt").write_text("".join(cpu_rows[:9000] + gpu_rows + cpu_rows[9000:]))
+    _, raw = _collect_and_send(sender, tmp_path, monkeypatch, config, saved)
+    accounting = raw["sections"]["accounting"]
+    assert accounting["omitted"] == 15000 and accounting["text"].count("\n") == 5000
+    assert set(gpu_rows) <= set(accounting["text"].splitlines(keepends=True))
+    assert _store_envelope(tmp_path, raw)[0].sources["accounting"].omitted == 15000
+    snapshot = normalize(Envelope.model_validate(raw), _cluster(), NOW)
+    assert snapshot.sources["accounting"].state == "ok" and snapshot.sources["accounting"].omitted == 15000
+    finished = [row.model_dump() for row in snapshot.finished]
+    assert len(finished) == 5000 and min(row["ended_at"] for row in finished if not row["allocated_gpus"]) == NOW - 30000 + 15000
+    window = {"since": NOW - 50000, "until": NOW}
+    assert usage_ranking(finished, **window) == usage_ranking(parse_sacct("".join(gpu_rows)), **window)
+
+
+def test_the_source_service_keeps_accounting_within_its_row_limit(monkeypatch):
+    rows = "".join(_finished(1 + i, gpus=1 if i % 10 == 0 else 0, ended=NOW - 6000 + i) for i in range(6000))
+
+    async def command(argv, **kwargs):
+        if argv[0] == "sacct":
+            return rows
+        return next((outputs / f"{field}.json").read_text() for field, args in SLURM_COMMANDS.items() if argv == args)
+
+    import tempfile
+
+    outputs = _outputs(Path(tempfile.mkdtemp()) / "saved", accounting_text=None)
+    source = SlurmSource(SourceConfig(cluster_id=CLUSTER, accounting_lookback_hours=24), command=command)
+    asyncio.run(source.poll())
+    assert source.sources["accounting"]["state"] == "ok" and source.sources["accounting"]["omitted"] == 1000
+    finished = json.loads(source.body)["finished"]
+    assert len(finished) == 5000 and sum(1 for row in finished if row["allocated_gpus"]) == 600

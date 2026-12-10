@@ -56,7 +56,10 @@ absolute path to a regular file of at least 32 bytes with no group or other acce
 same value as the Monitor's `secret_env` variable (for example `openssl rand -hex 32`). `ca_file`
 names a private CA bundle if needed. `accounting_lookback_hours = 0` leaves accounting off;
 otherwise `sacct` runs at most once per `accounting_interval_seconds`, counted from its last
-run, also when that run failed. A failed `sacct` makes `collect` exit non-zero in that round.
+run, also when that run failed. A failed `sacct` makes `collect` exit non-zero in that round. More
+than 5,000 finished allocations (GPU Monitor's limit) do not fail either: `collect` keeps the lines
+with an allocated GRES first, then those that ended last, reading only the last three fields of
+each line, and the section says how many it left out.
 
 ## Per-card digest
 

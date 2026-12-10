@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .accounting import parse_sacct
+from .accounting import keep_finished, parse_sacct
 from .config import ClusterSettings
 from .model import ClusterID, GresName, Snapshot, Time
 from .source import (
@@ -268,8 +268,12 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
         sources["accounting"] = {"state": "error", "at": accounting.at}
         if accounting.ok and accounting.text is not None:
             try:
-                rows["accounting"] = validate_rows("accounting", parse_sacct(accounting.text, gres_names=config.gres_names))
+                finished, left_out = keep_finished(parse_sacct(accounting.text, gres_names=config.gres_names),
+                                                   MAX_ROWS["accounting"])
+                rows["accounting"] = validate_rows("accounting", finished)
                 sources["accounting"]["state"] = "ok"
+                if accounting.omitted + left_out:
+                    sources["accounting"]["omitted"] = accounting.omitted + left_out
             except ValueError:
                 pass
 

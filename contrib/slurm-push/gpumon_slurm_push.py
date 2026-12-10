@@ -44,6 +44,9 @@ TERMINAL_STATES = frozenset((
     "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT",
 ))
 STATE_WORD = re.compile(r"^[A-Z_]{1,64}$")
+# GPU Monitor keeps this many finished allocations per snapshot.
+MAX_ACCOUNTING_ROWS = 5000
+ISO_TIME = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$")
 SACCT_FIELDS = (
     "JobID", "SLUID", "JobName", "User", "Account", "Partition", "QOS",
     "State", "Start", "End", "ElapsedRaw", "AllocTRES",
@@ -555,14 +558,49 @@ def write_atomic(path, data, mode=0o640):
         raise
 
 
-def _accounting(config, previous, attempted, now, env, from_dir):
+def keep_sacct(source):
+    """Keep at most MAX_ACCOUNTING_ROWS lines of `sacct --parsable2` output read from a binary file.
+
+    Lines with an allocated GRES come first, then those that ended last, as GPU Monitor keeps rows.
+    Trimming here, on lines, needs only the last three fields of each (End, ElapsedRaw, AllocTRES;
+    JobName may itself hold a pipe) and keeps at most the kept lines in memory. Return the kept lines
+    in their order and how many were left out.
+    """
+    kept = []
+    seen = 0
+    for position, raw in enumerate(source):
+        line = raw.decode("utf-8").rstrip("\n")
+        if not line.strip():
+            continue
+        seen += 1
+        fields = line.rsplit("|", 3)
+        ended = fields[1] if len(fields) == 4 and ISO_TIME.match(fields[1]) else ""
+        heapq.heappush(kept, ((_gres_in(fields[-1]), ended, -position), line))
+        if len(kept) > MAX_ACCOUNTING_ROWS:
+            heapq.heappop(kept)
+    kept.sort(key=lambda item: -item[0][2])
+    return "".join(line + "\n" for _, line in kept), seen - len(kept)
+
+
+def _accounting_section(source, now):
+    text, omitted = keep_sacct(source)
+    section = {"at": now, "ok": True, "text": text}
+    if omitted:
+        section["omitted"] = omitted
+    return section
+
+
+def _accounting(config, previous, attempted, now, env, from_dir, scratch):
     """Return the accounting section, when sacct last ran, and whether it failed in this round."""
     if from_dir is not None:
         path = os.path.join(from_dir, "sacct.txt")
         if not os.path.exists(path):
             return None, None, False
         try:
-            return {"at": now, "ok": True, "text": read_limited(path, OUTPUT_LIMIT).decode("utf-8")}, None, False
+            if os.path.getsize(path) > LARGE_OUTPUT_LIMIT:
+                raise PushError("sacct.txt exceeds the size limit")
+            with open(path, "rb") as source:
+                return _accounting_section(source, now), None, False
         except (OSError, UnicodeError, PushError) as error:
             detail = str(error) if isinstance(error, PushError) else type(error).__name__
             sys.stderr.write("gpumon-slurm-push: accounting collection failed: {}\n".format(detail))
@@ -583,12 +621,14 @@ def _accounting(config, previous, attempted, now, env, from_dir):
         "--format=" + ",".join(SACCT_FIELDS),
     )
     try:
-        text = run_command(argv, config["command_timeout_seconds"], OUTPUT_LIMIT, env)
-    except PushError as error:
-        sys.stderr.write("gpumon-slurm-push: accounting collection failed: {}\n".format(error))
+        with tempfile.TemporaryFile(prefix=".gpumon-slurm-", dir=scratch) as source:
+            run_command(argv, config["command_timeout_seconds"], LARGE_OUTPUT_LIMIT, env, sink=source)
+            return _accounting_section(source, now), now, False
+    except (PushError, OSError, UnicodeError) as error:
+        detail = str(error) if isinstance(error, PushError) else type(error).__name__
+        sys.stderr.write("gpumon-slurm-push: accounting collection failed: {}\n".format(detail))
         at = previous.get("at") if isinstance(previous, dict) else None
         return {"at": at if type(at) is int else None, "ok": False}, now, True
-    return {"at": now, "ok": True, "text": text}, now, False
 
 
 def collect(config, output, from_dir=None):
@@ -625,7 +665,7 @@ def collect(config, output, from_dir=None):
             failures += 1
     # Timed when sacct would run, not when the round started, so slow queue queries do not shorten its interval.
     accounting, attempted, failed = _accounting(
-        config, previous.get("accounting"), previous.get(ACCOUNTING_ATTEMPT), int(time.time()), env, from_dir)
+        config, previous.get("accounting"), previous.get(ACCOUNTING_ATTEMPT), int(time.time()), env, from_dir, scratch)
     if accounting is not None:
         sections["accounting"] = accounting
     if attempted is not None:

@@ -41,7 +41,7 @@ Monitor parses it into the same `slurm.db`.
 | Per-card metrics | The source service runs a read-only SSH query on each configured node. It uses `nvidia-smi` or `ppu-smi`, depending on the node's vendor, to read compute utilization and memory. Cells without a fresh sample show as unknown. |
 | Jobs and physical cards | Configure an explicit mapping from Slurm GRES slot to card UUID for each host. It is matched against the devices read in the same round. NVIDIA nodes map the `gpu` GRES and PPU nodes map `ppu`. Card index, username, and a job's card count are not enough to establish the link. |
 | History charts | Local snapshots are kept for 24 hours. Charts can be queried by node, card, or job. A collection gap breaks the line. |
-| Finished jobs and ranking | Optional windowed `sacct` query. The ranking sums the card hours of finished allocations inside the window, by user and account. Suspended, duplicate, and requeued records are handled by allocation ID. Periods that cannot be split safely are shown as omitted. |
+| Finished jobs and ranking | Optional windowed `sacct` query. Each round keeps at most 5000 finished allocations: those with accelerators first, then the latest to end; the number left out is in `sources.accounting.omitted`, and the ranking is unchanged while the accelerator rows fit. The ranking sums the card hours of finished allocations inside the window, by user and account. Suspended, duplicate, and requeued records are handled by allocation ID. Periods that cannot be split safely are shown as omitted. |
 
 Whether the queue can be read in full depends on the identity the source service runs as.
 `jobs_complete` is off by default: the page keeps the cluster's job total as unknown and still
