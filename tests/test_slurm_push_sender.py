@@ -352,7 +352,8 @@ def test_collect_runs_the_configured_binaries(sender, tmp_path):
     assert json.loads(sections.read_text())["accounting"]["text"] == SACCT
 
 
-def test_failed_accounting_waits_its_interval_and_fails_collect(sender, tmp_path, monkeypatch):
+def _fake_slurm(tmp_path):
+    """Slurm binaries that print the saved outputs; sacct counts its runs and fails while marked broken."""
     import sys
 
     outputs = _outputs(tmp_path / "saved")
@@ -370,6 +371,11 @@ def test_failed_accounting_waits_its_interval_and_fails_collect(sender, tmp_path
         (bin_dir / name).chmod(0o700)
     config = _config(tmp_path, slurm_bin_dir=str(bin_dir), accounting_lookback_hours=24)
     sections = tmp_path / "sections.json"
+    return config, sections, calls, broken
+
+
+def test_failed_accounting_waits_its_interval_and_fails_collect(sender, tmp_path, monkeypatch):
+    config, sections, calls, broken = _fake_slurm(tmp_path)
     now = int(time.time())
     clock = [now]
     monkeypatch.setattr(sender.time, "time", lambda: clock[0])
@@ -390,6 +396,27 @@ def test_failed_accounting_waits_its_interval_and_fails_collect(sender, tmp_path
         "at": now + 300, "ok": True, "text": SACCT}
     clock[0] = now + 420
     assert collect() == 0 and calls.read_text() == "xx"
+
+
+def test_accounting_interval_counts_from_the_sacct_run(sender, tmp_path, monkeypatch):
+    config, sections, calls, _ = _fake_slurm(tmp_path)
+    now = int(time.time())
+    clock, slow = [now], [True]
+    monkeypatch.setattr(sender.time, "time", lambda: clock[0])
+    original = sender.run_command
+
+    def run_command(argv, *args):
+        if slow[0] and os.path.basename(argv[0]) != "sacct":
+            clock[0] += 60  # Each core query takes a minute in the first round.
+        return original(argv, *args)
+
+    monkeypatch.setattr(sender, "run_command", run_command)
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections)]) == 0
+    assert calls.read_text() == "x" and json.loads(sections.read_text())["accounting"]["at"] == now + 180
+    # The next round starts 300 s after the first, but only 120 s after its sacct run.
+    clock[0], slow[0] = now + 300, False
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections)]) == 0
+    assert calls.read_text() == "x"
 
 
 # ── Sending ─────────────────────────────────────────────────────────────────

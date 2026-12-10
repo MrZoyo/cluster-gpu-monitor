@@ -355,8 +355,9 @@ def collect(config, output, from_dir=None):
             sys.stderr.write("gpumon-slurm-push: {} collection failed: {}\n".format(field, detail))
             sections[field] = _failed(previous.get(field))
             failures += 1
+    # Timed when sacct would run, not when the round started, so slow queue queries do not shorten its interval.
     accounting, attempted, failed = _accounting(
-        config, previous.get("accounting"), previous.get(ACCOUNTING_ATTEMPT), now, env, from_dir)
+        config, previous.get("accounting"), previous.get(ACCOUNTING_ATTEMPT), int(time.time()), env, from_dir)
     if accounting is not None:
         sections["accounting"] = accounting
     if attempted is not None:
