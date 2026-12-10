@@ -129,11 +129,37 @@ def test_allowlist_is_exactly_what_the_normalizer_reads(sender):
         covered = {read for read in reads if any(
             read == key or read.startswith(key + ".") or key.startswith(read + ".") for key in allowed)}
         assert covered == reads, f"{field} reads keys the sender drops: {sorted(reads - covered)}"
-        used = {key for key in allowed if any(read == key or read.startswith(key + ".") for read in reads)}
+        # The keys of a Slurm number object are used when the number is read, even as a bare integer.
+        bare = {key: key.rpartition(".")[0] if key.rpartition(".")[2] in sender.NUMBER else key for key in allowed}
+        used = {key for key in allowed if any(read in (key, bare[key]) or read.startswith(key + ".") for read in reads)}
         assert used == allowed, f"{field} keeps keys nobody reads: {sorted(allowed - used)}"
         # Dropping everything else changes nothing.
         kept = [sender.keep(record, sender.TREES[field]) for record in records]
         assert normalizers[field](kept) == normalizers[field](records)
+
+
+def test_kept_leaves_carry_no_nested_objects(sender):
+    planted = {"path": "/home/alice"}
+    node = _node(real_memory={"set": True, "infinite": False, "number": 2048, "note": planted},
+                 features=["pool_rack1", planted, ["/home/alice"]], reason=planted, cpus=planted)
+    kept = sender.keep(node, sender.TREES["nodes"])
+    assert "/home/alice" not in json.dumps(kept)
+    assert kept["real_memory"] == {"set": True, "infinite": False, "number": 2048}
+    assert kept["features"] == ["pool_rack1", {}, []] and kept["reason"] == {} and kept["cpus"] == {}
+    job = _job(submit_time={"set": True, "number": 100, "infinite": False, "when": planted},
+               job_resources={"nodes": {"list": "node001", "whole": planted}, "cpus": 16, "extra": planted},
+               gres_detail=["ppu:2(IDX:0,3)", planted])
+    kept = sender.keep(job, sender.TREES["jobs"])
+    assert "/home/alice" not in json.dumps(kept)
+    assert kept["job_resources"] == {"nodes": {"list": "node001"}, "cpus": 16}
+    config = SourceConfig(cluster_id=CLUSTER)
+    assert normalize_jobs([kept], config) == normalize_jobs([job], config)
+
+
+def test_only_the_empty_queue_warning_text_is_sent(sender):
+    output = _envelope("jobs", [], cluster=CLUSTER, warnings=[
+        {"description": "Zero jobs to dump"}, {"description": "cannot read /home/alice/.config"}, {"source": "x"}])
+    assert sender.slurm_section("jobs", output, 1)["warnings"] == ["Zero jobs to dump", None, None]
 
 
 def test_collect_from_dir_and_dry_run_produce_an_accepted_envelope(sender, tmp_path, monkeypatch):
@@ -239,7 +265,9 @@ def test_a_result_reporting_errors_keeps_the_last_good_records(sender, tmp_path,
 def test_unreadable_telemetry_is_sent_as_failed(sender, tmp_path):
     config = sender.load_config(str(_config(tmp_path)))
     now = int(time.time())
-    for content in ("not json", "[]", json.dumps({"at": now, "ok": True, "gres": "ppu", "nodes": {"node001": [1]}})):
+    for content in ("not json", "[]", json.dumps({"at": now, "ok": True, "gres": "ppu", "nodes": {"node001": [1]}}),
+                    json.dumps({"at": now, "ok": True, "gres": {"name": "ppu"}, "nodes": {}}),
+                    json.dumps({"at": now, "ok": True, "gres": "ppu", "nodes": {"node001": [{"index": 0, "model": {}}]}})):
         (tmp_path / "telemetry.json").write_text(content)
         envelope = sender.build_envelope(config, {}, str(tmp_path / "telemetry.json"), now)
         assert envelope["telemetry"] == {"at": None, "ok": False, "nodes": {}}

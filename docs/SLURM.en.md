@@ -155,7 +155,8 @@ collector receives:
 
 The payload is a JSON envelope (`kind = "gpumon-slurm-raw"`, `version = 1`) with `cluster_id`,
 `collected_at`, `sections` holding `nodes`, `partitions` and `jobs` (each with `at`, `ok`, the
-data parser, the cluster name, warnings, an error count and the kept raw records) and an optional
+data parser, the cluster name, warnings, an error count and the kept raw records; only the
+empty-queue warning `Zero jobs to dump` keeps its text, any other is sent as `null`) and an optional
 `accounting` (`sacct --parsable2` text), plus an optional `telemetry` digest. A section with
 `ok = false` counts as a failed source; if it still carries the last good records the sender kept,
 they are used. Without node, job and partition records the whole push is rejected and the previous

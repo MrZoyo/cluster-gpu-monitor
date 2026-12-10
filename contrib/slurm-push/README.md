@@ -11,7 +11,9 @@ allowlist of raw fields and GPU Monitor normalizes them. See [push mode](../../d
 `scontrol show partitions`, `squeue --states=all`, all with `--json=v0.0.45`, and an optional
 bounded `sacct`), each with a timeout and an output cap and a scrubbed environment. It keeps only
 the fields GPU Monitor reads; command lines, working directories, scripts, environment and output
-paths are dropped. It writes the result atomically with mode 0640. A query that fails, including
+paths are dropped. A count or time keeps only `set`, `infinite` and `number`, an object or list
+found inside a kept field is sent empty, and every warning text except Slurm's `Zero jobs to dump`
+is sent as `null`, so only the number of warnings goes out. It writes the result atomically with mode 0640. A query that fails, including
 one that exits 0 but whose JSON lists errors, keeps its last good records and their time, marked
 failed, and `collect` exits non-zero.
 

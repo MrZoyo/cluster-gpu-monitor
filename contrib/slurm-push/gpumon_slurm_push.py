@@ -39,22 +39,32 @@ SACCT_FIELDS = (
     "JobID", "SLUID", "JobName", "User", "Account", "Partition", "QOS",
     "State", "Start", "End", "ElapsedRaw", "AllocTRES",
 )
+# Slurm prints a count or a time as a bare integer or as an object with these keys.
+NUMBER = ("set", "infinite", "number")
+
+
+def _numbers(*paths):
+    return tuple(path + "." + key for path in paths for key in NUMBER)
+
+
 # Exactly the raw fields GPU Monitor's normalizer reads. Everything else is dropped here,
 # including command lines, working directories, scripts, environment and output paths.
 ALLOWLIST = {
     "nodes": (
-        "name", "features", "gres", "gres_used", "tres", "tres_used", "real_memory", "alloc_memory",
-        "state", "reason", "partitions", "cpus", "alloc_cpus",
-    ),
+        "name", "features", "gres", "gres_used", "tres", "tres_used", "state", "reason", "partitions",
+    ) + _numbers("real_memory", "alloc_memory", "cpus", "alloc_cpus"),
     "partitions": ("name", "partition.state", "nodes.configured"),
     "jobs": (
-        "job_id", "array_job_id", "array_task_id", "het_job_id", "het_job_offset", "job_state", "nodes",
-        "tres_req_str", "tres_alloc_str", "tres_per_job", "tres_per_node", "tres_per_socket", "tres_per_task",
-        "tasks", "node_count", "max_nodes", "job_size_str", "job_resources.nodes.list", "job_resources.cpus",
-        "gres_detail", "name", "user_name", "account", "partition", "qos", "state_reason", "cpus",
-        "submit_time", "start_time",
+        "job_state", "nodes", "tres_req_str", "tres_alloc_str", "tres_per_job", "tres_per_node",
+        "tres_per_socket", "tres_per_task", "job_size_str", "job_resources.nodes.list", "gres_detail",
+        "name", "user_name", "account", "partition", "qos", "state_reason",
+    ) + _numbers(
+        "job_id", "array_job_id", "array_task_id", "het_job_id", "het_job_offset", "tasks", "node_count",
+        "max_nodes", "job_resources.cpus", "cpus", "submit_time", "start_time",
     ),
 }
+# The one warning GPU Monitor tells apart; any other is sent without its text.
+EMPTY_QUEUE_WARNING = "Zero jobs to dump"
 CARD_KEYS = ("index", "uuid", "model", "compute_pct", "memory_used_mib", "memory_total_mib", "sampled_at")
 OUTPUT_LIMIT = 16 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
@@ -101,16 +111,35 @@ def _tree(paths):
 TREES = dict((field, _tree(paths)) for field, paths in ALLOWLIST.items())
 
 
+def _bare(value):
+    # GPU Monitor reads only the type of an object or a list found where it expects a scalar.
+    if isinstance(value, dict):
+        return {}
+    if isinstance(value, list):
+        return []
+    return value
+
+
 def keep(value, tree):
-    """Copy only the allowlisted keys of a record; a nested key is kept only inside an object."""
+    """Copy only the allowlisted keys of a record.
+
+    A kept value is a scalar or a list of scalars; any object or list inside it is sent empty.
+    A nested key is kept inside an object, and an integer in its place is kept as a bare number.
+    """
     kept = {}
     for key, sub in tree.items():
         if key not in value:
             continue
-        if sub is True:
-            kept[key] = value[key]
-        elif isinstance(value[key], dict):
-            kept[key] = keep(value[key], sub)
+        item = value[key]
+        if sub is not True:
+            if isinstance(item, dict):
+                kept[key] = keep(item, sub)
+            elif type(item) is int:
+                kept[key] = item
+        elif isinstance(item, list):
+            kept[key] = [_bare(element) for element in item]
+        else:
+            kept[key] = _bare(item)
     return kept
 
 
@@ -197,7 +226,7 @@ def _text(value):
 
 
 def slurm_section(field, output, now):
-    """Keep a result's metadata, warning descriptions and allowlisted records."""
+    """Keep a result's metadata, its warnings (only the empty-queue one with its text) and allowlisted records."""
     result = json.loads(output)
     if not isinstance(result, dict):
         raise PushError("{} output is not a JSON object".format(field))
@@ -213,7 +242,7 @@ def slurm_section(field, output, now):
     warnings = result.get("warnings") or []
     if isinstance(warnings, list):
         descriptions = [
-            warning["description"][:240] if isinstance(warning, dict) and isinstance(warning.get("description"), str)
+            EMPTY_QUEUE_WARNING if isinstance(warning, dict) and warning.get("description") == EMPTY_QUEUE_WARNING
             else None for warning in warnings[:MAX_WARNINGS]
         ]
     else:
@@ -345,10 +374,15 @@ def load_telemetry(path, now, max_age):
             if not isinstance(cards, list) or any(not isinstance(card, dict) for card in cards):
                 raise PushError("telemetry cards must be lists of objects")
             nodes[name] = [dict((key, card[key]) for key in CARD_KEYS if key in card) for card in cards]
+            if any(isinstance(item, (dict, list)) for card in nodes[name] for item in card.values()):
+                raise PushError("telemetry card readings must be plain values")
+        if data.get("gres") is not None and not isinstance(data["gres"], str):
+            raise PushError("telemetry gres must be a name")
     except PushError as error:
         sys.stderr.write("gpumon-slurm-push: telemetry not used: {}\n".format(error))
         return {"at": None, "ok": False, "nodes": {}}
-    telemetry = {"at": data.get("at"), "ok": data.get("ok") is True, "gres": data.get("gres"), "nodes": nodes}
+    at = data.get("at") if type(data.get("at")) is int else None
+    telemetry = {"at": at, "ok": data.get("ok") is True, "gres": data.get("gres"), "nodes": nodes}
     return _expire(telemetry, now, max_age)
 
 
