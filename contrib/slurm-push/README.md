@@ -24,7 +24,8 @@ python3 gpumon_slurm_push.py collect --config push.json --output /var/lib/gpumon
 `send` builds the envelope, gzips it, signs it with the shared secret and posts it. TLS is
 verified, redirects and ambient proxies are not followed, and any failure exits non-zero. A
 section older than `max_section_age_seconds` (accounting: plus `accounting_interval_seconds`) is
-sent marked failed.
+sent marked failed. Every section read from the sections file passes the allowlist and the warning
+filter again first, so a file written by an older version or edited by hand sends nothing more.
 
 ```sh
 python3 gpumon_slurm_push.py send --config push.json --sections /var/lib/gpumon-slurm-push/sections.json \

@@ -227,6 +227,10 @@ def _text(value):
     return "unexpected"
 
 
+def _warning(description):
+    return EMPTY_QUEUE_WARNING if description == EMPTY_QUEUE_WARNING else None
+
+
 def slurm_section(field, output, now):
     """Keep a result's metadata, its warnings (only the empty-queue one with its text) and allowlisted records."""
     result = json.loads(output)
@@ -243,10 +247,8 @@ def slurm_section(field, output, now):
     slurm = meta.get("slurm") if isinstance(meta.get("slurm"), dict) else {}
     warnings = result.get("warnings") or []
     if isinstance(warnings, list):
-        descriptions = [
-            EMPTY_QUEUE_WARNING if isinstance(warning, dict) and warning.get("description") == EMPTY_QUEUE_WARNING
-            else None for warning in warnings[:MAX_WARNINGS]
-        ]
+        descriptions = [_warning(warning.get("description") if isinstance(warning, dict) else None)
+                        for warning in warnings[:MAX_WARNINGS]]
     else:
         descriptions = [None]
     return {
@@ -395,6 +397,26 @@ def load_telemetry(path, now, max_age):
     return _expire(telemetry, now, max_age)
 
 
+def _clean(field, section):
+    """Apply the allowlist and the warning filter again to a stored section, whoever wrote it."""
+    at = section.get("at")
+    clean = {"at": at if type(at) is int else None, "ok": section.get("ok") is True}
+    if field == "accounting":
+        if isinstance(section.get("text"), str):
+            clean["text"] = section["text"]
+        return clean
+    warnings = section.get("warnings", [])
+    rows = section.get("rows")
+    clean.update(
+        data_parser=_text(section.get("data_parser")), cluster=_text(section.get("cluster")),
+        warnings=[_warning(warning) for warning in warnings[:MAX_WARNINGS]] if isinstance(warnings, list) else [None],
+        errors=1 if section.get("errors") else 0,
+    )
+    if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+        clean["rows"] = [keep(row, TREES[field]) for row in rows]
+    return clean
+
+
 def build_envelope(config, sections, telemetry_path, now):
     if not isinstance(sections, dict):
         raise PushError("the sections file must be a JSON object")
@@ -402,9 +424,10 @@ def build_envelope(config, sections, telemetry_path, now):
     kept = {}
     for field, _ in SLURM_COMMANDS:
         if isinstance(sections.get(field), dict):
-            kept[field] = _expire(sections[field], now, max_age)
+            kept[field] = _expire(_clean(field, sections[field]), now, max_age)
     if isinstance(sections.get("accounting"), dict):
-        kept["accounting"] = _expire(sections["accounting"], now, max_age + config["accounting_interval_seconds"])
+        kept["accounting"] = _expire(_clean("accounting", sections["accounting"]), now,
+                                     max_age + config["accounting_interval_seconds"])
     envelope = {"kind": KIND, "version": 1, "cluster_id": config["cluster_id"], "collected_at": now,
                 "sections": kept}
     if telemetry_path is not None:

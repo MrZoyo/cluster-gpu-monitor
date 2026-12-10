@@ -262,6 +262,27 @@ def test_a_result_reporting_errors_keeps_the_last_good_records(sender, tmp_path,
     assert "99" not in [job.id for job in snapshot.jobs]
 
 
+def test_cached_sections_are_cleaned_again_before_sending(sender, tmp_path):
+    # A sections file from an older sender, or edited by hand, with fields the allowlist drops.
+    now = int(time.time())
+    planted = {"path": "/home/alice"}
+    old = {field: {"at": now, "ok": True, "data_parser": "data_parser/" + PARSER, "cluster": CLUSTER, "errors": 0,
+                   "warnings": ["cannot read /home/alice/.config"], "debug": planted, "rows": [_planted(row)]}
+           for field, row in (("nodes", _node(real_memory={"set": True, "number": 1, "infinite": False, "x": planted})),
+                              ("partitions", _partition()), ("jobs", _job(gres_detail=["ppu:2(IDX:0,3)", planted])))}
+    old["jobs"]["ok"] = False
+    old["accounting"] = {"at": now, "ok": True, "text": SACCT, "command": "/home/alice/sacct.sh"}
+    old[sender.ACCOUNTING_ATTEMPT] = now
+    envelope = sender.build_envelope(sender.load_config(str(_config(tmp_path))), old, None, now)
+    assert "/home/alice" not in json.dumps(envelope)
+    sections = envelope["sections"]
+    assert [sections[field]["warnings"] for field in ("nodes", "partitions", "jobs")] == [[None]] * 3
+    assert sections["nodes"]["rows"][0]["real_memory"] == {"set": True, "number": 1, "infinite": False}
+    snapshot = normalize(Envelope.model_validate(envelope), _cluster(), now)
+    assert snapshot.sources["jobs"].state == "error" and snapshot.sources["nodes"].state == "partial"
+    assert snapshot.sources["accounting"].state == "ok"
+
+
 def test_unreadable_telemetry_is_sent_as_failed(sender, tmp_path):
     config = sender.load_config(str(_config(tmp_path)))
     now = int(time.time())
