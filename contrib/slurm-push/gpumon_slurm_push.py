@@ -438,6 +438,26 @@ def _job_number(row):
     return value if type(value) is int else 2 ** 63
 
 
+def state_counts(row):
+    """(running, pending) for one record, as GPU Monitor counts its states (`RUNNING`, `PENDING`)."""
+    states = row.get("job_state")
+    words = []
+    for state in states if isinstance(states, list) else []:
+        if isinstance(state, str):
+            # The same cleaning GPU Monitor applies before it joins and splits the states.
+            words.extend("".join(char for char in state.strip()[:240] if char.isprintable()).upper().replace("+", ",").split(","))
+    return int("RUNNING" in words), int("PENDING" in words)
+
+
+def queue_totals(rows):
+    running = pending = 0
+    for row in rows:
+        counts = state_counts(row)
+        running += counts[0]
+        pending += counts[1]
+    return running, pending
+
+
 def discarded(row):
     """GPU Monitor skips this record before reading anything else, so it is not sent."""
     states = _states(row)
@@ -453,6 +473,7 @@ class _JobRows(object):
         self.device_count = 0
         self.others = []  # A heap whose top is the record to leave out first.
         self.seen = 0
+        self.running = self.pending = 0
         self.position = 0
 
     def add(self, row):
@@ -461,6 +482,9 @@ class _JobRows(object):
         if discarded(row):
             return
         self.seen += 1
+        running, pending = state_counts(row)
+        self.running += running
+        self.pending += pending
         rank = job_class(row)
         if rank == 0:
             self.device_count += 1
@@ -522,6 +546,9 @@ def slurm_section(field, output, now, max_rows=None):
     }
     if selected is not None:
         section["rows"], section["omitted"] = selected.rows()
+        if section["omitted"]:
+            # The true totals of the whole queue, since the rows no longer show them.
+            section["running_total"], section["pending_total"] = selected.running, selected.pending
     return section
 
 
@@ -760,6 +787,9 @@ def _clean(field, section):
     omitted = section.get("omitted")
     if type(omitted) is int and omitted > 0:
         clean["omitted"] = omitted
+        for key in ("running_total", "pending_total"):
+            if field == "jobs" and type(section.get(key)) is int and section[key] >= 0:
+                clean[key] = section[key]
     if field == "accounting":
         if isinstance(section.get("text"), str):
             clean["text"] = section["text"]
@@ -907,6 +937,8 @@ def fit(envelope):
         else:
             high = middle - 1
     keep_first(low)
+    if not jobs.get("omitted"):
+        jobs["running_total"], jobs["pending_total"] = queue_totals(rows)
     jobs["omitted"] = jobs.get("omitted", 0) + len(rows) - low
     sys.stderr.write("gpumon-slurm-push: left out {} more job records: {}\n".format(len(rows) - low, problem))
     return envelope

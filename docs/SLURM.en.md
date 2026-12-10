@@ -166,8 +166,9 @@ not fail: with more jobs than the sender's `max_job_rows` (default 5000, the Mon
 sender first drops records the Monitor skips anyway (finished states), then keeps, lower job ID
 first within each class: every job that is not pending and holds devices (all of them), pending
 jobs asking for devices, other jobs that are not pending, other pending jobs. The number left out
-comes as `omitted` in the `jobs` section, reaches the snapshot and the overview API
-(`sources.jobs.omitted`), and the page says "N more jobs not shown" above the job list. Every job
+comes as `omitted` in the `jobs` section with the whole queue's running and pending totals
+(`running_total`, `pending_total`), reaches the snapshot and the overview API (`sources.jobs.omitted`,
+`running`, `pending`), the running and queued counts on the page and in the trend use those totals, and the page says "N more jobs not shown" above the job list. Every job
 holding devices is present, so card attribution and idle tracking stay valid; only when those jobs
 alone exceed the limit is the `jobs` section sent as failed. Before sending, the sender also checks
 the Monitor's limits (8 MiB of JSON, 2 MiB compressed, the number of JSON values, an upper bound of

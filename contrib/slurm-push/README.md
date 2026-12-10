@@ -25,7 +25,8 @@ Monitor's work) does not fail. Records GPU Monitor skips anyway (finished states
 COMPLETING) are dropped first. Then the records are kept in this order, lower job ID first within each
 class: every job that is not pending and holds devices (lists GRES details or allocated GRES; any
 GRES counts), pending jobs asking for GRES, other jobs that are not pending, other pending jobs. The
-section says how many records were left out (`omitted`). Every job holding devices is always sent,
+section says how many records were left out (`omitted`) and, since the rows no longer show them, the
+whole queue's running and pending totals (`running_total`, `pending_total`). Every job holding devices is always sent,
 so card attribution and idle tracking stay complete; only when those jobs alone exceed
 `max_job_rows` is the jobs section sent as failed, with a message naming both numbers.
 

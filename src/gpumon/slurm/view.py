@@ -33,6 +33,11 @@ def summarize(snapshot: Snapshot, now: int, max_age: int) -> dict:
         counts = [getattr(node, field) for node in snapshot.nodes]
         return sum(counts) if nodes_fresh and all(count is not None for count in counts) else None
 
+    def queue(key, state):
+        # A pushed snapshot that left records out carries the queue's true totals.
+        known = getattr(snapshot.sources.get("jobs"), key, None)
+        return known if known is not None else sum(has_state(job, state) for job in snapshot.jobs)
+
     nodes_fresh = source_age(snapshot, "nodes", now, max_age)
     nodes_complete = nodes_fresh and snapshot.sources["nodes"].state == "ok"
     jobs_complete = (snapshot.jobs_complete and source_age(snapshot, "jobs", now, max_age)
@@ -48,8 +53,8 @@ def summarize(snapshot: Snapshot, now: int, max_age: int) -> dict:
         "allocated_cpus": total("allocated_cpus") if nodes_complete else None,
         "total_memory_mib": total("total_memory_mib") if nodes_complete else None,
         "allocated_memory_mib": total("allocated_memory_mib") if nodes_complete else None,
-        "running": sum(has_state(job, "RUNNING") for job in snapshot.jobs) if jobs_complete else None,
-        "pending": sum(has_state(job, "PENDING") for job in snapshot.jobs) if jobs_complete else None,
+        "running": queue("running", "RUNNING") if jobs_complete else None,
+        "pending": queue("pending", "PENDING") if jobs_complete else None,
         "compute_pct": round(sum(samples) / len(samples), 2) if samples else None,
         "compute_sampled": len(samples),
     }

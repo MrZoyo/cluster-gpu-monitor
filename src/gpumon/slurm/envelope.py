@@ -66,6 +66,10 @@ class _Timed(_Strict):
 class SlurmSection(_Timed):
     """One `scontrol`/`squeue` result: its metadata and allowlisted raw records."""
 
+    # With records left out, the queue's true totals; GPU Monitor counts the rest from the records.
+    running_total: int | None = Field(default=None, ge=0, le=10_000_000)
+    pending_total: int | None = Field(default=None, ge=0, le=10_000_000)
+
     data_parser: Annotated[str, Field(max_length=64)] | None = None
     cluster: Annotated[str, Field(max_length=128)] | None = None
     warnings: list[Text | None] = Field(default_factory=list, max_length=64)
@@ -260,6 +264,8 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
             "state": "error", "at": section.at}
         if section.omitted:
             sources[field]["omitted"] = section.omitted
+            if field == "jobs" and section.running_total is not None and section.pending_total is not None:
+                sources[field].update(running=section.running_total, pending=section.pending_total)
 
     accounting = envelope.sections.accounting
     if accounting is None:

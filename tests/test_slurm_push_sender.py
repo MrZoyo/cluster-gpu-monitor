@@ -697,6 +697,7 @@ def test_a_very_busy_queue_keeps_every_device_job_and_says_how_many_are_left_out
     jobs = raw["sections"]["jobs"]
     assert status == 0 and jobs["ok"] is True
     assert len(jobs["rows"]) == 5000 and jobs["omitted"] == 512 + 16000 + 2000 - 5000
+    assert (jobs["running_total"], jobs["pending_total"]) == (16512, 2000)
     snapshot, failed, idle = _store_envelope(tmp_path, raw)
     assert not failed and snapshot.sources["jobs"].state == "ok" and snapshot.sources["jobs"].omitted == 13512
     placed = {job.id: [(card.node, card.index) for card in job.assigned_cards] for job in snapshot.jobs if job.assigned_cards}
@@ -706,7 +707,23 @@ def test_a_very_busy_queue_keeps_every_device_job_and_says_how_many_are_left_out
     from gpumon.slurm.view import overview
 
     view = overview(_cluster(idle_enabled=True), snapshot, False, idle, NOW, 480)
-    assert view["sources"]["jobs"] == {"state": "ok", "at": NOW, "omitted": 13512}
+    assert view["sources"]["jobs"] == {"state": "ok", "at": NOW, "omitted": 13512, "running": 16512, "pending": 2000}
+    # The true totals, not the 5000 listed rows, reach the summary and the stored trend.
+    assert (view["summary"]["running"], view["summary"]["pending"]) == (16512, 2000)
+    trend = SlurmStore(tmp_path / "slurm.db").series(CLUSTER, 0)["points"]
+    assert (trend[-1]["running"], trend[-1]["pending"]) == (16512, 2000)
+
+
+def test_without_left_out_records_the_listed_rows_are_the_totals(sender, tmp_path, monkeypatch):
+    from gpumon.slurm.view import overview
+
+    config, saved, telemetry = _busy(tmp_path, device=512, cpu=100, pending=50)
+    _, raw = _collect_and_send(sender, tmp_path, monkeypatch, config, saved, telemetry)
+    assert not {"omitted", "running_total", "pending_total"} & set(raw["sections"]["jobs"])
+    snapshot, _, idle = _store_envelope(tmp_path, raw)
+    view = overview(_cluster(), snapshot, False, idle, NOW, 480)
+    assert view["sources"]["jobs"] == {"state": "ok", "at": NOW}
+    assert (view["summary"]["running"], view["summary"]["pending"]) == (612, 50)
 
 
 def test_rows_are_kept_by_class_then_job_id(sender, tmp_path, monkeypatch):
@@ -744,11 +761,14 @@ def test_sections_cached_before_row_limits_still_send(sender, tmp_path):
     sections = tmp_path / "sections.json"
     sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)])
     cached = json.loads(sections.read_text())
-    cached["jobs"].pop("omitted", None)
+    cached["jobs"].update(omitted=3)  # Written before the totals were kept.
+    for key in ("running_total", "pending_total"):
+        cached["jobs"].pop(key, None)
     now = cached["jobs"]["at"]
     envelope = sender.build_envelope(sender.load_config(str(config)), cached, None, now)
-    assert "omitted" not in envelope["sections"]["jobs"]
-    assert normalize(Envelope.model_validate(envelope), _cluster(), now).sources["jobs"].omitted is None
+    assert envelope["sections"]["jobs"]["omitted"] == 3 and "running_total" not in envelope["sections"]["jobs"]
+    source = normalize(Envelope.model_validate(envelope), _cluster(), now).sources["jobs"]
+    assert (source.omitted, source.running, source.pending) == (3, None, None)
 
 
 def test_a_pulled_snapshot_carries_no_omitted_count():
@@ -853,6 +873,7 @@ def test_rows_are_left_out_until_the_receiver_accepts_the_envelope(sender, tmp_p
     rows = raw["sections"]["jobs"]["rows"]
     assert len(body) <= sender.MAX_JSON_BYTES and len(gzip.compress(body)) <= sender.MAX_WIRE_BYTES
     assert 512 < len(rows) < 5000 and raw["sections"]["jobs"]["omitted"] == 5000 - len(rows)
+    assert (raw["sections"]["jobs"]["running_total"], raw["sections"]["jobs"]["pending_total"]) == (5000, 0)
     assert {row["job_id"] for row in rows} >= set(range(100000, 100512))
     snapshot = normalize(parse_envelope(body), _cluster(card_memory=False), NOW)
     assert sum(len(job.assigned_cards) for job in snapshot.jobs) == 512

@@ -24,12 +24,16 @@ class Source(BaseModel):
     at: Time | None = None
     # Records a push sender left out to stay within its row limit; a pulled snapshot has none.
     omitted: Count | None = None
+    # With records left out, the jobs source's true running and pending totals, counted by the sender.
+    running: Count | None = None
+    pending: Count | None = None
 
     @model_serializer(mode="wrap")
-    def _without_unset_omitted(self, handler):
+    def _without_unset_counts(self, handler):
         data = handler(self)
-        if data.get("omitted") is None:
-            data.pop("omitted", None)
+        for key in ("omitted", "running", "pending"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
 
