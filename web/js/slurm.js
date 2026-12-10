@@ -878,10 +878,11 @@ window.SlurmUI = (() => {
     // 先把每张图的格子都放进版面，再逐个初始化：第一张图在第二个格子加进来之前初始化，会按整行宽度画，压到第二张上。
     const drawn = [];
     for (const [field, label] of charts) {
-      // 总卡数是容量线：画成虚线；已分配是主角：实线加一层很淡的平涂
+      // 总卡数是容量线：画成虚线；已分配是主角：实线画粗一点，加一层很淡的平涂
       const series = lines.map((line, index) => ({
         name: line.name, color: colors[index], points: withGaps(line[field], data.interval_s),
         dashed: !cardView && line === curves.get("total"), area: !cardView && line === curves.get("allocated"),
+        width: !cardView && line === curves.get("allocated") ? 1.75 : undefined,
       }))
         .filter(line => line.points.some(p => p[1] != null));
       if (!series.length) continue;

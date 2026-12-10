@@ -483,7 +483,8 @@ window.UI = (function () {
         triggerLineEvent: opts.focus ? true : undefined,
         // emphasis 一律关掉：单线突出由 chartFocus 显式改线宽 / 透明度
         emphasis: { disabled: true },
-        lineStyle: Object.assign(s.color ? { color: s.color, width: 1.25 } : { width: 1.25 }, s.dashed ? { type: [4, 3] } : {}),
+        // 线宽默认 1.25；个别要突出的线可以自己给 width
+        lineStyle: Object.assign(s.color ? { color: s.color, width: s.width || 1.25 } : { width: s.width || 1.25 }, s.dashed ? { type: [4, 3] } : {}),
         // 面积只用一层很淡的平涂（不用渐变），只给标了 area 的那条线
         areaStyle: s.area ? { color: s.color, opacity: 0.08 } : undefined,
         itemStyle: s.color ? { color: s.color } : undefined,
