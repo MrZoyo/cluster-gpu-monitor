@@ -96,7 +96,8 @@ uv run gpumon web --host 127.0.0.1 --port 8848
 Monitor paths include `/api/slurm/status`, `/api/slurm/{id}/overview`, and
 `/api/slurm/{id}/series`. Reach them through the existing protected site. `history` and `ranking`
 need a non-zero `accounting_lookback_hours` on the source service, and then `history_enabled` and
-`ranking_enabled` on the Monitor side.
+`ranking_enabled` on the Monitor side. Both responses carry
+`timezone`, the configured `ranking_timezone`, which the page uses for weeks and days.
 
 `idle_enabled` is off by default. Once on, only complete and fresh per-card observations advance
 the idle timer. For now the module is conservative: any non-zero compute utilization or memory use
@@ -104,3 +105,23 @@ on any card counts as use. A job enters the never-used 30/60-minute branch only 
 zero-use sample arrives within two poll intervals of the job start. A job that has been observed
 in use enters the 60/120-minute branch. A missing sample or an attribution conflict interrupts the
 continuous count. Both levels are shown on the page only.
+
+### Cluster doc links
+
+The Slurm page lists four doc links: user guide `guide`, queueing `queue`, idle rules `idle`,
+and card-hour accounting `accounting`. By default each points at its section of the bundled
+placeholder page `./help/cluster.html`. Add a `[clusters.docs]` table under the cluster to use
+your own addresses:
+
+```toml
+[clusters.docs]
+guide = "https://docs.example.com/slurm/guide"
+accounting = ""   # an empty string hides this link
+```
+
+Keys left out keep the default. To hide all of them, set `docs = false` in the cluster and drop
+the `[clusters.docs]` table. A link must start with `https://`, or be an in-site path starting
+with `./` or `/`. Values starting with `//`, other schemes such as `http:` or `javascript:`, and
+values with whitespace, control characters or backslashes fail when the configuration loads. The
+overview API sends the links as `docs`. It reads the current configuration on every request, so a
+change needs no new collection.

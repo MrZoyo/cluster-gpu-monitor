@@ -50,6 +50,18 @@ uv run python -m gpumon.slurm.collector
 uv run gpumon web --host 127.0.0.1 --port 8848
 ```
 
-Monitor 路径包括 `/api/slurm/status`、`/api/slurm/{id}/overview` 和 `/api/slurm/{id}/series`。在现有受保护的站点中访问这些路径。`history` 和 `ranking` 需要在控制侧配置非零 `accounting_lookback_hours`，再分别打开 Monitor 的 `history_enabled`、`ranking_enabled`。
+Monitor 路径包括 `/api/slurm/status`、`/api/slurm/{id}/overview` 和 `/api/slurm/{id}/series`。在现有受保护的站点中访问这些路径。`history` 和 `ranking` 需要在控制侧配置非零 `accounting_lookback_hours`，再分别打开 Monitor 的 `history_enabled`、`ranking_enabled`。两者的响应都带 `timezone`，即 `ranking_timezone`，页面用它划分周和天。
 
 `idle_enabled` 默认关闭。开启后，只有完整且新鲜的逐卡观测能推进闲置计时。当前保守地将任一卡的非零计算利用率或显存用量视为使用。首个有效零用量样本须在作业启动后两个轮询周期以内才进入从未使用的 30/60 分钟分支。已经观测到使用的作业进入 60/120 分钟分支。缺测或归属冲突中断连续计时。两档状态仅供网页查看。
+
+### 集群文档链接
+
+Slurm 页面底部列出四个文档链接：使用说明 `guide`、排队说明 `queue`、闲置规则 `idle`、卡时口径 `accounting`。默认都指向仓库自带的占位页 `./help/cluster.html` 的对应小节。在集群下加 `[clusters.docs]` 子表即可换成自己的地址：
+
+```toml
+[clusters.docs]
+guide = "https://docs.example.com/slurm/guide"
+accounting = ""   # 空字符串表示不显示这一条
+```
+
+没写的键保持默认。要整体不显示，在集群里写 `docs = false`，不要再写 `[clusters.docs]`。地址只接受 `https://` 开头，或以 `./`、`/` 开头的站内路径；`//`、`http:`、`javascript:`、空白、控制字符和反斜杠在加载配置时就会报错。链接由 overview 接口的 `docs` 字段下发，每次请求读取当前配置，改了配置不用重新采集。

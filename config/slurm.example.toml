@@ -18,3 +18,14 @@ token_env = "GPUMON_SLURM_SOURCE_TOKEN"
 history_enabled = false
 ranking_enabled = false
 idle_enabled = false
+
+# Links shown on the Slurm page. Without this table all four point at the bundled placeholder
+# page ./help/cluster.html. Each value takes https://, ./ or /; keys left out keep the default,
+# and "" drops that one link. To hide all of them, put docs = false above instead of this table.
+[clusters.docs]
+guide = "./help/cluster.html#guide"
+queue = "./help/cluster.html#queue"
+idle = "./help/cluster.html#idle"
+accounting = "./help/cluster.html#accounting"
+# guide = "https://docs.example.com/slurm/guide"
+# accounting = ""

@@ -133,7 +133,9 @@ def slurm_history(cluster_id: str, response: Response,
             if not conflict:
                 item["user"] = mask_username(item["user"])
                 jobs.append(item)
-        return {"jobs": jobs, "truncated": len(rows) > limit, "state": state}
+        # Same zone as the ranking windows; the page groups finished jobs by day in it.
+        return {"jobs": jobs, "truncated": len(rows) > limit, "state": state,
+                "timezone": cfg.ranking_timezone}
     except (sqlite3.Error, OSError, ValueError):
         raise HTTPException(503, "Slurm history unavailable") from None
 

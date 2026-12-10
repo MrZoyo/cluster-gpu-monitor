@@ -174,3 +174,87 @@ def test_accounting_is_separate_and_retains_cpu_jobs(local):
     assert [(job["id"], job["allocated_gpus"]) for job in history["jobs"]] == [("20", 0)]
     ranking = client.get("/api/slurm/pilot/ranking").json()
     assert ranking["completed_only"] is True and ranking["state"] == "ok"
+
+
+DEFAULT_DOCS = {key: f"./help/cluster.html#{key}" for key in ("guide", "queue", "idle", "accounting")}
+
+
+def _cluster(**fields):
+    return ClusterSettings(id="pilot", name="Pilot", replay_file="sample.json", **fields)
+
+
+def test_doc_links_default_to_placeholder_and_merge_partial_overrides():
+    assert _cluster().doc_links() == DEFAULT_DOCS
+    assert _cluster(docs=True).doc_links() == DEFAULT_DOCS
+    cluster = _cluster(docs={"guide": "https://docs.example.com/slurm/guide", "accounting": ""})
+    assert cluster.doc_links() == {"guide": "https://docs.example.com/slurm/guide",
+                                   "queue": DEFAULT_DOCS["queue"], "idle": DEFAULT_DOCS["idle"]}
+    assert _cluster(docs={"queue": "/wiki/slurm#queue", "guide": "./help/local.html"}).doc_links()["queue"] == "/wiki/slurm#queue"
+    assert _cluster(docs=False).doc_links() == {}
+    assert _cluster(docs=dict.fromkeys(DEFAULT_DOCS, "")).doc_links() == {}
+
+
+@pytest.mark.parametrize("url", [
+    "//docs.example.com/guide", "/\\docs.example.com", "http://docs.example.com/guide",
+    "javascript:alert(1)", "data:text/html,x", "mailto:ops@example.com", "help/cluster.html",
+    "https://", "https:///path", "https://user:pass@docs.example.com/", "https://docs.example.com:99999/",
+    "https://docs.example.com/a b", " ./help/cluster.html", "./help\\cluster.html", "./help\t", "/a\nb",
+    "./help/\x7f", "./help/‮cluster", "https://docs.example.com/" + "a" * 2048, 42, None, ["./a"],
+])
+def test_doc_links_reject_unsafe_values_at_load(url):
+    with pytest.raises(ValueError):
+        _cluster(docs={"guide": url})
+
+
+@pytest.mark.parametrize("docs", [{"faq": "./help/faq.html"}, "./help/cluster.html", 0, []])
+def test_doc_links_reject_unknown_keys_and_shapes(docs):
+    with pytest.raises(ValueError):
+        _cluster(docs=docs)
+
+
+def test_doc_links_load_from_toml(tmp_path, monkeypatch):
+    from gpumon.slurm.config import load_slurm_settings
+
+    path = tmp_path / "slurm.toml"
+    monkeypatch.setenv("GPUMON_SLURM_CONFIG", str(path))
+    base = '[[clusters]]\nid = "pilot"\nname = "Pilot"\nreplay_file = "sample.json"\n'
+    path.write_text(base + '[clusters.docs]\nguide = "https://docs.example.com/slurm"\nidle = ""\n')
+    assert load_slurm_settings().clusters[0].doc_links() == {
+        "guide": "https://docs.example.com/slurm", "queue": DEFAULT_DOCS["queue"],
+        "accounting": DEFAULT_DOCS["accounting"]}
+    path.write_text(base + "docs = false\n")
+    assert load_slurm_settings().clusters[0].doc_links() == {}
+    path.write_text(base + '[clusters.docs]\nguide = "http://docs.example.com/slurm"\n')
+    with pytest.raises(ValueError):
+        load_slurm_settings()
+
+
+def test_example_config_is_valid_and_uses_placeholder_docs(monkeypatch):
+    from gpumon.config import ROOT
+    from gpumon.slurm.config import load_slurm_settings
+
+    monkeypatch.setenv("GPUMON_SLURM_CONFIG", str(ROOT / "config/slurm.example.toml"))
+    assert load_slurm_settings().clusters[0].doc_links() == DEFAULT_DOCS
+
+
+def test_overview_sends_configured_docs_without_a_snapshot(local):
+    cfg, store, client = local
+    assert client.get("/api/slurm/pilot/overview").json()["docs"] == DEFAULT_DOCS
+    cfg.clusters[0].docs = _cluster(docs={"guide": "https://docs.example.com/slurm/guide",
+                                          "queue": "", "idle": "", "accounting": ""}).docs
+    cfg.clusters[1].docs = False
+    store.init()
+    store.ingest(Snapshot.model_validate(example_snapshot(int(time.time()))), cfg.clusters[0], cfg)
+    overview = client.get("/api/slurm/pilot/overview").json()
+    assert overview["state"] == "ok" and overview["docs"] == {"guide": "https://docs.example.com/slurm/guide"}
+    assert "docs" not in client.get("/api/slurm/other/overview").json()
+
+
+def test_history_reports_the_ranking_timezone(local):
+    cfg, store, client = local
+    cfg.clusters[0].history_enabled = cfg.clusters[0].ranking_enabled = True
+    cfg.ranking_timezone = "Europe/Berlin"
+    history = client.get("/api/slurm/pilot/history").json()
+    ranking = client.get("/api/slurm/pilot/ranking").json()
+    assert history["timezone"] == ranking["timezone"] == "Europe/Berlin"
+    assert set(history) == {"jobs", "truncated", "state", "timezone"}

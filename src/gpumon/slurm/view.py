@@ -74,6 +74,9 @@ def overview(cluster: ClusterSettings, snapshot: Snapshot | None, failed: bool,
         "features": {"history": cluster.history_enabled, "ranking": cluster.ranking_enabled,
                      "idle": cluster.idle_enabled},
     }
+    # Read from the current config on every request, so a link change needs no new collection.
+    if docs := cluster.doc_links():
+        view["docs"] = docs
     if snapshot is None:
         return view
 

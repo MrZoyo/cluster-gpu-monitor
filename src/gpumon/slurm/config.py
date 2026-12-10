@@ -2,14 +2,55 @@ from __future__ import annotations
 
 import os
 import tomllib
+import unicodedata
 from pathlib import Path
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
 
 from ..config import ROOT
 from ..models import LocalizedShortText
 from .model import ClusterID
+
+DOC_KEYS = ("guide", "queue", "idle", "accounting")
+MAX_DOC_URL_LENGTH = 2048
+
+
+def valid_doc_url(value: str) -> str:
+    """Accept an https:// address or an in-site path; an empty string drops the link."""
+    if not value:
+        return value
+    if any(ch.isspace() or ch == "\\" or unicodedata.category(ch) in ("Cc", "Cf") for ch in value):
+        raise ValueError("Slurm doc link must not contain whitespace, control characters or backslashes")
+    if value[:8].lower() == "https://":
+        try:
+            url = urlsplit(value)
+            url.port  # noqa: B018 - parsing the port rejects malformed authorities
+        except ValueError:
+            raise ValueError("invalid Slurm doc link") from None
+        if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None:
+            raise ValueError("invalid Slurm doc link")
+        return value
+    if value.startswith("./") or (value.startswith("/") and not value.startswith("//")):
+        return value
+    raise ValueError("Slurm doc link must start with https://, ./ or /")
+
+
+DocURL = Annotated[StrictStr, Field(max_length=MAX_DOC_URL_LENGTH), AfterValidator(valid_doc_url)]
+
+
+class ClusterDocs(BaseModel):
+    """Per-cluster documentation links. Defaults point at the bundled placeholder page."""
+
+    model_config = ConfigDict(extra="forbid")
+    guide: DocURL = "./help/cluster.html#guide"
+    queue: DocURL = "./help/cluster.html#queue"
+    idle: DocURL = "./help/cluster.html#idle"
+    accounting: DocURL = "./help/cluster.html#accounting"
+
+    def links(self) -> dict[str, str]:
+        return {key: url for key in DOC_KEYS if (url := getattr(self, key))}
 
 
 class ClusterSettings(BaseModel):
@@ -23,6 +64,20 @@ class ClusterSettings(BaseModel):
     history_enabled: bool = False
     ranking_enabled: bool = False
     idle_enabled: bool = False
+    # A [clusters.docs] table overrides single links; docs = false turns all of them off.
+    docs: ClusterDocs | Literal[False] = Field(default_factory=ClusterDocs)
+
+    @field_validator("docs", mode="before")
+    @classmethod
+    def docs_switch(cls, value):
+        if isinstance(value, bool):
+            return {} if value else False
+        if not isinstance(value, (dict, ClusterDocs)):
+            raise ValueError("Slurm docs must be a table or a boolean")
+        return value
+
+    def doc_links(self) -> dict[str, str]:
+        return self.docs.links() if self.docs else {}
 
     @model_validator(mode="after")
     def valid_source(self):
