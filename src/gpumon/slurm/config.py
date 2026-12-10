@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import tomllib
 import unicodedata
@@ -12,6 +13,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictStr, fi
 from ..config import ROOT
 from ..models import LocalizedShortText
 from .model import ClusterID
+from .source import GresName
 
 DOC_KEYS = ("guide", "queue", "idle", "accounting")
 MAX_DOC_URL_LENGTH = 2048
@@ -61,6 +63,17 @@ class ClusterSettings(BaseModel):
     source_url: str | None = None
     token_env: str | None = Field(default=None, pattern=r"^[A-Z_][A-Z0-9_]*$")
     replay_file: Path | None = None
+    # Push mode: the collector receives signed raw envelopes and normalizes them itself.
+    inbox: bool = False
+    secret_env: str | None = Field(default=None, pattern=r"^[A-Z_][A-Z0-9_]*$")
+    # Normalization settings for inbox clusters; a pulled snapshot was normalized by its source.
+    gres_names: tuple[GresName, ...] = Field(default=("gpu", "ppu"), min_length=1, max_length=8)
+    group_feature_prefix: str = Field(default="", max_length=48)
+    jobs_complete: bool = False
+    # Set false when the card telemetry has no memory figures.
+    card_memory: bool = True
+    # Set false to judge idle cards by compute utilization alone.
+    idle_uses_memory: bool = True
     history_enabled: bool = False
     ranking_enabled: bool = False
     idle_enabled: bool = False
@@ -79,10 +92,19 @@ class ClusterSettings(BaseModel):
     def doc_links(self) -> dict[str, str]:
         return self.docs.links() if self.docs else {}
 
+    @field_validator("gres_names")
+    @classmethod
+    def distinct_gres_names(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(names)) != len(names):
+            raise ValueError("GRES names must be distinct")
+        return names
+
     @model_validator(mode="after")
     def valid_source(self):
-        if bool(self.source_url) == bool(self.replay_file):
-            raise ValueError("each Slurm cluster requires exactly one source_url or replay_file")
+        if [bool(self.source_url), bool(self.replay_file), self.inbox].count(True) != 1:
+            raise ValueError("each Slurm cluster requires exactly one of source_url, replay_file or inbox = true")
+        if self.inbox and not self.secret_env:
+            raise ValueError("an inbox Slurm cluster requires secret_env")
         if self.source_url:
             url = urlsplit(self.source_url)
             if (not url.hostname or url.username is not None or url.password is not None
@@ -105,7 +127,21 @@ class SlurmSettings(BaseModel):
     stale_after_s: int = Field(default=480, ge=60, le=3600)
     retention_hours: int = Field(default=24, ge=1, le=72)
     ranking_timezone: str = Field(default="Asia/Shanghai", max_length=128)
+    # The push receiver listens here only when a cluster sets inbox = true; put a reverse proxy in front.
+    inbox_host: str = "127.0.0.1"
+    inbox_port: int = Field(default=9897, ge=1, le=65535)
     clusters: list[ClusterSettings] = Field(default_factory=list, max_length=16)
+
+    @field_validator("inbox_host")
+    @classmethod
+    def loopback_inbox(cls, host: str) -> str:
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+        if not loopback:
+            raise ValueError("inbox_host must be a loopback IP address")
+        return host
 
     @model_validator(mode="after")
     def valid_clusters(self):

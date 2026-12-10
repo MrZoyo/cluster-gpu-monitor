@@ -72,7 +72,7 @@ def overview(cluster: ClusterSettings, snapshot: Snapshot | None, failed: bool,
         "state": "error" if failed else "waiting",
         "cluster": cluster_info(cluster),
         "features": {"history": cluster.history_enabled, "ranking": cluster.ranking_enabled,
-                     "idle": cluster.idle_enabled},
+                     "idle": cluster.idle_enabled, "card_memory": cluster.card_memory},
     }
     # Read from the current config on every request, so a link change needs no new collection.
     if docs := cluster.doc_links():

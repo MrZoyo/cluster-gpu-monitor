@@ -79,14 +79,15 @@ class SlurmStore:
         with self.writer() as db:
             db.execute("INSERT OR REPLACE INTO fetch_status VALUES (?, 1)", (cluster,))
 
-    def ingest(self, snapshot: Snapshot, cluster: ClusterSettings, settings: SlurmSettings):
+    def ingest(self, snapshot: Snapshot, cluster: ClusterSettings, settings: SlurmSettings) -> bool:
+        """Store a snapshot newer than the last one; return False when it is not newer."""
         ts = snapshot.collected_at
         with self.writer() as db:
             prev = db.execute("SELECT ts, idle FROM snapshots WHERE cluster=?", (cluster.id,)).fetchone()
             if prev and ts <= prev[0]:
                 if ts == prev[0]:
                     db.execute("INSERT OR REPLACE INTO fetch_status VALUES (?, 0)", (cluster.id,))
-                return
+                return False
             placements_now = (
                 placements(snapshot) if source_age(snapshot, "jobs", ts, settings.stale_after_s) else {}
             )
@@ -94,7 +95,7 @@ class SlurmStore:
             idle = {}
             if cluster.idle_enabled:
                 previous = json.loads(prev[1]) if prev else {}
-                idle = _idle(snapshot, placements_now, cards, previous, prev[0] if prev else 0, settings)
+                idle = _idle(snapshot, placements_now, cards, previous, prev[0] if prev else 0, settings, cluster)
             data = snapshot.model_dump_json(exclude={"finished"})
             db.execute("INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?)",
                        (cluster.id, ts, data, json.dumps(idle, separators=(",", ":"))))
@@ -117,6 +118,7 @@ class SlurmStore:
             db.execute("DELETE FROM card_metrics WHERE cluster=? AND ts<?", (cluster.id, cutoff))
             db.execute("DELETE FROM finished WHERE cluster=? AND ended_at<?",
                        (cluster.id, ts - ACCOUNTING_RETENTION_S))
+        return True
 
     def latest(self, cluster: str) -> tuple[Snapshot | None, bool, dict]:
         if not self.path.is_file():
@@ -186,7 +188,7 @@ def _metrics(snapshot, placements_now, max_age):
     return rows, cards
 
 
-def _idle(snapshot, placements_now, cards, previous, prev_ts, settings):
+def _idle(snapshot, placements_now, cards, previous, prev_ts, settings, cluster):
     jobs = snapshot.sources.get("jobs")
     all_jobs = snapshot.jobs_complete and jobs is not None and jobs.state == "ok"
     interval = settings.poll_interval_s
@@ -202,13 +204,15 @@ def _idle(snapshot, placements_now, cards, previous, prev_ts, settings):
             continue
         mapped = [cards.get((card.node, card.index)) for card in job.assigned_cards
                   if (owner := placements_now.get((card.node, card.index))) and owner.id == job.id]
+        # Without memory figures, or when told to, a card counts as used by its compute utilization alone.
+        memory = cluster.idle_uses_memory
         observed = None
         if all_jobs and len(mapped) == job.allocated_gpus and len(mapped) == len(job.assigned_cards) and all(
                 card is not None and card.sampled_at > prev_ts
                 and job.started_at is not None and card.sampled_at >= job.started_at
-                and card.compute_pct is not None and card.memory_used_mib is not None
+                and card.compute_pct is not None and (card.memory_used_mib is not None or not memory)
                 for card in mapped):
-            observed = any(card.compute_pct > 0 or card.memory_used_mib > 0 for card in mapped)
+            observed = any(card.compute_pct > 0 or (memory and card.memory_used_mib > 0) for card in mapped)
         result[job.id] = update_idle(previous.get(job.id), started_at=job.started_at,
                                      ts=snapshot.collected_at, observed=observed, max_gap_s=2 * interval)
         result[job.id]["_seen_at"] = snapshot.collected_at

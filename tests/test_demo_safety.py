@@ -232,8 +232,8 @@ def test_slurm_demo_covers_grouped_and_plain_clusters_without_runtime_config(mon
     assert {node["group"] for node in ppu["nodes"] if node["cards"]} == {"rack-a", "rack-b"}
     assert ppu["cluster"]["group_label_i18n"] == {"zh": "机柜", "en": "Rack"}
     assert all(node["group"] is None for node in nvidia["nodes"]) and nvidia["cluster"]["group_label"] is None
-    assert ppu["features"] == {"history": True, "ranking": True, "idle": True}
-    assert nvidia["features"] == {"history": False, "ranking": False, "idle": False}
+    assert ppu["features"] == {"history": True, "ranking": True, "idle": True, "card_memory": True}
+    assert nvidia["features"] == {"history": False, "ranking": False, "idle": False, "card_memory": True}
     assert not any(name.startswith(("slurm_history.demo-nvidia", "slurm_ranking.demo-nvidia")) for name in data)
     assert ppu["summary"]["allocated_gpus"] == sum(len(job["assigned_cards"]) for job in ppu["jobs"]) == 30
     assert [job["idle"]["state"] for job in ppu["jobs"] if job["id"] == "1003"] == ["warning"]
