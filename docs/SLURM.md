@@ -54,7 +54,7 @@ uv run gpumon web --host 127.0.0.1 --port 8848
 
 Monitor 路径包括 `/api/slurm/status`、`/api/slurm/{id}/overview` 和 `/api/slurm/{id}/series`。在现有受保护的站点中访问这些路径。`history` 和 `ranking` 需要在控制侧配置非零 `accounting_lookback_hours`，再分别打开 Monitor 的 `history_enabled`、`ranking_enabled`。两者的响应都带 `timezone`，即 `ranking_timezone`，页面用它划分周和天。
 
-`idle_enabled` 默认关闭。开启后，只有完整且新鲜的逐卡观测能推进闲置计时：作业的每张卡都要有样本，且样本时间比这张卡上一次计入的样本新，重复的同一份样本不算新观测；比快照时间早两个快照间隔以上的样本也不用，因为闲置时长按快照时间累计。默认保守地将任一卡的非零计算利用率或显存用量视为使用；集群设 `idle_uses_memory = false` 后只看计算利用率，显存读数缺失也不影响计时。作业的第一次有效观测（此前缺测、显示未知的轮次不算）若是零用量，且样本时间在作业启动后两个快照间隔以内，才进入从未使用的 30/60 分钟分支；推送集群按卡样本中最早的采样时间算，拉取集群按快照时间算。快照间隔默认是 `poll_interval_s`，集群可用 `interval_s` 单独设置。已经观测到使用的作业进入 60/120 分钟分支。缺测或归属冲突中断连续计时。两档状态仅供网页查看。
+`idle_enabled` 默认关闭，且只在 `jobs_complete = true` 时起作用（看不全队列就无法判断作业是否结束）。开启后，只有完整且新鲜的逐卡观测能推进闲置计时：作业的每张卡都要有样本，且样本时间比这张卡上一次计入的样本新，重复的同一份样本不算新观测；比快照时间早两个快照间隔以上的样本也不用，因为闲置时长按快照时间累计。默认保守地将任一卡的非零计算利用率或显存用量视为使用；集群设 `idle_uses_memory = false` 后只看计算利用率，显存读数缺失也不影响计时。作业的第一次有效观测（此前缺测、显示未知的轮次不算）若是零用量，且样本时间在作业启动后两个快照间隔以内，才进入从未使用的 30/60 分钟分支；推送集群按卡样本中最早的采样时间算，拉取集群按快照时间算。快照间隔默认是 `poll_interval_s`，集群可用 `interval_s` 单独设置。已经观测到使用的作业进入 60/120 分钟分支。缺测或归属冲突中断连续计时。两档状态仅供网页查看。
 
 设备指标里没有显存的集群，设 `card_memory = false`：页面上的悬停提示、逐卡表格、曲线和图例都不显示显存，推送模式下显存为空也不算指标缺失。这类集群通常还要设 `idle_uses_memory = false`，否则闲置计时一直是未知。
 
@@ -79,7 +79,7 @@ accounting = ""   # 空字符串表示不显示这一条
 
 推送内容是一个 JSON 信封（`kind = "gpumon-slurm-raw"`，`version = 1`），含 `cluster_id`、`collected_at`，`sections` 下是 `nodes`、`partitions`、`jobs`（各带 `at`、`ok`、data parser、集群名、警告、错误数和保留下来的原始记录；警告只有空队列的 `Zero jobs to dump` 保留原文，其余只以 `null` 占位）以及可选的 `accounting`（`sacct --parsable2` 原文），另有可选的 `telemetry`。`ok` 为 false 的部分记为采集失败，若还带着发送端保留的上次记录，记录照用；节点、作业、分区三部分缺任何一个，整次推送都被拒绝，已有快照保留。逐卡摘要里的 `index` 就是 `telemetry.gres` 这一 GRES 的 Slurm 设备序号，作业的 `gres_detail` 序号直接对应到卡，不需要 UUID 映射表；同一张卡被两个作业认领时，两边都不归属。每一轮都必须先取逐卡摘要、再查询队列：`sampled_at` 比 `jobs` 部分的 `at` 晚 5 秒以上的卡，读数照常显示，但不归属任何作业，因为它可能已属于这份队列里还没有的作业。
 
-请求是 `POST /ingest/slurm/{cluster_id}`，正文为 JSON，可用 gzip 压缩。请求头 `X-Gpumon-Timestamp` 是 Unix 秒，`X-Gpumon-Signature` 是 HMAC-SHA256（共享密钥，`"{timestamp}\n{cluster_id}\n{正文按发送原样计算的 SHA-256 十六进制}"`）的十六进制值。Monitor 先验签再解压和解析；时间戳与本机相差超过 120 秒、`collected_at` 不比已存快照新（409）、超过 150 秒的未来时间、线上正文超过 2 MiB 或解压后超过 8 MiB（413）都会被拒绝。所有作业的节点列表合计最多展开 65536 个节点名（64 × 1024，足够 5000 个作业各占六台节点，或 32 个作业各占满 1024 台），所有作业持有的卡序号合计最多 262144 个（1024 台 × 256 张，一张卡同一时刻只属于一个作业）；任一项超出时在生成快照之前就以 413 拒绝，并在日志里写明是哪一项。这两项上限只用于推送；采集服务读的是自己的控制器，不受限制。解析 JSON 之前，Monitor 先数一遍字符串以外的数组、对象和逗号，超出最大合法信封所需（按 1024 个节点、5000 个作业、128 个分区和逐卡摘要上限推算）也以 413 拒绝。逐卡摘要合计最多 16384 张卡，超出时整次推送 422（发送端会先把它按失败发送）。主机列表、GRES、TRES 等原始字符串超过 16384 个字符时按无法解析处理，不再拆分。成功返回 204。
+请求是 `POST /ingest/slurm/{cluster_id}`，正文为 JSON，可用 gzip 压缩。请求头 `X-Gpumon-Timestamp` 是 Unix 秒，`X-Gpumon-Signature` 是 HMAC-SHA256（共享密钥，`"{timestamp}\n{cluster_id}\n{正文按发送原样计算的 SHA-256 十六进制}"`）的十六进制值。Monitor 先验签再解压和解析；时间戳与本机相差超过 120 秒（两端时钟须在 ±120 秒以内；时钟偏差和密钥不对都回 401）、`collected_at` 不比已存快照新（409）、超过 150 秒的未来时间、线上正文超过 2 MiB 或解压后超过 8 MiB（413）都会被拒绝。所有作业的节点列表合计最多展开 65536 个节点名（64 × 1024，足够 5000 个作业各占六台节点，或 32 个作业各占满 1024 台），所有作业持有的卡序号合计最多 262144 个（1024 台 × 256 张，一张卡同一时刻只属于一个作业）；任一项超出时在生成快照之前就以 413 拒绝，并在日志里写明是哪一项。这两项上限只用于推送；采集服务读的是自己的控制器，不受限制。解析 JSON 之前，Monitor 先数一遍字符串以外的数组、对象和逗号，超出最大合法信封所需（按 1024 个节点、5000 个作业、128 个分区和逐卡摘要上限推算）也以 413 拒绝。逐卡摘要合计最多 16384 张卡，超出时整次推送 422（发送端会先把它按失败发送）。主机列表、GRES、TRES 等原始字符串超过 16384 个字符时按无法解析处理，不再拆分。成功返回 204。
 
 Monitor 侧配置（每个集群三选一：`source_url`、`replay_file`、`inbox = true`）：
 
@@ -100,18 +100,23 @@ idle_uses_memory = true
 interval_s = 120   # 推送间隔（秒）；不写则用 poll_interval_s
 ```
 
-`gres_names`、`group_feature_prefix`、`jobs_complete` 的含义与采集服务配置相同，只对推送集群生效。有推送集群时，常驻采集进程自动开始监听；`--once` 只拉取 `source_url` 和 `replay_file` 集群，只有推送集群时直接报错退出。某个推送集群超过 `stale_after_s` 没有成功推送，采集进程把它标为失败。`interval_s` 设成该集群的推送间隔（30 到 900 秒，300 秒也可以），不写则用 `poll_interval_s`：闲置计时把超过两个间隔的空档当作中断，`stale_after_s` 也至少是它的两倍。推送的卡样本可以比上一次推送还早（例如每 120 秒推送、样本已有 130 秒），只要比这张卡上次计入的样本新，就算新观测。
+`gres_names`、`group_feature_prefix`、`jobs_complete` 的含义与采集服务配置相同，只对推送集群生效。有推送集群时，常驻采集进程自动开始监听；`--once` 只拉取 `source_url` 和 `replay_file` 集群，只有推送集群时直接报错退出。某个推送集群超过 `stale_after_s` 没有成功推送，采集进程把它标为失败。签名验过之前就被拒的请求（401、404、411、413 等）不逐条记 WARNING，每个轮询周期汇总一行；验签之后的拒绝照常逐条记录。`interval_s` 设成该集群的推送间隔（30 到 900 秒，300 秒也可以），不写则用 `poll_interval_s`：闲置计时把超过两个间隔的空档当作中断，`stale_after_s` 也至少是它的两倍。推送的卡样本可以比上一次推送还早（例如每 120 秒推送、样本已有 130 秒），只要比这张卡上次计入的样本新，就算新观测。
 
 接收端口不要直接暴露。接收端同时最多读取 4 个连接的请求，再多的连接直接回 503 并关闭；解压、校验、解析和写库一次只处理一份信封。这样一个慢速客户端只占一个名额，但占满 4 个名额仍能挡住正常推送，所以前面的反向代理必须：
 
 - 只把 `POST /ingest/slurm/*` 转发到这个回环端口，其余路径和方法一律不转发；
 - 先完整缓冲请求体，收齐后再转发，不能边收边转；
 - 把请求体上限设为 2 MiB；
-- 给请求头和请求体的读取设超时。
+- 给请求头和请求体的读取设超时；
+- 按来源地址限制请求频率和并发连接数。
 
 以 nginx 为例（主机名为占位）：
 
 ```nginx
+# In the http block: per-address rate and connection limits for the push path.
+limit_req_zone $binary_remote_addr zone=slurm_push:1m rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=slurm_push_conn:1m;
+
 server {
     listen 443 ssl;
     server_name monitor.example.com;
@@ -119,6 +124,8 @@ server {
 
     location ~ ^/ingest/slurm/[A-Za-z0-9][A-Za-z0-9_.-]*$ {
         limit_except POST { deny all; }
+        limit_req zone=slurm_push burst=5 nodelay;
+        limit_conn slurm_push_conn 2;
         client_max_body_size 2m;
         client_body_buffer_size 2m;
         client_body_timeout 10s;

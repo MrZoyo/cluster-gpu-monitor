@@ -13,6 +13,7 @@ import socket
 import threading
 import time
 import zlib
+from collections import Counter
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -97,6 +98,10 @@ class Rejected(Exception):
         self.status = status
 
 
+class Refused(Rejected):
+    """Rejected before the signature held: counted, not logged per request, since anyone can send it."""
+
+
 def signature(key: bytes, timestamp: str, cluster_id: str, body: bytes) -> str:
     """HMAC-SHA256 over the timestamp, the cluster ID and the SHA-256 of the body exactly as sent."""
     message = f"{timestamp}\n{cluster_id}\n{hashlib.sha256(body).hexdigest()}".encode()
@@ -153,6 +158,7 @@ class Inbox:
         self._marked = dict.fromkeys(self.clusters, started)
         self._state = threading.Lock()
         self._work = threading.Lock()
+        self._refused: Counter[int] = Counter()
         self.server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -204,27 +210,44 @@ class Inbox:
                 marked.append(cluster_id)
         return marked
 
+    def refused(self, status: int) -> None:
+        log.debug("Slurm push refused before authentication with %s", status)
+        with self._state:
+            self._refused[status] += 1
+
+    def report_refused(self) -> None:
+        """Log one line for the requests refused before authentication since the last report."""
+        with self._state:
+            counts, self._refused = self._refused, Counter()
+        if counts:
+            log.warning("Refused %s unauthenticated Slurm push requests (%s)", counts.total(),
+                        ", ".join(f"{status}: {count}" for status, count in sorted(counts.items())))
+
     def receive(self, cluster_id: str, headers, read_body) -> int:
-        """Check, verify, normalize and store one request; return the HTTP status."""
+        """Check, verify, normalize and store one request; return the HTTP status.
+
+        Raises Refused for a request refused before its signature holds.
+        """
         cluster = self.clusters.get(cluster_id)
         if cluster is None:
-            return 404
+            raise Refused(404)
         length = headers.get("Content-Length", "")
         if headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,9}", length):
-            return 411
+            raise Refused(411)
         if int(length) > MAX_WIRE_BYTES:
-            return 413
+            raise Refused(413)
         timestamp = headers.get("X-Gpumon-Timestamp", "")
         supplied = headers.get("X-Gpumon-Signature", "")
         key = _secret(cluster)
+        # A clock off by more than MAX_CLOCK_SKEW_S and a wrong key both give 401.
         if (key is None or not re.fullmatch(r"[0-9]{1,12}", timestamp)
                 or not re.fullmatch(r"[0-9a-fA-F]{64}", supplied)
                 or abs(time.time() - int(timestamp)) > MAX_CLOCK_SKEW_S):
-            return 401
+            raise Refused(401)
         body = read_body(int(length))
         # Nothing in the body is decompressed or parsed before the signature holds.
         if not hmac.compare_digest(signature(key, timestamp, cluster_id, body), supplied.lower()):
-            return 401
+            raise Refused(401)
         encoding = headers.get("Content-Encoding", "identity").strip().lower()
         if encoding not in ("gzip", "identity"):
             return 415
@@ -333,21 +356,26 @@ class InboxHandler(BaseHTTPRequestHandler):
     def _read_body(self, length: int) -> bytes:
         data = self.rfile.read(length)
         if len(data) != length:
-            raise Rejected(400)
+            raise Refused(400)
         return data
 
     def do_POST(self):
         match = INGEST_PATH.fullmatch(self.path)
         if not match:
+            self.inbox.refused(404)
             self._reply(404)
             return
         cluster_id = match[1]
         try:
             status = self.inbox.receive(cluster_id, self.headers, self._read_body)
+        except Refused as refused:
+            self.inbox.refused(refused.status)
+            self._reply(refused.status)
+            return
         except Rejected as rejected:
             status = rejected.status
-        except (OSError, TimeoutError) as exc:
-            log.warning("Slurm envelope for %s not read (%s)", cluster_id, type(exc).__name__)
+        except (OSError, TimeoutError):
+            self.inbox.refused(0)  # The body was never read whole, so its signature never held.
             return
         except Exception as exc:  # noqa: BLE001 - never echo request content, only the failure type
             log.error("Slurm envelope for %s failed (%s)", cluster_id, type(exc).__name__)
@@ -357,7 +385,9 @@ class InboxHandler(BaseHTTPRequestHandler):
         self._reply(status)
 
     def _not_allowed(self):
-        self._reply(405 if INGEST_PATH.fullmatch(self.path) else 404)
+        status = 405 if INGEST_PATH.fullmatch(self.path) else 404
+        self.inbox.refused(status)
+        self._reply(status)
 
     do_GET = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _not_allowed
 
@@ -404,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
                 collect_once(store, settings, lock=writes)
             if inbox is not None:
                 inbox.check_stale()
+                inbox.report_refused()
             time.sleep(max(1, settings.poll_interval_s - (time.monotonic() - started)))
 
 

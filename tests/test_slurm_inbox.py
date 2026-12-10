@@ -98,6 +98,27 @@ def test_receiver_rejects_bad_requests(inbox, kwargs, status):
     assert store.latest(CLUSTER)[0] is None
 
 
+def test_unauthenticated_requests_are_summarized_not_logged_each(inbox, caplog):
+    import logging
+
+    receiver, _, port = inbox
+    caplog.set_level(logging.DEBUG, logger="gpumon.slurm.collector")
+    body = json.dumps(_live()).encode()
+    assert _post(port, body, key="another-shared-key-of-enough-length-0000000")[0] == 401
+    assert _post(port, body, cluster="made-up-name")[0] == 404
+    assert _post(port, body, path="/elsewhere")[0] == 404
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert "made-up-name" not in caplog.text
+    receiver.report_refused()
+    summary = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    assert summary == ["Refused 3 unauthenticated Slurm push requests (401: 1, 404: 2)"]
+    receiver.report_refused()
+    assert len([record for record in caplog.records if record.levelno >= logging.WARNING]) == 1
+    # Once the signature holds, a rejection is logged with its cluster.
+    assert _post(port, json.dumps(dict(_live(), cluster_id="pulled")).encode())[0] == 422
+    assert f"Slurm envelope for {CLUSTER} rejected with 422" in caplog.text
+
+
 def test_receiver_rejects_a_missing_secret(inbox, monkeypatch):
     _, store, port = inbox
     monkeypatch.setenv("GPUMON_TEST_PUSH_SECRET", "short")

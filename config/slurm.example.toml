@@ -27,6 +27,7 @@ token_env = "GPUMON_SLURM_SOURCE_TOKEN"
 # for the idle gap; without it poll_interval_s applies. stale_after_s must cover two of them.
 history_enabled = false
 ranking_enabled = false
+# idle_enabled needs jobs_complete = true: without the whole queue no idle state is judged.
 idle_enabled = false
 
 # Links shown on the Slurm page. Without this table all four point at the bundled placeholder

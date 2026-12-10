@@ -103,7 +103,8 @@ need a non-zero `accounting_lookback_hours` on the source service, and then `his
 `ranking_enabled` on the Monitor side. Both responses carry
 `timezone`, the configured `ranking_timezone`, which the page uses for weeks and days.
 
-`idle_enabled` is off by default. Once on, only complete and fresh per-card observations advance
+`idle_enabled` is off by default and takes effect only with `jobs_complete = true` (without the
+whole queue the module cannot tell that a job ended). Once on, only complete and fresh per-card observations advance
 the idle timer: every card of the job needs a sample newer than the one last counted for that card,
 so the same sample repeated is no new observation. A sample more than two snapshot intervals older than
 the snapshot is not used either, since idle time accrues by snapshot time. By default the module is conservative: any non-zero compute utilization or memory
@@ -174,7 +175,8 @@ The request is `POST /ingest/slurm/{cluster_id}` with a JSON body, optionally gz
 `X-Gpumon-Timestamp` carries Unix seconds and `X-Gpumon-Signature` the hex HMAC-SHA256, under the
 shared secret, of `"{timestamp}\n{cluster_id}\n{hex SHA-256 of the body exactly as sent}"`. The
 Monitor checks the signature before it decompresses or parses anything. It rejects a timestamp more
-than 120 seconds off, a `collected_at` not newer than the stored snapshot (409) or more than 150
+than 120 seconds off (the two clocks must agree within ±120 seconds; skew and a wrong key both give
+401), a `collected_at` not newer than the stored snapshot (409) or more than 150
 seconds ahead, and a body over 2 MiB on the wire or 8 MiB decompressed (413). The hostlists of all
 jobs together may expand to at most 65,536 node names (64 × 1024: enough for 5000 jobs on six nodes
 each, or 32 jobs that each span 1024 nodes), and the card indices all jobs hold to at most 262,144
@@ -211,7 +213,9 @@ interval_s = 120   # push interval in seconds; poll_interval_s when left out
 configuration and apply only to push clusters. With a push cluster configured, the long-running
 collector starts listening by itself. `--once` pulls only `source_url` and `replay_file`
 clusters and exits with an error when there are none. A push cluster without an accepted push for
-`stale_after_s` is marked failed. Set the cluster's `interval_s` to its push interval (30 to 900
+`stale_after_s` is marked failed. Requests refused before their signature holds (401, 404, 411, 413
+and the like) are not logged one by one at WARNING but summed up in one line per poll interval;
+rejections after the signature are logged one by one. Set the cluster's `interval_s` to its push interval (30 to 900
 seconds; 300 is fine); without it `poll_interval_s` applies. The idle timer treats a gap longer
 than two intervals as a break, and `stale_after_s` must be at least twice the interval. Pushed card
 samples may be older than the previous push (say pushes every 120 seconds with samples 130 seconds
@@ -225,11 +229,16 @@ of them would still block real pushes, so the reverse proxy in front MUST:
 - forward only `POST /ingest/slurm/*` to the loopback port, and no other path or method;
 - buffer the whole request body before forwarding it, never stream it through;
 - cap the request body at 2 MiB;
-- apply read timeouts to the request headers and body.
+- apply read timeouts to the request headers and body;
+- limit the request rate and concurrent connections per client address.
 
 For example with nginx (the host name is a placeholder):
 
 ```nginx
+# In the http block: per-address rate and connection limits for the push path.
+limit_req_zone $binary_remote_addr zone=slurm_push:1m rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=slurm_push_conn:1m;
+
 server {
     listen 443 ssl;
     server_name monitor.example.com;
@@ -237,6 +246,8 @@ server {
 
     location ~ ^/ingest/slurm/[A-Za-z0-9][A-Za-z0-9_.-]*$ {
         limit_except POST { deny all; }
+        limit_req zone=slurm_push burst=5 nodelay;
+        limit_conn slurm_push_conn 2;
         client_max_body_size 2m;
         client_body_buffer_size 2m;
         client_body_timeout 10s;
