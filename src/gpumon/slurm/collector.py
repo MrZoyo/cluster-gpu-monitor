@@ -15,6 +15,7 @@ import time
 import zlib
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -30,6 +31,9 @@ MAX_WIRE_BYTES = 2 * 1024 * 1024
 MAX_CLOCK_SKEW_S = 120
 MIN_SECRET_LENGTH = 32
 REQUEST_DEADLINE_S = 30
+# Connections whose requests are read at once; more are answered 503 and closed without a thread.
+MAX_CONNECTIONS = 4
+BUSY = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 INGEST_PATH = re.compile(r"/ingest/slurm/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})")
 
 
@@ -131,8 +135,10 @@ def _inflate(body: bytes, limit: int) -> bytes:
 class Inbox:
     """Receive signed raw envelopes for inbox clusters on a loopback port.
 
-    One thread handles one request at a time, and every database write, including those of the
-    pull loop, takes `lock`, so the store keeps a single writer.
+    Up to MAX_CONNECTIONS requests are read at once, each on its own thread, so a slow client
+    holds only its own slot. Only one envelope at a time is decompressed, parsed, normalized and
+    stored, and every database write, including those of the pull loop, takes `lock`, so the
+    store keeps a single writer.
     """
 
     def __init__(self, store: SlurmStore, settings: SlurmSettings, *, lock=None, port: int | None = None):
@@ -145,6 +151,7 @@ class Inbox:
         self._accepted = dict.fromkeys(self.clusters, started)
         self._marked = dict.fromkeys(self.clusters, started)
         self._state = threading.Lock()
+        self._work = threading.Lock()
         self.server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -207,15 +214,22 @@ class Inbox:
         if not hmac.compare_digest(signature(key, timestamp, cluster_id, body), supplied.lower()):
             return 401
         encoding = headers.get("Content-Encoding", "identity").strip().lower()
-        if encoding == "gzip":
-            body = _inflate(body, MAX_SNAPSHOT_BYTES)
-        elif encoding != "identity":
+        if encoding not in ("gzip", "identity"):
             return 415
+        # Worst case in memory: MAX_CONNECTIONS wire bodies of MAX_WIRE_BYTES being read, plus this one
+        # envelope: at most MAX_SNAPSHOT_BYTES of JSON, its parsed records and a bounded snapshot
+        # (a 6 MiB envelope with 1024 nodes and 5000 jobs peaked near 100 MiB when measured).
+        with self._work:
+            return self._store(cluster, body, encoding == "gzip")
+
+    def _store(self, cluster: ClusterSettings, body: bytes, compressed: bool) -> int:
+        if compressed:
+            body = _inflate(body, MAX_SNAPSHOT_BYTES)
         elif len(body) > MAX_SNAPSHOT_BYTES:
             return 413
         try:
             envelope = Envelope.model_validate_json(body)
-            if envelope.cluster_id != cluster_id:
+            if envelope.cluster_id != cluster.id:
                 return 422
             snapshot = normalize(envelope, cluster, int(time.time()))
         except SnapshotTooLarge:
@@ -226,14 +240,39 @@ class Inbox:
             stored = self.store.ingest(snapshot, cluster, self.settings)
         if not stored:
             return 409
-        self.accepted(cluster_id)
+        self.accepted(cluster.id)
         return 204
 
 
-class InboxServer(HTTPServer):
+class InboxServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
     def __init__(self, address, handler, *, family: int):
         self.address_family = family
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.setblocking(False)
+                request.send(BUSY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
     def handle_error(self, request, client_address):
         log.warning("Slurm inbox connection failed")

@@ -198,6 +198,33 @@ clusters and exits with an error when there are none. A push cluster without an 
 fine): the idle timer treats a gap longer than two intervals as a break, and `stale_after_s` must
 be at least twice `poll_interval_s`.
 
-Do not expose the port directly. On the existing reverse proxy, forward only
-`POST /ingest/slurm/*` to the loopback port, cap the request body at 2 MiB, and forward no other
-path or method.
+Do not expose the port directly. The receiver reads requests on at most 4 connections at once and
+answers any further connection with 503 and closes it; decompression, validation, parsing and the
+database write handle one envelope at a time. A slow client therefore holds only one slot, but four
+of them would still block real pushes, so the reverse proxy in front MUST:
+
+- forward only `POST /ingest/slurm/*` to the loopback port, and no other path or method;
+- buffer the whole request body before forwarding it, never stream it through;
+- cap the request body at 2 MiB;
+- apply read timeouts to the request headers and body.
+
+For example with nginx (the host name is a placeholder):
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name monitor.example.com;
+    client_header_timeout 10s;
+
+    location ~ ^/ingest/slurm/[A-Za-z0-9][A-Za-z0-9_.-]*$ {
+        limit_except POST { deny all; }
+        client_max_body_size 2m;
+        client_body_buffer_size 2m;
+        client_body_timeout 10s;
+        proxy_request_buffering on;
+        proxy_pass http://127.0.0.1:9897;
+        proxy_send_timeout 10s;
+        proxy_read_timeout 30s;
+    }
+}
+```

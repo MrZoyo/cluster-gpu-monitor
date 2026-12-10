@@ -101,4 +101,30 @@ idle_uses_memory = true
 
 `gres_names`、`group_feature_prefix`、`jobs_complete` 的含义与采集服务配置相同，只对推送集群生效。有推送集群时，常驻采集进程自动开始监听；`--once` 只拉取 `source_url` 和 `replay_file` 集群，只有推送集群时直接报错退出。某个推送集群超过 `stale_after_s` 没有成功推送，采集进程把它标为失败。`poll_interval_s` 要设成推送间隔（300 秒也可以）：闲置计时把超过两个间隔的空档当作中断，`stale_after_s` 也至少是它的两倍。
 
-接收端口不要直接暴露。在已有的反向代理上只把 `POST /ingest/slurm/*` 转发到这个回环端口，并把请求体上限设为 2 MiB，其余路径和方法一律不转发。
+接收端口不要直接暴露。接收端同时最多读取 4 个连接的请求，再多的连接直接回 503 并关闭；解压、校验、解析和写库一次只处理一份信封。这样一个慢速客户端只占一个名额，但占满 4 个名额仍能挡住正常推送，所以前面的反向代理必须：
+
+- 只把 `POST /ingest/slurm/*` 转发到这个回环端口，其余路径和方法一律不转发；
+- 先完整缓冲请求体，收齐后再转发，不能边收边转；
+- 把请求体上限设为 2 MiB；
+- 给请求头和请求体的读取设超时。
+
+以 nginx 为例（主机名为占位）：
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name monitor.example.com;
+    client_header_timeout 10s;
+
+    location ~ ^/ingest/slurm/[A-Za-z0-9][A-Za-z0-9_.-]*$ {
+        limit_except POST { deny all; }
+        client_max_body_size 2m;
+        client_body_buffer_size 2m;
+        client_body_timeout 10s;
+        proxy_request_buffering on;
+        proxy_pass http://127.0.0.1:9897;
+        proxy_send_timeout 10s;
+        proxy_read_timeout 30s;
+    }
+}
+```

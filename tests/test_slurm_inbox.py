@@ -181,6 +181,54 @@ def test_stalled_client_does_not_hold_the_receiver(inbox, monkeypatch):
         stalled.close()
 
 
+def _dripping(port):
+    """A connection that passes the header checks with any signature, then stops sending its body."""
+    import socket
+
+    stalled = socket.create_connection(("127.0.0.1", port))
+    stalled.sendall(f"POST /ingest/slurm/{CLUSTER} HTTP/1.1\r\nContent-Length: 100\r\n"
+                    f"X-Gpumon-Timestamp: {int(time.time())}\r\nX-Gpumon-Signature: {'0' * 64}\r\n\r\n"
+                    "0123456789".encode())
+    return stalled
+
+
+def test_a_dripping_body_does_not_delay_a_request_on_another_connection(inbox):
+    _, _, port = inbox
+    stalled = _dripping(port)
+    try:
+        time.sleep(0.3)
+        started = time.monotonic()
+        assert _post(port, json.dumps(_live()).encode())[0] == 204
+        assert time.monotonic() - started < 3
+    finally:
+        stalled.close()
+
+
+def test_connections_beyond_the_limit_are_refused_at_once(inbox):
+    _, _, port = inbox
+    stalled = [_dripping(port) for _ in range(collector.MAX_CONNECTIONS)]
+    try:
+        time.sleep(0.3)
+        extra = __import__("socket").create_connection(("127.0.0.1", port), timeout=3)
+        started = time.monotonic()
+        try:
+            reply = extra.recv(1024)
+        except ConnectionResetError:
+            reply = b""
+        finally:
+            extra.close()
+        assert time.monotonic() - started < 2
+        assert reply == b"" or reply.startswith(b"HTTP/1.1 503 ")
+    finally:
+        for connection in stalled:
+            connection.close()
+    # Closed connections give their slots back.
+    deadline = time.monotonic() + 3
+    while (status := _post(port, json.dumps(_live()).encode())[0]) != 204 and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert status == 204
+
+
 def test_watchdog_marks_an_inbox_cluster_once_per_stale_period(tmp_path):
     settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_inbox_cluster()])
     store = SlurmStore(settings.db_path)
