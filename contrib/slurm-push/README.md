@@ -20,6 +20,15 @@ which GPU Monitor would not read, is sent as an empty object. It writes the resu
 one that exits 0 but whose JSON lists errors, keeps its last good records and their time, marked
 failed, and `collect` exits non-zero.
 
+A queue longer than `max_job_rows` (default 5000, GPU Monitor's limit; lower it to bound the
+Monitor's work) does not fail. Records GPU Monitor skips anyway (finished states that are not also
+COMPLETING) are dropped first. Then the records are kept in this order, lower job ID first within each
+class: every job that is not pending and holds devices (lists GRES details or allocated GRES; any
+GRES counts), pending jobs asking for GRES, other jobs that are not pending, other pending jobs. The
+section says how many records were left out (`omitted`). Every job holding devices is always sent,
+so card attribution and idle tracking stay complete; only when those jobs alone exceed
+`max_job_rows` is the jobs section sent as failed, with a message naming both numbers.
+
 ```sh
 python3 gpumon_slurm_push.py collect --config push.json --output /var/lib/gpumon-slurm-push/sections.json
 ```

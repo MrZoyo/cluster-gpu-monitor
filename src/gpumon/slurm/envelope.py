@@ -53,6 +53,8 @@ class _Strict(BaseModel):
 class _Timed(_Strict):
     at: Time | None = None
     ok: bool = False
+    # Records the sender left out to stay within its row limit.
+    omitted: int = Field(default=0, ge=0, le=10_000_000)
 
     @model_validator(mode="after")
     def ok_needs_time(self):
@@ -237,11 +239,11 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
     assigned: dict = {}
     for field in SLURM_COMMANDS:
         section = getattr(envelope.sections, field)
-        if section is None or section.rows is None:
+        if section is None or (section.rows is None and section.ok):
             raise ValueError(f"Slurm {field} records are missing")
         try:
             records, partial = slurm_section(
-                field, section.rows, cluster.id, data_parser=section.data_parser, cluster=section.cluster,
+                field, section.rows or [], cluster.id, data_parser=section.data_parser, cluster=section.cluster,
                 errors=section.errors, warnings=section.warnings)
             normalized, found = normalize_section(field, records, config, NameBudget())
             rows[field] = validate_rows(field, normalized)
@@ -252,8 +254,12 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
         if field == "jobs":
             assigned = found
         # Records a sender marked failed are its last good ones, as the source service keeps them.
+        # A failed section without records, such as a queue holding more device jobs than the sender
+        # may send, leaves that part empty and marked failed.
         sources[field] = {"state": "partial" if partial else "ok", "at": section.at} if section.ok else {
             "state": "error", "at": section.at}
+        if section.omitted:
+            sources[field]["omitted"] = section.omitted
 
     accounting = envelope.sections.accounting
     if accounting is None:

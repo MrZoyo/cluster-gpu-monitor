@@ -161,8 +161,16 @@ The payload is a JSON envelope (`kind = "gpumon-slurm-raw"`, `version = 1`) with
 `collected_at`, `sections` holding `nodes`, `partitions` and `jobs` (each with `at`, `ok`, the
 data parser, the cluster name, warnings, an error count and the kept raw records; only the
 empty-queue warning `Zero jobs to dump` keeps its text, any other is sent as `null`) and an optional
-`accounting` (`sacct --parsable2` text), plus an optional `telemetry` digest. A section with
-`ok = false` counts as a failed source; if it still carries the last good records the sender kept,
+`accounting` (`sacct --parsable2` text), plus an optional `telemetry` digest. A very busy cluster does
+not fail: with more jobs than the sender's `max_job_rows` (default 5000, the Monitor's limit), the
+sender first drops records the Monitor skips anyway (finished states), then keeps, lower job ID
+first within each class: every job that is not pending and holds devices (all of them), pending
+jobs asking for devices, other jobs that are not pending, other pending jobs. The number left out
+comes as `omitted` in the `jobs` section, reaches the snapshot and the overview API
+(`sources.jobs.omitted`), and the page says "N more jobs not shown" above the job list. Every job
+holding devices is present, so card attribution and idle tracking stay valid; only when those jobs
+alone exceed the limit is the `jobs` section sent as failed. A section with
+`ok = false` counts as a failed source; without records that part stays empty and failed; if it still carries the last good records the sender kept,
 they are used. Without node, job and partition records the whole push is rejected and the previous
 snapshot stays. In the digest, `index` is the Slurm device index of the
 GRES named in `telemetry.gres`, so a job's `gres_detail` indices name its cards directly and no

@@ -9,6 +9,7 @@ import argparse
 import codecs
 import gzip
 import hashlib
+import heapq
 import hmac
 import io
 import json
@@ -37,6 +38,12 @@ SLURM_COMMANDS = (
     ("partitions", ("scontrol",) + SLURM_QUERY + ("show", "partitions")),
     ("jobs", ("squeue",) + SLURM_QUERY + ("--states=all",)),
 )
+# GPU Monitor skips a job record in these states (unless it is also COMPLETING) before reading anything else.
+TERMINAL_STATES = frozenset((
+    "BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED",
+    "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT",
+))
+STATE_WORD = re.compile(r"^[A-Z_]{1,64}$")
 SACCT_FIELDS = (
     "JobID", "SLUID", "JobName", "User", "Account", "Partition", "QOS",
     "State", "Start", "End", "ElapsedRaw", "AllocTRES",
@@ -105,6 +112,7 @@ DEFAULTS = {
     "accounting_interval_seconds": 300,
     "max_section_age_seconds": 180,
     "send_timeout_seconds": 20,
+    "max_job_rows": 5000,
 }
 LIMITS = {
     "command_timeout_seconds": (1, 120),
@@ -112,6 +120,7 @@ LIMITS = {
     "accounting_interval_seconds": (60, 3600),
     "max_section_age_seconds": (30, 3600),
     "send_timeout_seconds": (1, 120),
+    "max_job_rows": (1, 5000),
 }
 
 
@@ -365,17 +374,118 @@ def read_result(source, field, record):
     return members
 
 
-def slurm_section(field, output, now):
+def _states(row):
+    """A job's states as GPU Monitor reads them, or None when they are not plain state words."""
+    states = row.get("job_state")
+    if isinstance(states, list) and states and all(isinstance(state, str) and STATE_WORD.match(state)
+                                                   for state in states):
+        return frozenset(states)
+    return None
+
+
+def _gres_in(tres):
+    """Whether a TRES string names a nonzero amount of any GRES."""
+    if not isinstance(tres, str):
+        return False
+    for item in tres.split(","):
+        key, _, amount = item.strip().partition("=")
+        if key.startswith("gres/") and amount.strip() not in ("", "0"):
+            return True
+    return False
+
+
+def holds_devices(row):
+    """A job record holds devices when it lists GRES details or allocated GRES; any GRES counts."""
+    details = row.get("gres_detail")
+    return (isinstance(details, list) and any(isinstance(item, str) and item.strip() for item in details)) \
+        or _gres_in(row.get("tres_alloc_str"))
+
+
+def job_class(row):
+    """The order in which job records are kept when the queue is longer than max_job_rows.
+
+    0: not pending and holding devices (always kept); 1: pending and asking for devices;
+    2: other jobs that are not pending; 3: other pending jobs. Records whose states are not plain
+    state words count as not pending, so they are never ranked down for being pending.
+    """
+    states = _states(row)
+    pending = states is not None and "PENDING" in states and "CONFIGURING" not in states
+    if not pending:
+        return 0 if holds_devices(row) else 2
+    requests = _gres_in(row.get("tres_req_str")) or any(
+        isinstance(row.get(key), str) and "gres" in row[key]
+        for key in ("tres_per_job", "tres_per_node", "tres_per_socket", "tres_per_task"))
+    return 1 if requests else 3
+
+
+def _job_number(row):
+    value = row.get("job_id")
+    if isinstance(value, dict) and value.get("set") is True:
+        value = value.get("number")
+    return value if type(value) is int else 2 ** 63
+
+
+def discarded(row):
+    """GPU Monitor skips this record before reading anything else, so it is not sent."""
+    states = _states(row)
+    return states is not None and bool(states & TERMINAL_STATES) and "COMPLETING" not in states
+
+
+class _JobRows(object):
+    """Keep at most `limit` job records while reading them, by job_class, then job ID, then output order."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.devices = []
+        self.device_count = 0
+        self.others = []  # A heap whose top is the record to leave out first.
+        self.seen = 0
+        self.position = 0
+
+    def add(self, row):
+        position = self.position
+        self.position += 1
+        if discarded(row):
+            return
+        self.seen += 1
+        rank = job_class(row)
+        if rank == 0:
+            self.device_count += 1
+            if len(self.devices) < self.limit:
+                self.devices.append((position, row))
+            return
+        heapq.heappush(self.others, ((-rank, -_job_number(row), -position), position, row))
+        if len(self.others) > self.limit:
+            heapq.heappop(self.others)
+
+    def rows(self):
+        """The kept records in Slurm's order, and how many were left out."""
+        if self.device_count > self.limit:
+            raise PushError("{} jobs hold devices, more than max_job_rows ({}); raise max_job_rows".format(
+                self.device_count, self.limit))
+        chosen = self.devices + [(position, row) for _, position, row in
+                                 heapq.nlargest(self.limit - len(self.devices), self.others)]
+        chosen.sort(key=lambda item: item[0])
+        return [row for _, row in chosen], self.seen - len(chosen)
+
+
+def slurm_section(field, output, now, max_rows=None):
     """Keep a result's metadata, its warnings (only the empty-queue one with its text) and allowlisted records.
 
-    `output` is the result as text or as a binary file.
+    `output` is the result as text or as a binary file. With `max_rows`, job records GPU Monitor
+    would skip are dropped and at most `max_rows` are kept, by job_class; the section says how many
+    were left out.
     """
     rows = []
+    selected = _JobRows(max_rows) if max_rows is not None else None
 
     def record(row):
         if not isinstance(row, dict):
             raise PushError("{} output has no records".format(field))
-        rows.append(keep(row, TREES[field]))
+        if selected is None:
+            rows.append(keep(row, TREES[field]))
+        else:
+            selected.add(keep(row, TREES[field]))
 
     source = io.BytesIO(output.encode("utf-8")) if isinstance(output, str) else output
     result = read_result(source, field, record)
@@ -393,10 +503,13 @@ def slurm_section(field, output, now):
                         for warning in warnings[:MAX_WARNINGS]]
     else:
         descriptions = [None]
-    return {
+    section = {
         "at": now, "ok": True, "data_parser": _text(plugin.get("data_parser")), "cluster": _text(slurm.get("cluster")),
         "warnings": descriptions, "errors": 0, "rows": rows,
     }
+    if selected is not None:
+        section["rows"], section["omitted"] = selected.rows()
+    return section
 
 
 def _failed(previous):
@@ -492,18 +605,19 @@ def collect(config, output, from_dir=None):
     scratch = os.path.dirname(os.path.abspath(output))
     for field, argv in SLURM_COMMANDS:
         limit = LARGE_OUTPUT_LIMIT if field == "jobs" else OUTPUT_LIMIT
+        max_rows = config["max_job_rows"] if field == "jobs" else None
         try:
             if from_dir is not None:
                 path = os.path.join(from_dir, field + ".json")
                 if os.path.getsize(path) > limit:
                     raise PushError("{} exceeds the size limit".format(os.path.basename(path)))
                 with open(path, "rb") as source:
-                    sections[field] = slurm_section(field, source, now)
+                    sections[field] = slurm_section(field, source, now, max_rows)
             else:
                 command = (os.path.join(config["slurm_bin_dir"], argv[0]),) + argv[1:]
                 with tempfile.TemporaryFile(prefix=".gpumon-slurm-", dir=scratch) as source:
                     run_command(command, config["command_timeout_seconds"], limit, env, sink=source)
-                    sections[field] = slurm_section(field, source, now)
+                    sections[field] = slurm_section(field, source, now, max_rows)
         except (PushError, OSError, ValueError) as error:
             detail = str(error) if isinstance(error, PushError) else type(error).__name__
             sys.stderr.write("gpumon-slurm-push: {} collection failed: {}\n".format(field, detail))
@@ -593,6 +707,9 @@ def _clean(field, section):
     """Apply the allowlist and the warning filter again to a stored section, whoever wrote it."""
     at = section.get("at")
     clean = {"at": at if type(at) is int else None, "ok": section.get("ok") is True}
+    omitted = section.get("omitted")
+    if type(omitted) is int and omitted > 0:
+        clean["omitted"] = omitted
     if field == "accounting":
         if isinstance(section.get("text"), str):
             clean["text"] = section["text"]

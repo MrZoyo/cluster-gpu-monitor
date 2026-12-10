@@ -1582,6 +1582,13 @@ window.SlurmUI = (() => {
         root.appendChild(el("div", { class: "pai-note warn", role: "status" },
           [t("当前作业列表不完整。", "The job list is incomplete.")]));
       }
+      // 推送端按行数上限省略的作业：占卡的作业都在，省略的只是 CPU 作业和排队作业。
+      const omitted = number(raw.sources?.jobs?.omitted);
+      if (omitted > 0 && ["overview", "jobs"].includes(tab)) {
+        root.appendChild(el("div", { class: "pai-note warn", role: "status" }, [t(
+          `另有 ${count(omitted)} 个作业未显示（超过推送行数上限；占卡的作业都已列出）。`,
+          `${count(omitted)} more jobs not shown (over the push row limit; every job holding cards is listed).`)]));
+      }
       if (tab === "nodes") root.appendChild(nodesPanel(cluster, raw));
       else if (tab === "node") await nodeDetail(root, cluster, nodes.find(node => node.name === id), raw, ui);
       else if (tab === "jobs") root.appendChild(jobsPanel(cluster, raw, ui));

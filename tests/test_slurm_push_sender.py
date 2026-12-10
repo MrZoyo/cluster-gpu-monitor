@@ -625,3 +625,130 @@ def test_sender_example_config_is_valid(sender):
     example = SENDER_PATH.parent / "push.example.json"
     config = sender.load_config(str(example))
     assert config["cluster_id"] == CLUSTER and os.path.isabs(config["secret_file"])
+
+
+# ── Busy queues ─────────────────────────────────────────────────────────────
+
+BUSY_NODES = [f"node{i:02d}" for i in range(1, 65)]
+
+
+def _busy_job(job_id, kind, index=0):
+    """A device job holds one card; a CPU job runs without one; pending jobs may ask for a card."""
+    node = BUSY_NODES[index // 8] if kind == "device" else BUSY_NODES[index % 64]
+    running = kind in ("device", "cpu")
+    gpu = kind in ("device", "gpu_pending")
+    tres = "cpu=2,mem=8G,node=1" + (",gres/ppu=1" if gpu else "")
+    return _job(job_id, job_state=["RUNNING" if running else "PENDING"], nodes=node if running else "",
+                tres_req_str=tres, tres_alloc_str=tres if running else "", tres_per_node="gres/ppu:1" if gpu else "",
+                gres_detail=[f"ppu:1(IDX:{index % 8})"] if kind == "device" else [],
+                job_resources={"nodes": {"list": node, "count": 1}, "cpus": 2} if running else {},
+                start_time=_slurm_value(NOW - 600) if running else _slurm_value(None),
+                state_reason="None" if running else "Priority")
+
+
+def _busy(tmp_path, *, device=512, cpu=0, pending=0, gpu_pending=0, terminal=0, **config):
+    saved = tmp_path / "saved"
+    saved.mkdir(exist_ok=True)
+    nodes = [_node(name, gres="ppu:8", gres_used="ppu:8(IDX:0-7)") for name in BUSY_NODES]
+    jobs = [_busy_job(100000 + i, "device", i) for i in range(device)]
+    jobs += [_busy_job(200000 + i, "cpu", i) for i in range(cpu)]
+    jobs += [_busy_job(300000 + i, "pending") for i in range(pending)]
+    jobs += [_busy_job(400000 + i, "gpu_pending") for i in range(gpu_pending)]
+    jobs += [_job(500000 + i, job_state=["COMPLETED"], gres_detail=[]) for i in range(terminal)]
+    (saved / "nodes.json").write_text(_envelope("nodes", nodes, cluster=CLUSTER))
+    (saved / "partitions.json").write_text(_envelope("partitions", [_partition()], cluster=CLUSTER))
+    (saved / "jobs.json").write_text(_envelope("jobs", jobs, cluster=CLUSTER))
+    telemetry = tmp_path / "telemetry.json"
+    telemetry.write_text(json.dumps({"at": NOW - 20, "ok": True, "gres": "ppu", "nodes": {
+        name: [{"index": i, "compute_pct": 55.0, "sampled_at": NOW - 25} for i in range(8)] for name in BUSY_NODES}}))
+    return _config(tmp_path, **config), saved, telemetry
+
+
+def _collect_and_send(sender, tmp_path, monkeypatch, config, saved, telemetry=None):
+    monkeypatch.setattr(sender.time, "time", lambda: NOW)
+    sections = tmp_path / "sections.json"
+    status = sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(saved)])
+    envelope = tmp_path / "envelope.json"
+    args = ["send", "--config", str(config), "--sections", str(sections), "--dry-run", "--output", str(envelope)]
+    assert sender.main(args + (["--telemetry", str(telemetry)] if telemetry else [])) == 0
+    return status, json.loads(envelope.read_text())
+
+
+def _store_envelope(tmp_path, raw):
+    from gpumon.slurm.envelope import parse_envelope
+
+    cluster = _cluster(card_memory=False, idle_uses_memory=False, idle_enabled=True)
+    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[cluster])
+    store = SlurmStore(settings.db_path)
+    store.init()
+    snapshot = normalize(parse_envelope(json.dumps(raw).encode()), cluster, NOW)
+    assert store.ingest(snapshot, cluster, settings)
+    return store.latest(CLUSTER)
+
+
+def test_a_very_busy_queue_keeps_every_device_job_and_says_how_many_are_left_out(sender, tmp_path, monkeypatch):
+    config, saved, telemetry = _busy(tmp_path, device=512, cpu=16000, pending=2000, terminal=300)
+    status, raw = _collect_and_send(sender, tmp_path, monkeypatch, config, saved, telemetry)
+    jobs = raw["sections"]["jobs"]
+    assert status == 0 and jobs["ok"] is True
+    assert len(jobs["rows"]) == 5000 and jobs["omitted"] == 512 + 16000 + 2000 - 5000
+    snapshot, failed, idle = _store_envelope(tmp_path, raw)
+    assert not failed and snapshot.sources["jobs"].state == "ok" and snapshot.sources["jobs"].omitted == 13512
+    placed = {job.id: [(card.node, card.index) for card in job.assigned_cards] for job in snapshot.jobs if job.assigned_cards}
+    assert placed == {str(100000 + i): [(BUSY_NODES[i // 8], i % 8)] for i in range(512)}
+    # Every job holding a card is present, so idle state is judged for all of them.
+    assert {job_id: status["state"] for job_id, status in idle.items()} == {str(100000 + i): "in_use" for i in range(512)}
+    from gpumon.slurm.view import overview
+
+    view = overview(_cluster(idle_enabled=True), snapshot, False, idle, NOW, 480)
+    assert view["sources"]["jobs"] == {"state": "ok", "at": NOW, "omitted": 13512}
+
+
+def test_rows_are_kept_by_class_then_job_id(sender, tmp_path, monkeypatch):
+    config, saved, _ = _busy(tmp_path, device=512, cpu=400, pending=400, gpu_pending=100, max_job_rows=800)
+    _, raw = _collect_and_send(sender, tmp_path, monkeypatch, config, saved)
+    kept = {row["job_id"] for row in raw["sections"]["jobs"]["rows"]}
+    # 512 device jobs, then the 100 pending jobs asking for cards, then the lowest 188 other running jobs.
+    assert kept == set(range(100000, 100512)) | set(range(400000, 400100)) | set(range(200000, 200188))
+    assert raw["sections"]["jobs"]["omitted"] == 512 + 400 + 400 + 100 - 800
+
+
+@pytest.mark.parametrize(("queue", "omitted"), [(800, 0), (801, 1)])
+def test_exactly_at_the_row_limit_and_one_over(sender, tmp_path, monkeypatch, queue, omitted):
+    config, saved, _ = _busy(tmp_path, device=512, pending=queue - 512, max_job_rows=800)
+    _, raw = _collect_and_send(sender, tmp_path, monkeypatch, config, saved)
+    jobs = raw["sections"]["jobs"]
+    assert len(jobs["rows"]) == 800 and jobs.get("omitted", 0) == omitted
+    if omitted:
+        assert 300000 + queue - 513 not in {row["job_id"] for row in jobs["rows"]}  # The highest pending job ID.
+
+
+def test_more_device_jobs_than_the_limit_fail_only_the_jobs_section(sender, tmp_path, monkeypatch, capsys):
+    config, saved, telemetry = _busy(tmp_path, device=512, max_job_rows=500)
+    status, raw = _collect_and_send(sender, tmp_path, monkeypatch, config, saved, telemetry)
+    assert status == 1 and "512 jobs hold devices, more than max_job_rows (500)" in capsys.readouterr().err
+    jobs = raw["sections"]["jobs"]
+    assert jobs["ok"] is False and "rows" not in jobs and raw["sections"]["nodes"]["ok"] is True
+    snapshot, _, _ = _store_envelope(tmp_path, raw)
+    assert snapshot.sources["jobs"].state == "error" and snapshot.jobs == [] and len(snapshot.nodes) == 64
+
+
+def test_sections_cached_before_row_limits_still_send(sender, tmp_path):
+    outputs = _outputs(tmp_path / "saved")
+    config = _config(tmp_path)
+    sections = tmp_path / "sections.json"
+    sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)])
+    cached = json.loads(sections.read_text())
+    cached["jobs"].pop("omitted", None)
+    now = cached["jobs"]["at"]
+    envelope = sender.build_envelope(sender.load_config(str(config)), cached, None, now)
+    assert "omitted" not in envelope["sections"]["jobs"]
+    assert normalize(Envelope.model_validate(envelope), _cluster(), now).sources["jobs"].omitted is None
+
+
+def test_a_pulled_snapshot_carries_no_omitted_count():
+    from gpumon.slurm.model import Snapshot
+    from test_slurm_monitor import example_snapshot
+
+    snapshot = Snapshot.model_validate(example_snapshot(NOW))
+    assert all("omitted" not in source for source in json.loads(snapshot.model_dump_json())["sources"].values())

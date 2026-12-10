@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_serializer, model_validator
 
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 
@@ -22,6 +22,15 @@ Percent = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
 class Source(BaseModel):
     state: Literal["ok", "partial", "error", "disabled"]
     at: Time | None = None
+    # Records a push sender left out to stay within its row limit; a pulled snapshot has none.
+    omitted: Count | None = None
+
+    @model_serializer(mode="wrap")
+    def _without_unset_omitted(self, handler):
+        data = handler(self)
+        if data.get("omitted") is None:
+            data.pop("omitted", None)
+        return data
 
 
 class Card(BaseModel):

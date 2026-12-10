@@ -8,5 +8,6 @@
   "accounting_lookback_hours": 0,
   "accounting_interval_seconds": 300,
   "max_section_age_seconds": 180,
-  "send_timeout_seconds": 20
+  "send_timeout_seconds": 20,
+  "max_job_rows": 5000
 }
