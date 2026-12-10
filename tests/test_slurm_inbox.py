@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import time
 import zlib
 
@@ -259,13 +260,31 @@ def test_connections_beyond_the_limit_are_refused_at_once(inbox):
     assert status == 204
 
 
-def test_watchdog_marks_an_inbox_cluster_once_per_stale_period(tmp_path):
+# A clock reading for which (reading + 600) - reading is 599.9999999999999 in floating point.
+UNLUCKY_CLOCK = 686.2866638113579
+
+
+def _settle(receiver):
+    """Set the receiver's clocks to a whole second just behind now, so `start + period` is exact.
+
+    A raw monotonic reading plus the period, minus the reading, can come out just under the period;
+    being behind now keeps a later real acceptance newer than `start`.
+    """
+    start = float(math.floor(time.monotonic()) - 1)
+    for cluster_id in receiver._accepted:
+        receiver._accepted[cluster_id] = receiver._marked[cluster_id] = start
+    return start
+
+
+def test_watchdog_marks_an_inbox_cluster_once_per_stale_period(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "monotonic", lambda: UNLUCKY_CLOCK)
     settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_inbox_cluster()])
     store = SlurmStore(settings.db_path)
     store.init()
     receiver = Inbox(store, settings, port=0)
-    start = receiver._accepted[CLUSTER]
+    start = _settle(receiver)
     assert receiver.check_stale(start + 10) == []
+    assert receiver.check_stale(start + settings.stale_after_s - 1) == []
     assert receiver.check_stale(start + settings.stale_after_s) == [CLUSTER]
     assert receiver.check_stale(start + settings.stale_after_s + 10) == []
     assert receiver.check_stale(start + 2 * settings.stale_after_s) == [CLUSTER]
@@ -281,7 +300,7 @@ def test_watchdog_survives_a_storage_error_and_retries(tmp_path, monkeypatch, ca
     store = SlurmStore(settings.db_path)
     store.init()
     receiver = Inbox(store, settings, port=0)
-    stale = receiver._accepted[CLUSTER] + settings.stale_after_s
+    stale = _settle(receiver) + settings.stale_after_s
     original = store.mark_failure
 
     def locked(cluster_id):
@@ -325,6 +344,7 @@ def test_watchdog_does_not_mark_a_cluster_whose_push_is_being_stored(tmp_path, m
     store.init()
     gate = _Gate()
     receiver = Inbox(store, settings, lock=gate, port=0)
+    _settle(receiver)
     port = receiver.start()
     ingesting = threading.Event()
     original = store.ingest

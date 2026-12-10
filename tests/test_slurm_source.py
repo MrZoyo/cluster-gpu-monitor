@@ -531,7 +531,14 @@ else:
         assert blocked.returncode == 75
         assert hung.wait(timeout=5) in (-signal.SIGKILL, 128 + signal.SIGKILL)
 
-    result = subprocess.run(argv, env=env, capture_output=True, check=True, text=True, timeout=3)
+    # timeout's final SIGKILL goes to its whole process group, itself included, so the probe returns
+    # once timeout is gone while the killed query may still be exiting with the lock's descriptor.
+    # The lock is free a moment later; until then a probe reports busy (75), as the next one would.
+    deadline = time.monotonic() + 2
+    while (result := subprocess.run(argv, env=env, capture_output=True, text=True, timeout=3)).returncode == 75 \
+            and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert result.returncode == 0
     assert source_module.ADAPTERS[vendor].parse(result.stdout, 123)[0]["compute_pct"] == 27
     assert (tmp_path / f"gpumon-{os.getuid()}").stat().st_mode & 0o777 == 0o700
 
