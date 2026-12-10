@@ -30,6 +30,8 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 KIND = "gpumon-slurm-raw"
+# Sent as the User-Agent: some CDNs refuse the default Python client name before the request arrives.
+CLIENT_VERSION = 1
 PARSER = "v0.0.45"
 SLURM_QUERY = ("--all", "--local", "--json=" + PARSER)
 # The same queries as GPU Monitor's source service, in the same order.
@@ -1020,6 +1022,7 @@ def post(config, body):
         "Content-Type": "application/json", "Content-Encoding": "gzip",
         "X-Gpumon-Timestamp": timestamp,
         "X-Gpumon-Signature": signature(key, timestamp, config["cluster_id"], payload),
+        "User-Agent": "gpumon-slurm-push/{}".format(CLIENT_VERSION),
     }
     context = ssl.create_default_context(cafile=config["ca_file"])
     # No ambient proxy and no redirects: the signed body goes only to the configured address.
@@ -1027,13 +1030,19 @@ def post(config, body):
     request = Request(config["url"], data=payload, headers=headers, method="POST")
     try:
         with opener.open(request, timeout=config["send_timeout_seconds"]) as response:
-            status = response.getcode()
+            status, server = response.getcode(), response.headers.get("Server")
     except HTTPError as error:
-        raise PushError("GPU Monitor answered {}".format(error.code))
+        raise PushError(_answered(error.code, error.headers.get("Server") if error.headers else None))
     except (URLError, OSError, ValueError) as error:
         raise PushError("the request failed ({})".format(type(error).__name__))
     if status != 204:
-        raise PushError("GPU Monitor answered {}".format(status))
+        raise PushError(_answered(status, server))
+
+
+def _answered(status, server):
+    """Name the status and, if given, the answering server, so a proxy's refusal is told apart."""
+    name = "".join(char for char in (server or "")[:40] if " " <= char <= "~").strip()
+    return "GPU Monitor answered {}{}".format(status, " (server: {})".format(name) if name else "")
 
 
 def send(config, sections_path, telemetry_path=None, dry_run=False, output=None):

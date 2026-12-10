@@ -185,7 +185,8 @@ already belong to a job that queue does not show.
 
 The request is `POST /ingest/slurm/{cluster_id}` with a JSON body, optionally gzip-compressed.
 `X-Gpumon-Timestamp` carries Unix seconds and `X-Gpumon-Signature` the hex HMAC-SHA256, under the
-shared secret, of `"{timestamp}\n{cluster_id}\n{hex SHA-256 of the body exactly as sent}"`. The
+shared secret, of `"{timestamp}\n{cluster_id}\n{hex SHA-256 of the body exactly as sent}"`. The sender's
+`User-Agent` is `gpumon-slurm-push/1`, since some CDNs reject Python's default client name. The
 Monitor checks the signature before it decompresses or parses anything. It rejects a timestamp more
 than 120 seconds off (the two clocks must agree within ±120 seconds; skew and a wrong key both give
 401), a `collected_at` not newer than the stored snapshot (409) or more than 150

@@ -877,3 +877,40 @@ def test_rows_are_left_out_until_the_receiver_accepts_the_envelope(sender, tmp_p
     assert {row["job_id"] for row in rows} >= set(range(100000, 100512))
     snapshot = normalize(parse_envelope(body), _cluster(card_memory=False), NOW)
     assert sum(len(job.assigned_cards) for job in snapshot.jobs) == 512
+
+
+def test_the_sender_names_itself_and_the_server_that_refused_it(sender, tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen = []
+
+    class Refusing(BaseHTTPRequestHandler):
+        def version_string(self):
+            return self.server.name
+
+        def do_POST(self):
+            seen.append(self.headers.get("User-Agent"))
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    for name, shown in (("example-cdn", " (server: example-cdn)"), ("\x07" + "x" * 80, " (server: " + "x" * 39 + ")"),
+                        ("", "")):
+        server = HTTPServer(("127.0.0.1", 0), Refusing)
+        server.name = name
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        try:
+            config = sender.load_config(str(_config(tmp_path, url=f"http://127.0.0.1:{server.server_port}/ingest/slurm/{CLUSTER}")))
+            with pytest.raises(sender.PushError) as refused:
+                sender.post(config, b"{}")
+        finally:
+            thread.join(5)
+            server.server_close()
+        assert str(refused.value) == "GPU Monitor answered 403" + shown
+    assert seen == [f"gpumon-slurm-push/{sender.CLIENT_VERSION}"] * 3

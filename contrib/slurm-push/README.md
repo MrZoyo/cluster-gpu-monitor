@@ -34,7 +34,10 @@ so card attribution and idle tracking stay complete; only when those jobs alone 
 python3 gpumon_slurm_push.py collect --config push.json --output /var/lib/gpumon-slurm-push/sections.json
 ```
 
-`send` builds the envelope, gzips it, signs it with the shared secret and posts it. TLS is
+`send` builds the envelope, gzips it, signs it with the shared secret and posts it. Sites behind a
+CDN may reject Python's default client name, so the sender names itself (`User-Agent:
+gpumon-slurm-push/1`); a refusal names the answering server when it gives one (`GPU Monitor answered
+403 (server: …)`). TLS is
 verified, redirects and ambient proxies are not followed, and any failure exits non-zero. A
 section older than `max_section_age_seconds` (accounting: plus `accounting_interval_seconds`) is
 sent marked failed. Before sending, `send` checks the envelope against GPU Monitor's limits, mirrored
