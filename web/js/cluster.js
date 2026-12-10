@@ -24,7 +24,7 @@ window.Views.cluster = (function () {
     root.appendChild(el("span", { class: "back", onclick: () => GM.go(GM.overviewPath()) }, [I18n.t('back_to_overview')]));
 
     // 各主机一行迷你卡 + 系统
-    const hostsPanel = el("div", { class: "panel", style: `border-left:5px solid ${accent}` },
+    const hostsPanel = el("div", { class: "panel cluster-hosts-panel", style: `--caccent:${accent}` },
       [el("h3", { class: "panel-head" }, [el("span", {}, [c.name + " · " + I18n.t('cluster_hosts_title')]), badgeRow(c)].filter(Boolean))]);
     if (c.note) hostsPanel.appendChild(el("div", { class: "note" }, [I18n.localize(c.note_i18n ?? c.note)]));
     c.hosts.forEach((h) => {
@@ -40,7 +40,7 @@ window.Views.cluster = (function () {
         h.gpus.length
           ? h.gpus.map((g) => gpuCard(g, { host: h, offline, onClick: (x) => GM.go(`/gpu/${x.gpu_id}`) }))
           : Array.from({ length: h.gpu_count || 0 }, (_, i) => gpuPlaceholder(i, h.display_name)));
-      hostsPanel.appendChild(el("div", { class: `host-row host-${UI.hostHealth(h)}`, title: UI.hostStatusDetail(h) }, [name, el("div", { class: "host-sys" }, [sysText]), cards]));
+      hostsPanel.appendChild(el("div", { class: `host-row host-${UI.hostHealth(h)}`, title: UI.hostStatusDetail(h) }, [name, el("div", { class: "host-sys" }, UI.segments(sysText)), cards]));
     });
     root.appendChild(hostsPanel);
 

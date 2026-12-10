@@ -99,7 +99,15 @@ for (const bad of [{ key: "bare" }, { key: "probe", label: () => "", path: () =>
       assert.equal(await page.locator('.home-grid > .home-card').count(), 3);
       assert.match(await page.locator('.home-head .note').textContent(),
         zh ? /^PAI、裸金属与 Probe 的|^裸金属、PAI 与 Probe 的/ : /^Bare metal, PAI and Probe use/);
-      assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.home-grid')).gridTemplateColumns.split(' ').length), 3);
+      // Wide screens lay the cards out two a row; a third module's card takes the next row instead of squeezing the first two.
+      const placed = await page.evaluate(() => {
+        const grid = document.querySelector('.home-grid'), box = grid.getBoundingClientRect();
+        const cards = [...grid.children].map((c) => c.getBoundingClientRect());
+        const overlap = cards.some((a, i) => cards.some((b, j) => i < j && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom));
+        return { cols: getComputedStyle(grid).gridTemplateColumns.split(' ').length, overlap, inside: cards.every((r) => r.left >= box.left - 1 && r.right <= box.right + 1),
+          rows: new Set(cards.map((r) => Math.round(r.top))).size };
+      });
+      assert.deepEqual(placed, { cols: 2, overlap: false, inside: true, rows: 2 });
       assert.match(await light(), /^PAI /);
 
       // The home light follows whichever snapshot module is worst off.
@@ -141,6 +149,11 @@ for (const bad of [{ key: "bare" }, { key: "probe", label: () => "", path: () =>
       assert.equal(await open('#/probe/jobs'), '#/');
       assert.equal(await page.locator('.home-grid > .home-card').count(), 2);
       assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.home-grid')).gridTemplateColumns.split(' ').length), 2);
+
+      // <html lang> follows the language, so language-specific layout rules apply after a switch too.
+      assert.equal(await page.evaluate(() => document.documentElement.lang), zh ? 'zh-CN' : 'en');
+      await page.evaluate((l) => I18n.setLocale(l), zh ? 'en' : 'zh');
+      assert.equal(await page.evaluate(() => document.documentElement.lang), zh ? 'en' : 'zh-CN');
 
       assert.deepEqual(errors, []);
       console.log(`PASS ${locale}: registration checks, three-module shell and home page, rejected addresses, isolated card failure`);

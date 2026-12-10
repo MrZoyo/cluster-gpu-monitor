@@ -56,7 +56,10 @@ const capture=async(target,name)=>{
         await page.evaluate(mode=>renderEstimate(mode),mode);
         const metric=page.locator('.pai-estimate'),button=metric.locator('.pai-estimate-info'),tip=metric.locator('[popover]');
         assert.equal(await metric.count(),1);
-        assert.equal(await metric.locator('.pai-estimate-value').innerText(),locale==='zh'?'暂无法估算':'Unavailable');
+        // No value: the reading is a monospaced dash and the reason line opens with "Unavailable".
+        assert.equal(await metric.locator('.pai-estimate-value').innerText(),'—');
+        assert.equal(await metric.locator('.pai-estimate-reasons > span').first().innerText(),locale==='zh'?'暂无法估算':'Unavailable');
+        assert.equal(await metric.locator('.pai-estimate-heading > span').first().textContent(),locale==='zh'?'集群 GPU 利用率（估算）':'Pool GPU utilization (est.)');
         assert.match(await metric.locator('.pai-estimate-reasons').innerText(),locale==='zh'?/8 张卡保存中/:/8 GPUs saving/);
         assert.match(await metric.locator('.pai-estimate-reasons').innerText(),locale==='zh'?/2 张卡缺指标/:/2 GPUs missing metrics/);
         assert.equal(await tip.isVisible(),false);

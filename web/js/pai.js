@@ -457,9 +457,10 @@ window.PaiUI = (() => {
 
   function cardParts(c) {
     const v = c.compute?.value;
-    const color = c.state === "measured" ? UI.utilColor(v).bg : null;
+    const u = c.state === "measured" ? UI.utilColor(v) : null;
+    const color = u?.bg;
     const mem = c.memory?.value;
-    const style = (color ? `--util-color:${color};` : "") + (mem != null ? `--mem-f:${Math.max(0, Math.min(100, mem)) / 100};` : "");
+    const style = (color ? `--util-color:${color};--util-ink:${u.ink};` : "") + (mem != null ? `--mem-f:${Math.max(0, Math.min(100, mem)) / 100};` : "");
     const cls = " " + c.state + (c.low ? " low" : "") + (c.stale ? " stale" : "");
     const text = c.state === "measured" ? String(Math.round(v)) : c.state === "free" ? "0" : c.state === "unknown" ? "?" : "—";
     return { style, cls, text, mem };
@@ -485,15 +486,22 @@ window.PaiUI = (() => {
     ]);
   }
 
+  // 图例只列这一页画出来了的东西：传入 cards 时按实际出现的档位和状态取舍；不传时列全。
   function legend(opts = {}) {
     const bands = [[5, t("空闲", "Idle")], [20, t("在用", "In use")], [50, t("偏忙", "Busy")], [80, t("繁忙", "Very busy")], [95, t("满载", "Full")]];
+    const cards = opts.cards;
+    const has = (test) => !cards || cards.some(test);
+    const level = (c) => UI.utilColor(c.compute?.value).level;
+    const shownBands = bands.filter(([v]) => has((c) => c.state === "measured" && c.compute?.value != null && level(c) === UI.utilColor(v).level));
+    const swatch = (cls, label, title) => el("span", { title: title || null }, [el("i", { class: cls }), label]);
     return el("div", { class: "pai-legend" }, [
-      el("span", { class: "pai-legend-cap" }, [t("计算", "Compute")]),
-      ...bands.map(([v, label]) => el("span", {}, [el("i", { style: `background:${UI.utilColor(v).bg}` }), label])),
-      opts.memory ? el("span", {}, [el("i", { class: "mem" }), t("显存（底条）", "Memory (bar)")]) : null,
-      el("span", {}, [el("i", { class: "low" }), t(`已分配·近10分钟计算<${LOW}%`, `Allocated, 10-min <${LOW}%`)]),
-      el("span", {}, [el("i", { class: "free" }), t("原配额空闲", "Quota idle")]),
-      el("span", {}, [el("i", { class: "unknown" }), t("未知", "Unknown")]),
+      shownBands.length ? el("span", { class: "pai-legend-cap" }, [t("计算", "Compute")]) : null,
+      ...shownBands.map(([v, label]) => el("span", {}, [el("i", { style: `background:${UI.utilColor(v).bg}` }), label])),
+      opts.memory && has((c) => c.memory?.value != null) ? swatch("mem", t("显存（底条）", "Memory (bar)")) : null,
+      has((c) => c.low) ? swatch("low", t(`近10分钟计算<${LOW}%`, `10-min <${LOW}%`), t(`已分配，但近 10 分钟计算 <${LOW}%`, `Allocated, 10-min compute <${LOW}%`)) : null,
+      has((c) => c.state === "assigned") ? swatch("assigned", t("无读数", "No reading"), t("已分配，暂无计算读数", "Allocated, no compute reading yet")) : null,
+      has((c) => c.state === "free") ? swatch("free", t("原配额空闲", "Quota idle")) : null,
+      has((c) => c.state === "unknown") ? swatch("unknown", t("未知", "Unknown")) : null,
     ]);
   }
 
@@ -553,7 +561,8 @@ window.PaiUI = (() => {
     ]);
   }
 
-  function header(m) {
+  // 主读数（kpis）排在上、提醒与分配条在下，两排同一套五列网格，拼成一张纸
+  function header(m, kpisNode) {
     const s = m.sx;
     // 需核对：按类别列出非零项；点击跳到第一项所在位置。
     const healing = s.unhealthy.filter((n) => n.ReasonCode === "Recovering").length;
@@ -596,7 +605,7 @@ window.PaiUI = (() => {
       ]),
       allocationBar(m),
     ]);
-    return el("section", { class: "command-panel pai-head" }, [copy, side]);
+    return el("section", { class: "command-panel pai-head" + (kpisNode ? " pai-head-joined" : "") }, [copy, kpisNode || null, side]);
   }
 
   // 非总览页的紧凑状态行：保留新鲜度与关键数字，不重复整块页头。
@@ -701,10 +710,12 @@ window.PaiUI = (() => {
     }
     const shown = shortReasons.slice(0, 2), rest = shortReasons.slice(2);
     return el("div", {class:"pai-estimate pai-estimate-" + variant + (available ? "" : " unavailable")}, [
-      el("div", {class:"pai-estimate-value v"}, [available ? pct(sum.pool_compute_estimate) : t("暂无法估算", "Unavailable")]),
-      el("div", {class:"pai-estimate-heading k"}, [el("span", {}, [label]), button]),
+      // 无值时显示等宽"—"，"暂无法估算"放在下方小字
+      el("div", {class:"pai-estimate-value v"}, [available ? pct(sum.pool_compute_estimate) : "—"]),
+      // "（估算）"作为一段整体换行，不拆成"（估" / "算）"；textContent 与 label 相同
+      el("div", {class:"pai-estimate-heading k"}, [el("span", {}, [t("集群 GPU 利用率", "Pool GPU utilization "), el("span", {class:"pai-estimate-tag"}, [t("（估算）", "(est.)")])]), button]),
       available ? el("div", {class:"pai-estimate-summary hint"}, [t(`按 ${gpus(sum.physical_gpus)} 张物理卡折算`, `Across ${gpus(sum.physical_gpus)} physical GPUs`)])
-        : el("div", {class:"pai-estimate-reasons hint"}, [...shown.map(r=>el("span", {}, [r.text])),
+        : el("div", {class:"pai-estimate-reasons hint"}, [el("span", {}, [t("暂无法估算", "Unavailable")]), ...shown.map(r=>el("span", {}, [r.text])),
           rest.length ? el("span", {class:"pai-estimate-more", title: rest.map(r=>r.text).join("\n")}, ["+" + rest.length]) : null]),
       tip,
     ]);
@@ -734,10 +745,11 @@ window.PaiUI = (() => {
     ];
     // 来源陈旧时数值为最近成功值：整排压低明度并提示，不只靠页面级警告。
     const stale = m.state !== "ok";
-    return el("div", { class: "kpis pai-kpis" + (stale ? " stale" : ""), title: stale ? t(`部分来源陈旧或采集失败：数值为最近成功值，更新于 ${ago(m.updatedAt)}`, `Some sources are stale or failed: values are the last successful ones, updated ${ago(m.updatedAt)}`) : null }, items.map(([v, k, hint, kind]) => kind === "estimate" ? el("div", {class:"kpi pai-estimate-kpi"}, [estimateMetric(m)]) : el("div", { class: "kpi" + (kind === "allocation" ? " pai-allocation-kpi" : ""), title: kind === "allocation" ? hint : null }, [
-      el("div", { class: "v" }, [v]), el("div", { class: "k" }, [k]),
+    return el("div", { class: "kpis pai-kpis" + (stale ? " stale" : ""), title: stale ? t(`部分来源陈旧或采集失败：数值为最近成功值，更新于 ${ago(m.updatedAt)}`, `Some sources are stale or failed: values are the last successful ones, updated ${ago(m.updatedAt)}`) : null }, items.map(([v, k, hint, kind]) => kind === "estimate" ? el("div", {class:"kpi pai-estimate-kpi"}, [estimateMetric(m)]) : el("div", { class: "kpi" + (kind === "allocation" ? " pai-allocation-kpi" : ""), title: hint || null }, [
+      el("div", { class: "v" }, UI.figure(v)), el("div", { class: "k" }, [k]),
       kind === "allocation" ? meter : null,
-      kind === "allocation" ? borrowedLabel(m) : el("div", { class: "hint", title: hint }, [hint]),
+      // 长说明（口径）只进悬停提示：元素保留给读屏，视觉隐藏；短的节点/类型行照常显示
+      kind === "allocation" ? borrowedLabel(m) : el("div", { class: "hint" + (String(hint).length > 24 ? " tip-source" : "") }, [hint]),
     ])));
   }
 
@@ -795,7 +807,7 @@ window.PaiUI = (() => {
           "Borrowed GPUs show the borrowing workload and owner. CloudMonitor numbers GPUs per Pod: ids equal to the physical indexes, or a complete 0 to n-1 set, are paired in ascending order with that Pod's physical cards, so per-card positions are inferred. Otherwise utilization stays unknown (shown as —, hover for the reason) and is never filled in as idle. Borrowing adds no capacity and is reclaimed by the original quota."),
         t("已定位借用的 GPU 卡号见节点与任务详情；未确认的映射保持未知，显示为 ?。", "GPU indices of located borrowers are on node and workload pages; unconfirmed mappings stay unknown and show ?."),
       ]),
-    ], { tools: legend(), id: "paiHeat" });
+    ], { tools: legend({ cards: m.cardsFlat }), id: "paiHeat" });
   }
 
   function nodeRow(n, m) {
@@ -829,7 +841,7 @@ window.PaiUI = (() => {
     const seg = el("div", { class: "pai-seg" }, filters.map(([k, label, n]) => el("button", {
       "data-k": k, onclick: () => { ui.nodes = k; draw(); } }, [label, el("span", { class: "count" }, [String(n)])])));
     draw();
-    return panel(t("节点与单卡", "Nodes & GPUs"), [legend({ memory: true }), list], { tools: seg });
+    return panel(t("节点与单卡", "Nodes & GPUs"), [legend({ memory: true, cards: m.nodes.flatMap((n) => n.cards) }), list], { tools: seg });
   }
 
   // ── 任务 ───────────────────────────────────────────────
@@ -1351,7 +1363,7 @@ window.PaiUI = (() => {
     root.appendChild(panel(t("绑定节点", "Bound nodes"), [
       ...q.unhealthyNodes.flatMap((n) => n.healTasks.map((w) => el("div", { class: "pai-note warn" }, [healText(n, w), " ", link(t("查看任务", "Open workload"), href("workload", w.WorkloadId)), " ", doc("selfHeal")]))),
       q.boundNodes.length ? el("div", { class: "pai-node-grid" }, q.boundNodes.map(nodeTile)) : note(t("该配额没有绑定节点。", "No nodes are bound to this quota.")),
-    ], { tools: legend() }));
+    ], { tools: legend({ cards: q.boundNodes.flatMap((n) => n.cards) }) }));
     root.appendChild(quotaWorkloadsPanel(q));
     root.appendChild(panel(t("用户", "Users"), [quotaUsersTable(q)]));
   }
@@ -1417,10 +1429,10 @@ window.PaiUI = (() => {
       tooltip: { trigger: "axis", renderMode: "richText", backgroundColor: cssVar("--tooltip-bg", "#141924"),
         borderColor: cssVar("--tooltip-border", "#2c3543"), textStyle: { color: ink },
         valueFormatter: (v) => (v == null ? "—" : Number(v).toFixed(1) + "%") },
-      legend: { type: "scroll", top: 0, left: 0, right: 0, itemWidth: 14, itemHeight: 8, textStyle: { color: text, fontSize: 11 } },
-      grid: { left: 36, right: 12, top: 34, bottom: 24 },
-      xAxis: { type: "time", axisLine: { lineStyle: { color: cssVar("--chart-axis", "#3a4453") } }, axisLabel: { color: text, hideOverlap: true }, splitLine: { show: false } },
-      yAxis: { type: "value", min: 0, max: 100, axisLabel: { color: text }, splitLine: { lineStyle: { color: cssVar("--chart-split", "#212836") } } },
+      legend: { type: "scroll", top: 0, left: 0, right: 0, icon: "path://M0,0H14V2H0Z", itemWidth: 14, itemHeight: 2, itemGap: 18, textStyle: { color: text, fontSize: 11, fontFamily: cssVar("--mono", "monospace") } },
+      grid: { left: 36, right: 8, top: 34, bottom: 24 },
+      xAxis: { type: "time", axisLine: { lineStyle: { color: cssVar("--chart-axis", "#3a4453") } }, axisLabel: { color: text, hideOverlap: true, fontFamily: cssVar("--mono", "monospace"), fontSize: 11 }, splitLine: { show: false } },
+      yAxis: { type: "value", min: 0, max: 100, splitNumber: 4, axisLabel: { color: text, fontFamily: cssVar("--mono", "monospace"), fontSize: 11 }, splitLine: { lineStyle: { color: cssVar("--chart-split", "#212836"), type: [2, 3] } } },
       series: groups.map((g) => ({ name: g.name, type: "line", showSymbol: false, connectNulls: false, data: g.values,
         lineStyle: g.mean ? { width: 2.5, color: ink } : { width: 1.2, opacity: 0.6 },
         itemStyle: g.mean ? { color: ink } : undefined, z: g.mean ? 5 : 2,
@@ -2075,8 +2087,7 @@ Views.pai = { async render(root, params) {
   // 排行页与裸金属排行一致：左上角“返回总览”。
   if (tab === "ranking") root.appendChild(P.back(t("返回总览", "Back to overview"), "#/pai"));
   if (tab === "overview") {
-    root.appendChild(P.header(m));
-    root.appendChild(P.kpis(m));
+    root.appendChild(P.header(m, P.kpis(m)));
   } else root.appendChild(P.slimHeader(m));
   const queue = P.queueBanner(m);
   if (queue) root.appendChild(queue);
@@ -2138,7 +2149,7 @@ Views.pai = { async render(root, params) {
             n.unhealthy ? P.doc("selfHeal") : null])],
           [t("Pod 映射", "Pod mapping"), chip(n.mapping_state)], [t("未见占用的卡", "No visible allocation"), String(n.free)]], "cols2"),
         ...n.healTasks.map((w) => el("div", { class: "pai-note warn" }, [P.healText(n, w), " ", P.link(t("查看任务", "Open workload"), href("workload", w.WorkloadId)), " ", P.doc("selfHeal")])),
-        P.legend({ memory: true }),
+        P.legend({ memory: true, cards: n.cards }),
         // 单卡行右侧放节点摘要，利用宽屏空间；窄屏自然换行到下方。
         el("div", { class: "pai-node-detail-row" }, [
           el("div", { class: "cards pai-cards-lg" }, n.cards.map((c) => P.card(c, { href: c.assignments[0] ? href("workload", c.assignments[0].workload_id) : null }))),
@@ -2244,7 +2255,7 @@ Views.pai = { async render(root, params) {
             el("div", { class: "cards pai-cards-lg" }, w.gpus.filter((g) => g.pod === pod).map((g) => P.card(dimCard(g), { index: g.gpu, label: `${pod} / GPU ${g.gpu}` }))),
           ])),
           note(t("卡号是云监控的 Pod 内编号（从 0 起）；能配对时悬停可看对应的物理卡，逐卡位置按升序推断。", "GPU numbers are CloudMonitor's in-Pod indexes (from 0); when they can be paired, hover for the physical card — per-card positions are inferred by ascending order.")),
-        ], { tools: P.legend({ memory: true }) }));
+        ], { tools: P.legend({ memory: true, cards: w.gpus.map(dimCard) }) }));
       } else {
         root.appendChild(P.panel(t("单卡指标", "GPU metrics"), [note(requested ? t("源未返回该任务的单卡指标；保持未知，不计为 0%。", "No GPU metrics returned; kept unknown, not 0%.") : t("该任务未申请 GPU。", "This workload requests no GPUs."))]));
       }

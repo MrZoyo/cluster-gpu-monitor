@@ -133,3 +133,24 @@ def test_pages_meta_csp_and_vendored_echarts_are_pinned():
     )
     assert (ROOT / "web" / "vendor" / "ECHARTS-LICENSE.txt").is_file()
     assert (ROOT / "web" / "vendor" / "ECHARTS-NOTICE.txt").is_file()
+
+
+def test_web_font_is_same_origin_preloaded_and_licensed():
+    import re
+
+    index = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    style = (ROOT / "web" / "css" / "style.css").read_text(encoding="utf-8")
+    caddy = (ROOT / "deploy" / "caddy" / "Caddyfile.example").read_text(encoding="utf-8")
+    # 同源字体：页面 meta CSP 和 Caddy 安全头都只放行 'self'，不引用外部字体服务
+    assert "font-src 'self'" in index and "font-src 'self'" in caddy
+    assert "fonts.googleapis" not in style and "@import" not in style
+
+    preloads = re.findall(r'<link rel="preload" as="font" type="font/woff2" crossorigin href="(/fonts/[^"]+)"', index)
+    faces = re.findall(r'url\("\.\./fonts/([^"]+)"\)', style)
+    assert len(preloads) == 3 and sorted(p.removeprefix("/fonts/") for p in preloads) == sorted(faces)
+    for name in faces:
+        assert (ROOT / "web" / "fonts" / name).read_bytes()[:4] == b"wOF2"
+    assert '--mono: "IBM Plex Mono",' in style
+    license_text = (ROOT / "web" / "fonts" / "LICENSE-ibm-plex-mono.txt").read_text(encoding="utf-8")
+    assert "SIL OPEN FONT LICENSE Version 1.1" in license_text
+    assert "@fontsource/ibm-plex-mono" in (ROOT / "web" / "fonts" / "README.md").read_text(encoding="utf-8")

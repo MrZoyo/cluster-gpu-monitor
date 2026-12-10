@@ -183,3 +183,31 @@ def test_concurrent_activation_lock_fails_without_waiting(tmp_path):
         with pytest.raises(BlockingIOError):
             with release.release_lock(tmp_path):
                 pytest.fail('second deploy entered the critical section')
+
+
+def test_fonts_and_help_pages_ship_and_are_pinned(source, tmp_path):
+    # Font files and standalone help pages are ordinary web/ assets: they enter the manifest and bundle,
+    # the index's font preloads are pinned like scripts, and woff2 is served with a font MIME type.
+    (source / 'web/fonts').mkdir()
+    (source / 'web/fonts/mono-400.woff2').write_bytes(b'wOF2' + b'\0' * 60)
+    (source / 'web/help').mkdir()
+    (source / 'web/help/cluster.html').write_text('<title>help</title>')
+    (source / 'web/index.html').write_text(
+        '<link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/mono-400.woff2">'
+        '<script src="/js/app.js"></script><link href="/css/style.css" rel="stylesheet">')
+    info = release.manifest(source)
+    assert {'fonts/mono-400.woff2', 'help/cluster.html'} <= set(info['files'])
+    bundle = tmp_path / 'bundle'
+    release.build(source, bundle)
+    assert (bundle / 'web/fonts/mono-400.woff2').read_bytes().startswith(b'wOF2')
+    assert (bundle / 'web/help/cluster.html').is_file()
+    with TestClient(make_app(source, tmp_path / 'frontend')) as client:
+        html = client.get('/').text
+        assert f'href="/_frontend/{info["version"]}/fonts/mono-400.woff2"' in html
+        pinned = client.get(f'/_frontend/{info["version"]}/fonts/mono-400.woff2')
+        assert pinned.status_code == 200
+        assert pinned.headers['content-type'] == 'font/woff2'
+        assert 'immutable' in pinned.headers['cache-control']
+        help_page = client.get('/help/cluster.html')
+        assert help_page.status_code == 200 and '<title>help</title>' in help_page.text
+        assert help_page.headers['content-type'].startswith('text/html')

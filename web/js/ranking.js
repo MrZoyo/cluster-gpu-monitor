@@ -80,8 +80,8 @@ window.Views.ranking = (function () {
     const layout = buildLayout(topo, data.machines);
     const chartDom = el("div", { class: "chart" });
     root.appendChild(el("div", { class: "panel" }, [
-      el("h3", {}, [I18n.t('ranking_chart_title', { window: w })]),
-      el("div", { class: "note" }, [I18n.t('ranking_note')]),
+      // 口径说明进悬停提示，页面上只留标题
+      el("h3", { title: I18n.t('ranking_note') }, [I18n.t('ranking_chart_title', { window: w })]),
       chartDom,
     ]));
     root.appendChild(table(data, layout));
@@ -162,10 +162,10 @@ window.Views.ranking = (function () {
         textStyle: { color: cInk },
         confine: true,                  // 大集群下别把 tooltip 顶出屏幕
         formatter: rankTooltip },
-      legend: { type: "scroll", top: 0, textStyle: { color: cText }, pageTextStyle: { color: cText } },
+      legend: { type: "scroll", top: 0, left: 0, icon: "rect", itemWidth: 9, itemHeight: 9, itemGap: 18, itemStyle: { borderWidth: 0 }, textStyle: { color: cText, fontSize: 12 }, pageTextStyle: { color: cText } },
       grid: { left: 150, right: 30, top: 38, bottom: 30 },
       xAxis: { type: "value", name: I18n.t('ranking_gpu_hours'), nameTextStyle: { color: cText },
-        axisLabel: { color: cText }, splitLine: { lineStyle: { color: cSplit } } },
+        axisLabel: { color: cText, fontFamily: cv("--mono", "monospace"), fontSize: 11 }, splitLine: { lineStyle: { color: cSplit, type: [2, 3] } } },
       yAxis: { type: "category", data: usernames, inverse: true,
         axisLabel: { color: cText }, axisLine: { lineStyle: { color: cAxis } } },
       series,

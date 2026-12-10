@@ -92,7 +92,8 @@ window.I18n = {
       // 利用率图例
       'utilization_pct': '利用率 %',
       'gpu_degraded_legend': '过载 / 延迟',
-      'gpu_degraded_legend_detail': '黄色边框与斜纹表示 GPU 查询缓慢或暂时中断；数值可能沿用最近一次有效采样，悬停卡片查看时间。',
+      'gpu_degraded_legend_detail': '主机名前的琥珀点表示该主机的 GPU 查询缓慢或暂时中断；数值可能沿用最近一次有效采样，悬停卡片查看时间。没有读数的卡显示“{delayed}”。',
+      'hot_gpus_title': '最忙的卡',
       'expand_collapse': '展开 / 收起',
 
       // 主机行
@@ -285,7 +286,8 @@ window.I18n = {
       // Utilization Legend
       'utilization_pct': 'Utilization %',
       'gpu_degraded_legend': 'Overload / Delay',
-      'gpu_degraded_legend_detail': 'Yellow borders and stripes indicate a slow or interrupted GPU query. Values may come from the last valid sample; hover over a card for its timestamp.',
+      'gpu_degraded_legend_detail': 'An amber dot before a host name means its GPU query is slow or interrupted. Values may come from the last valid sample; hover over a card for its timestamp. Cards without a reading show “{delayed}”.',
+      'hot_gpus_title': 'Busiest GPUs',
       'expand_collapse': 'Expand / Collapse',
 
       // Host Row
@@ -423,6 +425,7 @@ window.I18n = {
   setLocale(locale) {
     this.locale = locale;
     localStorage.setItem('gpumon.locale', locale);
+    document.documentElement.lang = locale === 'en' ? 'en' : 'zh-CN';
     if (window.PageRecovery && document.getElementById('page-recovery')) PageRecovery.show();
     // 触发重新渲染
     if (window.GM) {
@@ -440,5 +443,6 @@ window.I18n = {
   init() {
     const saved = localStorage.getItem('gpumon.locale');
     this.locale = (saved === 'en') ? 'en' : 'zh';
+    document.documentElement.lang = this.locale === 'en' ? 'en' : 'zh-CN';
   }
 };

@@ -66,6 +66,21 @@ window.GM = (function () {
     }, 0);
   }
   function onResize(chart) { if (!chart._draft) charts.push(chart); }
+  // 图表文字画在 canvas 上，等宽网页字体（style.css 的 @font-face，--mono 第一项）没到之前画的字不会自己重画：
+  // 字体就绪后把页面上已有的 ECharts 图表 resize() 重画一次。之后新画的图直接用上它。
+  // document.fonts 不可用、字体文件被拦截或加载失败时什么都不做，图表保持回退字体。
+  function redrawChartsWhenFontsReady() {
+    if (!document.fonts || typeof document.fonts.load !== "function") return;
+    Promise.all([400, 500, 600].map((weight) => document.fonts.load(`${weight} 16px "IBM Plex Mono"`, "0123456789%/.:-")))
+      .then((loaded) => {
+        if (!window.echarts || !loaded.some((faces) => faces.length)) return;
+        for (const dom of document.querySelectorAll("[_echarts_instance_]")) {
+          const chart = echarts.getInstanceByDom(dom);
+          if (chart && !chart.isDisposed()) chart.resize();
+        }
+      })
+      .catch(() => {});
+  }
   function disposeCharts() { charts.forEach((c) => { try { c.dispose(); } catch (e) {} }); charts = []; }
 
   function updateDemoBanner() {
@@ -344,6 +359,7 @@ window.GM = (function () {
       if (sources) { sources.open = true; sources.scrollIntoView({ behavior: "smooth", block: "start" }); }
       else go(entryPath(module));
     };
+    redrawChartsWhenFontsReady();
     await render();
     pollHealth();
     setInterval(pollHealth, 15000);

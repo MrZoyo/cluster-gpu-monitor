@@ -43,7 +43,7 @@ window.Views.gpu = (function () {
       [I18n.t('gpu_power'), n.power_w != null ? Math.round(n.power_w) + "W" : "—"],
     ];
     root.appendChild(el("div", { class: "kpis" }, kpi.map(([k, v]) =>
-      el("div", { class: "kpi" }, [el("div", { class: "v" }, [String(v)]), el("div", { class: "k" }, [k])]))));
+      el("div", { class: "kpi" }, [el("div", { class: "v" }, UI.figure(v)), el("div", { class: "k" }, [k])]))));
 
     // 各窗平均利用率小结
     const wins = GM.state.meta.windows;
@@ -53,7 +53,7 @@ window.Views.gpu = (function () {
       return utilCell(it ? it.avg : null, it ? it.coverage : null);
     });
     root.appendChild(el("div", { class: "panel" }, [el("h3", {}, [I18n.t('gpu_avg_util_windows')]),
-      el("table", {}, [el("tbody", {}, [head, el("tr", {}, cells)])])]));
+      el("table", { class: "gpu-windows" }, [el("tbody", {}, [head, el("tr", {}, cells)])])]));
 
     // 指标切换 + 时序
     const chartPanel = el("div", { class: "panel" });

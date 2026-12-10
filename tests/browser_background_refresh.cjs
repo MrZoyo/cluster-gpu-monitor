@@ -43,7 +43,7 @@ const loaded='a'.repeat(64);
    if(!fs.existsSync(file))return route.fulfill({status:404,body:''});
    const type=p.endsWith('.js')?'application/javascript':p.endsWith('.css')?'text/css':p.endsWith('.svg')?'image/svg+xml':'text/html';
    let body=fs.readFileSync(file);
-   if(p==='/')body=body.toString().replace(/((?:src|href)=["'])(?:\.\/|\/)?(js\/|css\/|icons\/|vendor\/)/g,`$1/_frontend/${loaded}/$2`);
+   if(p==='/')body=body.toString().replace(/((?:src|href)=["'])(?:\.\/|\/)?(js\/|css\/|icons\/|vendor\/|fonts\/)/g,`$1/_frontend/${loaded}/$2`);
    return route.fulfill({contentType:type,body});
   });
   const refresh=()=>page.evaluate(()=>GM.render({soft:true}));

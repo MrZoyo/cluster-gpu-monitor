@@ -34,10 +34,11 @@ window.Views.overview = (function () {
     ];
     if (s.hosts_planned > 0) items.push({ k: I18n.t('planned_hosts'), v: s.hosts_planned });
     return el("div", { class: "kpis" },
-      items.map(({ k, v, hint }) => el("div", { class: "kpi" }, [
-        el("div", { class: "v" }, [String(v)]),
+      // 说明（接入覆盖）只进悬停提示，元素保留给读屏
+      items.map(({ k, v, hint }) => el("div", { class: "kpi", title: hint || null }, [
+        el("div", { class: "v" }, UI.figure(v)),
         el("div", { class: "k" }, [k]),
-        hint ? el("div", { class: "hint" }, [hint]) : null,
+        hint ? el("div", { class: "hint tip-source" }, [hint]) : null,
       ])));
   }
 
@@ -69,16 +70,23 @@ window.Views.overview = (function () {
       bandLabels.map((b) => {
         const { bg, dark } = UI.utilColor(b.v);
         return el("div", {
-          class: "seg", style: `flex:${b.to - b.from};background:${bg};color:${dark ? "#0a0d14" : "#fff"}`,
+          class: "seg", style: `flex:${b.to - b.from};background:${bg}`,
           title: `${b.t} ${b.from}–${b.to}%`,
-        }, [b.t]);
+        }, [el("span", {}, [b.t])]);
       }));
     const ticks = el("div", { class: "util-scale-ticks" },
       [0, 10, 40, 70, 90, 100].map((v) => el("span", { style: `left:${v}%` }, [String(v)])));
     const scale = el("div", { class: "util-scale" }, [bar, ticks]);
     const children = [el("span", { class: "legend-cap" }, [I18n.t('utilization_pct')]), scale];
-    children.push(el("span", { class: "degraded-legend", title: I18n.t('gpu_degraded_legend_detail') },
+    // 降级主机只在主机行标一次（名字前琥珀点 + 琥珀状态字）；图例样本是同一个琥珀点，页面上没有降级主机时不列
+    const anyDegraded = ov.clusters.some((c) => c.hosts.some((h) => ["overloaded", "gpu_error"].includes(UI.hostHealth(h))));
+    if (anyDegraded) children.push(el("span", { class: "degraded-legend", title: I18n.t('gpu_degraded_legend_detail', { delayed: I18n.t('gpu_delayed_short') }) },
       [el("span", { class: "sw degraded-sw", "aria-hidden": "true" }), I18n.t('gpu_degraded_legend')]));
+    // 页面上画了"空占"金色空心圈时，图例同步列出
+    const anyHeld = ov.clusters.some((c) => c.hosts.some((h) => h.online && !["overloaded", "gpu_error"].includes(UI.hostHealth(h))
+      && (h.gpus || []).some((g) => (g.users || []).length && g.util_recent != null && g.util_recent < 5)));
+    if (anyHeld) children.push(el("span", { class: "degraded-legend held-legend", title: I18n.t('held_tooltip') },
+      [el("span", { class: "sw held-sw", "aria-hidden": "true" }), I18n.t('held')]));
     if (hasPlanned) {
       children.push(el("span", { class: "planned-legend" },
         [el("span", { class: "sw planned-sw" }), I18n.t('planned')]));
@@ -152,9 +160,10 @@ window.Views.overview = (function () {
       title: `${x.c.name} / ${x.h.display_name} / GPU #${x.g.index}`,
     }, [
       el("span", { class: "hot-gpu-main" }, [`${x.h.display_name} #${x.g.index}`]),
-      el("span", { class: "hot-gpu-util" }, [fmtPct(x.g.util_recent)]),
+      el("span", { class: "hot-gpu-util", style: `--util-color:${UI.utilColor(x.g.util_recent).bg}` }, [fmtPct(x.g.util_recent)]),
     ])) : [el("div", { class: "note" }, [I18n.t('no_realtime_data')])];
-    return el("div", { class: "hot-gpus" }, rows);
+    const cap = el("span", { class: "hot-gpus-cap" }, [I18n.t('hot_gpus_title')]);
+    return el("div", { class: "hot-gpus" }, [cap, ...rows]);
   }
 
   function capacitySection(group, idx) {
@@ -163,7 +172,6 @@ window.Views.overview = (function () {
     const section = el("section", { class: "capacity-section", id: "cap-" + group.key, style: `--caccent:${Palette.groupAccent(group.key)}` });
     section.appendChild(el("div", { class: "capacity-head" }, [
       el("div", { class: "capacity-title" }, [
-        el("div", { class: "eyebrow" }, ["CAPACITY DOMAIN"]),
         el("h2", {}, [group.name]),
         badgeRow(group),
       ].filter(Boolean)),
@@ -257,9 +265,11 @@ window.Views.overview = (function () {
     const row = el("div", { "data-refresh-key": h.key, class: `host-row host-${UI.hostHealth(h)} ${h.status === "planned" ? "planned-host" : ""}` }, [
       el("div", { class: "host-name", onclick: () => GM.go(`/host/${h.key}`) }, [
         el("div", { class: "hn" }, [h.display_name]),
-        el("div", { class: "hs" }, [`${statusLabel} · ${I18n.t('cards_seen', {seen: h.gpus_seen ?? 0, expected: h.gpu_count})}`]),
+        // 状态各段整体不断行，"·"跟着前一段：放不下时按段折行，不留"GPU"这样的孤行；textContent 不变
+        el("div", { class: "hs" }, UI.segments(`${statusLabel} · ${I18n.t('cards_seen', {seen: h.gpus_seen ?? 0, expected: h.gpu_count})}`)),
       ]),
-      el("div", { class: "host-sys" }, [sysText]),
+      // 系统读数同样按段折行，完整显示，不用省略号截断
+      el("div", { class: "host-sys" }, UI.segments(sysText)),
       el("div", { class: "cards" }, cards),
     ]);
     row.title = UI.hostStatusDetail(h);
@@ -303,16 +313,16 @@ window.Views.overview = (function () {
     if (!root.isConnected) return;
     const groups = groupClusters(ov);
     root.innerHTML = "";
-    root.appendChild(el("section", { class: "command-panel" }, [
+    // 页头：标题一行；读数（KPI 与告警）一行；最忙的卡一行。
+    root.appendChild(el("section", { class: "command-panel overview-head" }, [
       el("div", { class: "command-copy" }, [
-        el("div", { class: "eyebrow" }, ["GPU FLEET CONTROL"]),
         el("h1", {}, [I18n.getLocale() === 'zh' ? "算力监控总览" : "GPU Fleet Overview"]),
         el("div", { class: "note" }, [I18n.t('updated_at', {time: ago(ov.now)}) + " · " + (I18n.getLocale() === 'zh' ? `每 ${GM.state.meta.poll_interval_s || 30} 秒刷新` : `Refresh every ${GM.state.meta.poll_interval_s || 30}s`)]),
       ]),
-      el("div", {}, [alertPanel(ov), hotGpuPanel(ov)]),
+      // 利用率图例并到读数行右端
+      el("div", { class: "command-figures" }, [kpis(ov), alertPanel(ov), legend(ov)]),
+      hotGpuPanel(ov),
     ]));
-    root.appendChild(kpis(ov));
-    root.appendChild(legend(ov));
     root.appendChild(capacityNav(groups));
     groups.forEach((g, i) => root.appendChild(capacitySection(g, i)));
     root.appendChild(compareTable(ov, multi));

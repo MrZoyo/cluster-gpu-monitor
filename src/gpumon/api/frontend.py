@@ -1,6 +1,7 @@
 """Request-pinned frontend assets; an atomic pointer switch never restarts Web."""
 from pathlib import Path
 import json
+import mimetypes
 import re
 
 from starlette.exceptions import HTTPException
@@ -8,6 +9,11 @@ from starlette.responses import HTMLResponse, JSONResponse
 from starlette.staticfiles import StaticFiles
 
 from ..frontend_release import VERSION, manifest, pointer_version
+
+# Python 3.12's built-in table has no web-font types and slim images ship no /etc/mime.types;
+# register them so fonts are not served as text/plain under nosniff.
+mimetypes.add_type("font/woff2", ".woff2")
+mimetypes.add_type("font/woff", ".woff")
 
 
 class FrontendFiles(StaticFiles):
@@ -58,7 +64,7 @@ class FrontendFiles(StaticFiles):
         directory = self.bundle(version)  # Snapshot the immutable directory once per request.
         if path in (".", "", "index.html"):
             html = (directory / "index.html").read_text()
-            html = re.sub(r'((?:src|href)=["\'])(?:\./|/)?(js/|css/|icons/|vendor/)',
+            html = re.sub(r'((?:src|href)=["\'])(?:\./|/)?(js/|css/|icons/|vendor/|fonts/)',
                           rf'\g<1>/_frontend/{version}/\2', html)
             response = HTMLResponse(html, headers={"Cache-Control": "no-cache"})
         else:
