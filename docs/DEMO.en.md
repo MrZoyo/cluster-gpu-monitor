@@ -112,9 +112,18 @@ are rendered by the production UI code. All examples are synthetic; no GPU queri
 Pass `--with-pai` to the exporter to include fictional quotas, four nodes, running/queued/idle-capacity workloads, GPU charts and feature/user rankings. `scripts/pai_demo.py` never reads cloud credentials, PAI settings, or a production database. The Pages workflow enables this option; ordinary deployments and exports remain PAI-free by default.
 
 Pass `--with-slurm` to include Slurm pages as well. `scripts/slurm_demo.py` generates the data and
-never contacts a cluster or a source service. There are two clusters: one with hardware groups,
-history, ranking and idle notices, and a plain one without groups, so both shapes of the page are
-shown. The two options can be combined.
+never contacts a cluster or a source service. There are three clusters: an 8-node one with hardware
+groups, finished jobs, ranking and idle notices; a plain 3-node one without groups, without those
+optional features and with documentation links turned off (`docs = false`), so the page without them
+is shown too; and a 64-node one in eight racks for the compact heatmap and a long job list. Finished
+jobs are generated from a fixed random seed relative to the export time and cover about two weeks:
+the 8-node cluster has a parameter sweep (`#01`–`#12`) and several end states; the 64-node cluster
+has more records than the 200 the API returns by default, so its page says it shows only the latest.
+Rankings are computed from the same records the way the real API does, with about a dozen users in
+this week and last week; how many fall into this week depends on the weekday of the export. The
+documentation links use the configuration defaults and point at the placeholder page
+`help/cluster.html` shipped with the site; the export copies `help/` and `fonts/` along. All users
+and accounts are `demo-*` and job names start with "演示 · ". The two options can be combined.
 
 The PAI pool has 32 physical GPUs and 20 GPUs occupied by running workloads, including 8 with confirmed idle-borrowing placement. Quota pages show parent-quota workloads on child-quota nodes, borrowing in and out, a node closed to new scheduling, and disabled idle sharing. The current snapshot deliberately omits compute metrics for one two-GPU workload to demonstrate the missing-metric explanation; existing memory values remain in tooltips. Rankings use earlier complete synthetic observations, independently of current missing metrics, so the current state does not rewrite history.
 

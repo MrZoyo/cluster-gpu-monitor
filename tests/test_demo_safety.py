@@ -131,13 +131,23 @@ def test_generated_demo_is_marked_and_exportable(tmp_path, with_pai):
         assert 'case "pai/status"' in (out / "js/static-demo.js").read_text()
         # Slurm is just as optional and equally fictional.
         slurm = json.loads((out / "api/slurm_status.json").read_text())
-        assert [cluster["id"] for cluster in slurm["clusters"]] == ["demo-ppu", "demo-nvidia"]
+        assert [cluster["id"] for cluster in slurm["clusters"]] == ["demo-ppu", "demo-nvidia", "demo-big"]
         assert (out / "api/slurm_cards.demo-ppu.json").is_file()
         assert '"slurm/status"' in (out / "js/static-demo.js").read_text()
+        # The default doc links point at the bundled placeholder page, so the export carries it along.
+        overview = json.loads((out / "api/slurm_overview.demo-ppu.json").read_text())
+        assert overview["docs"]["guide"] == "./help/cluster.html#guide"
+        assert "docs" not in json.loads((out / "api/slurm_overview.demo-nvidia.json").read_text())
+        assert {"cluster.html", "theme.js"} <= {item.name for item in (out / "help").iterdir()}
+        assert json.loads((out / "api/slurm_history.demo-ppu.json").read_text())["timezone"] == "Asia/Shanghai"
     else:
         assert not list((out / "api").glob("pai*")) and not list((out / "api").glob("slurm*"))
         assert "pai/" not in (out / "js/static-demo.js").read_text()
         assert "slurm/" not in (out / "js/static-demo.js").read_text()
+    # Fonts ship with the site, and every same-site asset in the page is relative so a sub-path deployment works.
+    assert (out / "fonts").is_dir() and list((out / "fonts").glob("*.woff2"))
+    index = (out / "index.html").read_text(encoding="utf-8")
+    assert not any(f'{attr}="/{folder}/' in index for attr in ("href", "src") for folder in ("css", "js", "vendor", "icons", "fonts"))
     assert (out / "api/live.json").read_text(encoding="utf-8") == '{"ok":true,"status":"alive"}'
     inventory_data = yaml.safe_load(inventory.read_text(encoding="utf-8"))
     assert inventory_data["badge_library"][0]["text"] == {
@@ -233,8 +243,43 @@ def test_slurm_demo_covers_grouped_and_plain_clusters_without_runtime_config(mon
     cards = data["slurm_cards.demo-ppu.json"]["points"]
     assert set(cards) == {node["name"] for node in ppu["nodes"] if node["cards"]}
     assert {point["index"] for point in data["slurm_job.demo-ppu.1002.json"]["points"]["demo-ppu-03"]} == {0, 1, 2, 3}
-    assert len(data["slurm_history.demo-ppu.json"]["jobs"]) == 8
     assert data["slurm_ranking.demo-ppu.last_week.json"]["completed_only"] is True
+    # Documentation links come from the settings' defaults; one cluster turns them off.
+    assert ppu["docs"] == {key: f"./help/cluster.html#{key}" for key in ("guide", "queue", "idle", "accounting")}
+    assert "docs" not in nvidia
+
+
+def test_slurm_demo_history_and_ranking_have_enough_fictional_data():
+    from slurm_demo import fixtures
+    now = 1_800_000_000
+    data = fixtures(now)
+    big = data["slurm_overview.demo-big.json"]
+    assert len([node for node in big["nodes"] if node["cards"]]) == 64
+    assert big["docs"]["queue"] == "./help/cluster.html#queue"
+    for cluster in ("demo-ppu", "demo-big"):
+        history = data[f"slurm_history.{cluster}.json"]
+        jobs = history["jobs"]
+        # Same shape as the API: newest first, the reporting timezone alongside, nothing still running.
+        assert history["timezone"] == "Asia/Shanghai" and history["state"] == "ok"
+        assert [job["ended_at"] for job in jobs] == sorted((job["ended_at"] for job in jobs), reverse=True)
+        assert all(job["ended_at"] <= now for job in jobs)
+        assert len({job["allocation_id"] for job in jobs}) == len(jobs)
+        assert {"COMPLETED", "FAILED", "TIMEOUT", "CANCELLED"} <= {job["state"] for job in jobs}
+        assert all(job["user"].startswith("demo-") and job["account"].startswith("demo-") and job["name"].startswith("演示 · ") for job in jobs)
+        for window in ("week", "last_week"):
+            ranking = data[f"slurm_ranking.{cluster}.{window}.json"]
+            assert len(ranking["users"]) >= 10 and len(ranking["accounts"]) >= 3
+    ppu = data["slurm_history.demo-ppu.json"]
+    # About a week on the timeline, with a sweep of twelve runs that the list folds into one batch.
+    assert ppu["truncated"] is False and ppu["jobs"][0]["ended_at"] - ppu["jobs"][-1]["ended_at"] > 7 * 86400
+    sweep = [job for job in ppu["jobs"] if job["name"].startswith("演示 · 学习率扫描 #")]
+    assert {job["name"][-2:] for job in sweep} >= {f"{n:02d}" for n in range(1, 13)}
+    big_history = data["slurm_history.demo-big.json"]
+    assert big_history["truncated"] is True and len(big_history["jobs"]) == 200
+    # Allocations without a card count are listed but not counted.
+    assert data["slurm_ranking.demo-big.week.json"]["omitted"] > 0
+    # The same export time gives the same data.
+    assert fixtures(now)["slurm_history.demo-big.json"] == big_history
 
 
 def test_pai_demo_uses_configured_reporting_rule_without_runtime_config(monkeypatch):

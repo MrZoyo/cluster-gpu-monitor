@@ -243,9 +243,9 @@ def main(argv: list[str] | None = None) -> int:
                       for i in ids}
             dump(f"series.{scope}.util_gpu.{w}.json", bundle)
 
-    # 前端：整份 web/ 拷过去，再注入静态 shim
+    # 前端：整份 web/ 拷过去，再注入静态 shim。help/ 是 Slurm 文档链接默认指向的占位页，fonts/ 是站内字体。
     print("拷贝前端并注入静态 shim…")
-    for item in ("css", "js", "vendor", "icons", "index.html"):
+    for item in ("css", "js", "vendor", "icons", "fonts", "help", "index.html"):
         src = _ROOT / "web" / item
         dst = safe_child(out, item)
         if src.is_dir():
@@ -264,7 +264,8 @@ def main(argv: list[str] | None = None) -> int:
                       '  <script src="js/api.js"></script>')
     # 绝对路径改相对，才能放在 <user>.github.io/<repo>/ 这种子路径下
     idx = idx.replace('href="/css/', 'href="css/').replace('src="/js/', 'src="js/') \
-             .replace('src="/vendor/', 'src="vendor/').replace('src="/icons/', 'src="icons/')
+             .replace('src="/vendor/', 'src="vendor/').replace('src="/icons/', 'src="icons/') \
+             .replace('href="/fonts/', 'href="fonts/')
     idx = idx.replace("<title>GPU 集群占用监控</title>",
                       "<title>GPU 集群占用监控 · 在线演示（数据为虚构示例）</title>")
     idx = idx.replace('<div class="wrap">', _BANNER_HTML + '\n  <div class="wrap">')
