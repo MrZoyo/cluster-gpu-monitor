@@ -105,7 +105,8 @@ need a non-zero `accounting_lookback_hours` on the source service, and then `his
 
 `idle_enabled` is off by default. Once on, only complete and fresh per-card observations advance
 the idle timer: every card of the job needs a sample newer than the one last counted for that card,
-so the same sample repeated is no new observation. By default the module is conservative: any non-zero compute utilization or memory
+so the same sample repeated is no new observation. A sample more than two snapshot intervals older than
+the snapshot is not used either, since idle time accrues by snapshot time. By default the module is conservative: any non-zero compute utilization or memory
 use on any card counts as use. With `idle_uses_memory = false` on a cluster, only compute
 utilization counts, and missing memory readings do not stop the timer. A job enters the never-used 30/60-minute branch only if its first valid
 observation (rounds that stayed unknown before it do not count) shows zero use and was sampled within

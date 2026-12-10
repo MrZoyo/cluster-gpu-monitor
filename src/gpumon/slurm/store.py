@@ -224,6 +224,8 @@ def _idle(snapshot, placements_now, cards, previous, prev_ts, settings, cluster)
         observed = None
         if all_jobs and len(mapped) == job.allocated_gpus and len(mapped) == len(job.assigned_cards) and all(
                 card is not None and card.sampled_at > max(job_floor, used.get(key, 0))
+                # Idle time accrues by snapshot time, so evidence older than the gap would overstate it.
+                and snapshot.collected_at - card.sampled_at <= 2 * interval
                 and job.started_at is not None and card.sampled_at >= job.started_at
                 and card.compute_pct is not None and (card.memory_used_mib is not None or not memory)
                 for key, card in mapped):
