@@ -29,6 +29,11 @@ TELEMETRY_OUTPUT_LIMIT = 128 * 1024
 MAX_NODES = 1024
 MAX_ROWS = {"nodes": MAX_NODES, "jobs": 5000, "partitions": 128, "accounting": 5000}
 MAX_CARDS_PER_NODE = 256
+# Node names expanded from the hostlists of one jobs section. A running job names its nodes twice
+# (`nodes` and `job_resources.nodes.list`), so this admits 32 jobs that each span MAX_NODES nodes,
+# or 5000 jobs on six nodes each. At 128-byte names that is about 8 MiB of names, the size of a
+# whole snapshot; anything beyond would be rejected as too large only after being built.
+MAX_JOB_NODE_NAMES = 64 * MAX_NODES
 PPU_SEPARATOR = "---PPU-UTIL---"
 # Both card commands keep timeout's direct child waiting when a device query ignores TERM.
 PPU_COMMAND = (
@@ -80,6 +85,17 @@ SLURM_COMMANDS = {
 
 class SourceError(ValueError):
     """Collection failed without exposing a command's raw output."""
+
+
+class SnapshotTooLarge(SourceError):
+    """The serialized snapshot would exceed MAX_SNAPSHOT_BYTES, or its job hostlists the expansion budget."""
+
+
+class NameBudget:
+    """Node names one jobs section may still expand."""
+
+    def __init__(self, total: int = MAX_JOB_NODE_NAMES):
+        self.left = total
 
 
 class ProbeNode(BaseModel):
@@ -204,7 +220,7 @@ def _index_range(value: str, limit: int) -> list[str]:
     return [str(index).zfill(len(start)) for index in range(first, last + 1)]
 
 
-def _hostlist(value: object) -> list[str]:
+def _hostlist(value: object, budget: NameBudget | None = None) -> list[str]:
     """Expand a bounded Slurm hostlist while retaining allocation order."""
     if value in (None, "", "(null)"):
         return []
@@ -224,11 +240,25 @@ def _hostlist(value: object) -> list[str]:
                 suffixes = [segment]
             if len(prefixes) * len(suffixes) + len(names) > MAX_NODES:
                 raise SourceError("Slurm hostlist exceeds bounds")
+            if budget is not None and len(prefixes) * len(suffixes) + len(names) > budget.left:
+                raise SnapshotTooLarge("Slurm job hostlists exceed the expansion budget")
             prefixes = [prefix + suffix for prefix in prefixes for suffix in suffixes]
         if any(_node_name(name) is None for name in prefixes):
             raise SourceError("invalid Slurm node name")
         names.extend(prefixes)
+    if budget is not None:
+        budget.left -= len(names)
     return names
+
+
+def _device_indices(value: str) -> list[str]:
+    """Expand a GRES device list such as `0-1,3`; past one node's worth it can only repeat an index."""
+    devices = []
+    for part in value.split(","):
+        devices.extend(_index_range(part, MAX_CARDS_PER_NODE))
+        if len(devices) > MAX_CARDS_PER_NODE:
+            raise SourceError("Slurm device list exceeds bounds")
+    return devices
 
 
 def _gres(value: object, names: tuple[str, ...]) -> list[tuple[str, int, str | None]] | None:
@@ -260,7 +290,7 @@ def _gres(value: object, names: tuple[str, ...]) -> list[tuple[str, int, str | N
         if not listed:
             return None
         try:
-            devices = [index for part in listed[2].split(",") for index in _index_range(part, MAX_CARDS_PER_NODE)]
+            devices = _device_indices(listed[2])
         except SourceError:
             return None
         if len(set(devices)) != len(devices):
@@ -385,11 +415,11 @@ def _job_id(record: dict) -> str:
 
 
 def _allocated_details(
-    record: dict, nodes: list[str], names: tuple[str, ...],
+    record: dict, nodes: list[str], names: tuple[str, ...], budget: NameBudget,
 ) -> tuple[int | None, dict[str, dict[str, list[int]]]]:
     # 26.05 emits one GRES detail string for each node in job_resources.nodes.list.
     resources = _object(_object(record.get("job_resources")).get("nodes"))
-    order = _hostlist(resources.get("list")) or nodes
+    order = _hostlist(resources.get("list"), budget) or nodes
     details = record.get("gres_detail")
     if not order or not isinstance(details, list) or len(order) != len(details):
         return None, {}
@@ -408,7 +438,7 @@ def _allocated_details(
             if not count or not index_list:
                 continue
             try:
-                parsed = [int(index) for item in index_list.split(",") for index in _index_range(item, MAX_CARDS_PER_NODE)]
+                parsed = [int(index) for index in _device_indices(index_list)]
             except SourceError:
                 continue
             if len(parsed) == len(set(parsed)) == count and max(parsed) < MAX_CARDS_PER_NODE:
@@ -455,6 +485,7 @@ def normalize_jobs(
 ) -> tuple[list[dict], dict[str, dict[str, dict[str, list[int]]]]]:
     jobs = []
     assignments = {}
+    budget = NameBudget()
     for record in records:
         states = _strings(record.get("job_state"))
         state = "+".join(states) or "UNKNOWN"
@@ -463,13 +494,13 @@ def normalize_jobs(
         job_id = _job_id(record)
         if job_id in assignments:
             raise SourceError("duplicate Slurm job identity")
-        nodes = _hostlist(record.get("nodes"))
+        nodes = _hostlist(record.get("nodes"), budget)
         requested = _tres(record.get("tres_req_str"))
         allocated = _tres(record.get("tres_alloc_str"))
         req_gpus = _requested_gpus(record, requested, config.gres_names)
         alloc_gpus = _tres_gpus(allocated, config.gres_names) if allocated else None
         pending = "PENDING" in states and "CONFIGURING" not in states
-        details_count, card_indices = _allocated_details(record, nodes, config.gres_names)
+        details_count, card_indices = _allocated_details(record, nodes, config.gres_names, budget)
         if not pending and details_count is not None and (details_count > 0 or alloc_gpus is None):
             alloc_gpus = details_count
         if not pending and not alloc_gpus and req_gpus != 0 and details_count is None:
@@ -705,10 +736,6 @@ def claim_cards(places: dict[str, list[tuple[str, int]]]) -> dict[str, list[dict
         job: [{"node": node, "index": index} for node, index in found if claimed[node, index] == 1]
         for job, found in places.items()
     }
-
-
-class SnapshotTooLarge(SourceError):
-    """The serialized snapshot would exceed MAX_SNAPSHOT_BYTES."""
 
 
 def build_snapshot(

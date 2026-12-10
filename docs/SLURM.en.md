@@ -166,7 +166,10 @@ The request is `POST /ingest/slurm/{cluster_id}` with a JSON body, optionally gz
 shared secret, of `"{timestamp}\n{cluster_id}\n{hex SHA-256 of the body exactly as sent}"`. The
 Monitor checks the signature before it decompresses or parses anything. It rejects a timestamp more
 than 120 seconds off, a `collected_at` not newer than the stored snapshot (409) or more than 150
-seconds ahead, and a body over 2 MiB on the wire or 8 MiB decompressed (413). Success is 204.
+seconds ahead, and a body over 2 MiB on the wire or 8 MiB decompressed (413). The hostlists of all
+jobs together may expand to at most 65,536 node names (64 × 1024: enough for 5000 jobs on six nodes
+each, or 32 jobs that each span 1024 nodes); beyond that the push is rejected with 413 before any
+snapshot is built, and the source service marks that round's jobs failed. Success is 204.
 
 Monitor-side settings (each cluster takes exactly one of `source_url`, `replay_file` and
 `inbox = true`):

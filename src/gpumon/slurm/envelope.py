@@ -15,7 +15,7 @@ from .config import ClusterSettings
 from .model import ClusterID, Snapshot, Time
 from .source import (
     MAX_CARDS_PER_NODE, MAX_NODES, MAX_ROWS, SLURM_COMMANDS, SLURM_OUTPUT_LIMIT, GresName, SourceConfig,
-    SourceError, _cards, _metric, build_snapshot, claim_cards, normalize_section, slurm_section, telemetry_state,
+    SnapshotTooLarge, SourceError, _cards, _metric, build_snapshot, claim_cards, normalize_section, slurm_section, telemetry_state,
     validate_rows,
 )
 
@@ -158,7 +158,8 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
     """Build the snapshot the source service would have built from the same raw outputs.
 
     Raises ValueError when the envelope belongs elsewhere, lies in the future, or lacks usable
-    node, job or partition records. SnapshotTooLarge (a ValueError) means the result is too big.
+    node, job or partition records. SnapshotTooLarge (a ValueError) means the result is too big, or
+    the job hostlists name more nodes than the expansion budget; the latter stops before any output.
     """
     if envelope.cluster_id != cluster.id:
         raise ValueError("unexpected Slurm cluster")
@@ -178,6 +179,8 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
                 errors=section.errors, warnings=section.warnings)
             normalized, found = normalize_section(field, records, config)
             rows[field] = validate_rows(field, normalized)
+        except SnapshotTooLarge:
+            raise
         except ValueError:
             raise ValueError(f"unusable Slurm {field} records") from None
         if field == "jobs":

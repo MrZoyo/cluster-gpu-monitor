@@ -246,6 +246,23 @@ def test_resulting_snapshot_size_is_bounded(monkeypatch):
         _normalize(_raw())
 
 
+def test_job_hostlists_beyond_the_budget_are_rejected_before_any_output(monkeypatch):
+    from gpumon.slurm import envelope as envelope_module
+    from gpumon.slurm.source import SnapshotTooLarge
+
+    built = []
+    monkeypatch.setattr(envelope_module, "build_snapshot", lambda *args, **kwargs: built.append("snapshot"))
+    original = envelope_module.validate_rows
+    monkeypatch.setattr(envelope_module, "validate_rows",
+                        lambda field, rows: built.append(field) or original(field, rows))
+    every_node = "n" * 100 + "[0001-1024]"
+    jobs = [_job(job_id, nodes=every_node, gres_detail=[],
+                 job_resources={"nodes": {"list": every_node, "count": 1024}, "cpus": 16}) for job_id in range(1, 5001)]
+    with pytest.raises(SnapshotTooLarge):
+        _normalize(_raw(jobs=jobs))
+    assert "jobs" not in built and "snapshot" not in built
+
+
 def test_failed_accounting_and_stale_core_rows_are_marked_failed():
     raw = _raw(accounting={"at": NOW - 60, "ok": False})
     raw["sections"]["nodes"].update(ok=False, at=NOW - 600)

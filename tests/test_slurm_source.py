@@ -152,6 +152,67 @@ def test_missing_custom_gres_record_stays_unknown_and_hostlist_is_bounded():
         normalize_partitions([{"name": "large", "nodes": {"configured": "node[00001-99999]"}}])
 
 
+def _counting_hostlist(monkeypatch):
+    expanded = [0]
+    original = source_module._hostlist
+
+    def counted(*args, **kwargs):
+        names = original(*args, **kwargs)
+        expanded[0] += len(names)
+        return names
+
+    monkeypatch.setattr(source_module, "_hostlist", counted)
+    return expanded
+
+
+def test_job_hostlists_share_one_expansion_budget(monkeypatch):
+    expanded = _counting_hostlist(monkeypatch)
+    every_node = "node[0001-1024]"
+    records = [_job(job_id, nodes=every_node, gres_detail=[],
+                    job_resources={"nodes": {"list": every_node, "count": 1024}, "cpus": 16})
+               for job_id in range(1, 5001)]
+    with pytest.raises(source_module.SnapshotTooLarge):
+        normalize_jobs(records, _config())
+    # Expansion stops at the budget instead of naming 5000 x 2 x 1024 nodes.
+    assert expanded[0] <= source_module.MAX_JOB_NODE_NAMES
+
+
+def test_a_realistic_queue_fits_the_expansion_budget():
+    # 1024 nodes, 5000 jobs: mostly one node each, a few spanning many nodes, the rest pending.
+    records = []
+    for job_id in range(1, 5001):
+        if job_id <= 20:
+            nodes = "node[0001-1024]" if job_id <= 4 else f"node[{job_id * 40:04d}-{job_id * 40 + 31:04d}]"
+        elif job_id <= 4000:
+            nodes = f"node{job_id % 1024 + 1:04d}"
+        else:
+            records.append(_job(job_id, job_state=["PENDING"], nodes="", tres_alloc_str="", job_resources={},
+                                gres_detail=[]))
+            continue
+        records.append(_job(job_id, nodes=nodes, gres_detail=[],
+                            job_resources={"nodes": {"list": nodes, "count": 1}, "cpus": 16}))
+    jobs, _ = normalize_jobs(records, _config())
+    assert len(jobs) == 5000 and len(jobs[0]["nodes"]) == 1024
+
+
+def test_device_lists_stop_expanding_past_one_node_of_cards(monkeypatch):
+    expanded = [0]
+    original = source_module._index_range
+
+    def counted(value, limit):
+        indices = original(value, limit)
+        expanded[0] += len(indices)
+        return indices
+
+    monkeypatch.setattr(source_module, "_index_range", counted)
+    repeated = ",".join(["0-255"] * 2000)
+    jobs, locations = normalize_jobs([_job(gres_detail=[f"ppu(IDX:{repeated})"], tres_alloc_str="cpu=16")], _config())
+    assert jobs[0]["allocated_gpus"] is None and locations == {"41": {}}
+    jobs, locations = normalize_jobs([_job(gres_detail=[f"ppu:2(IDX:{repeated})"])], _config())
+    assert locations == {"41": {}}
+    assert expanded[0] <= 4 * 256
+
+
 def test_optional_request_fields_keep_cpu_only_and_unknown_distinct():
     job = _job(tres_req_str=None, tres_alloc_str="", job_state=["PENDING"], nodes="", gres_detail=[],
                tres_per_job="", tres_per_node="", tres_per_socket="", tres_per_task="")

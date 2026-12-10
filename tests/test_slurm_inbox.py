@@ -15,6 +15,7 @@ from gpumon.slurm.collector import Inbox, main
 from gpumon.slurm.config import ClusterSettings, SlurmSettings
 from gpumon.slurm.store import SlurmStore
 from test_slurm_envelope import CLUSTER, SHARED_KEY, _assigned, _cards, _inbox_cluster, _raw, _telemetry
+from test_slurm_source import _job
 from test_slurm_monitor import example_snapshot
 
 
@@ -141,6 +142,17 @@ def test_receiver_bounds_wire_and_decompressed_size(inbox, monkeypatch):
     connection.close()
     monkeypatch.setattr(source_module, "MAX_SNAPSHOT_BYTES", 256)
     assert _post(port, json.dumps(_live()).encode())[0] == 413
+    assert store.latest(CLUSTER)[0] is None
+
+
+def test_receiver_rejects_job_hostlists_beyond_the_expansion_budget(inbox):
+    _, store, port = inbox
+    every_node = "n" * 100 + "[0001-1024]"
+    jobs = [_job(job_id, nodes=every_node, gres_detail=[],
+                 job_resources={"nodes": {"list": every_node, "count": 1024}, "cpus": 16}) for job_id in range(1, 5001)]
+    body = json.dumps(_live(jobs=jobs)).encode()
+    assert len(gzip.compress(body)) < collector.MAX_WIRE_BYTES
+    assert _post(port, body)[0] == 413
     assert store.latest(CLUSTER)[0] is None
 
 
