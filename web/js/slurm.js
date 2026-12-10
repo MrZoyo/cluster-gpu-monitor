@@ -498,9 +498,15 @@ window.SlurmUI = (() => {
   }
 
   // 宽屏左右并排时，作业栏常比热力图高；往下翻作业时热力图要留在屏幕里，悬停作业才看得到它占的卡。
-  // 所以热力图吸附在顶栏下方。只有热力图面板本身在"视口高度 − 顶栏高度"里放得下时才吸附，放不下就照常滚动，
-  // 不会出现热力图被截掉一截的状态；热力图不比作业栏矮、或作业栏一屏放得下时也不吸附（两栏保持等高）。
-  // 吸附时分配趋势整宽排在下面（和节点少的集群一样），热力图能一直跟到作业栏底部。
+  // 所以只要热力图比作业栏矮、作业栏一屏又放不下，热力图就吸附（不再拉成和作业栏等高，免得左边留一大块空纸页）：
+  // - 放得下（底部那段空白内边距可以不算）：顶边贴在顶栏下方，留 PIN_GAP；放不下的只是底部空白。
+  // - 放不下（比窗口还高）：照常往上滚，直到底边到了视口底部（留 PIN_GAP），再停在那里一直跟到作业栏底部。
+  //   这样比窗口还高的热力图也一直留在作业旁边，往下翻时左边不会只剩一个空框。
+  //   但停住时顶栏不能把标题栏（标题和图例）切成半截：如果按底边停会露出半个标题栏，就再往上提，
+  //   让标题栏整个藏到顶栏后面、第一行节点离顶栏 PIN_GAP；这时视口底部会空出一点页面底色。
+  //   切口落在节点行中间时看得出是故意的，不再处理。
+  // 热力图不比作业栏矮、或作业栏一屏放得下时不吸附（两栏保持等高）；窄屏上下排时也不吸附。
+  // 分配趋势在宽屏上总是整宽排在两栏下面，吸附与否都不变；热力图只在两栏这一行里移动，不会压到它。
   // 窗口缩放、后台刷新、数据变化后重新判断。结果写在 stage 的 class 和 --slurm-pin-top 上，并记进 ui.pin。
   const PIN_WIDE = "(min-width: 1180px)";
   const PIN_GAP = 12;  // 吸附时与顶栏之间留的空
@@ -509,6 +515,13 @@ window.SlurmUI = (() => {
     const bar = document.querySelector(".topbar");
     if (!bar || !["sticky", "fixed"].includes(getComputedStyle(bar).position)) return PIN_GAP;
     return Math.ceil(bar.getBoundingClientRect().bottom) + PIN_GAP;
+  }
+  // 热力图顶边到标题栏（标题和图例）之后第一样东西的距离；没有标题栏时为 0
+  function headDepth(map) {
+    const head = map.querySelector(":scope > .pai-panel-head");
+    if (!head) return 0;
+    const next = head.nextElementSibling;
+    return (next ? next.getBoundingClientRect().top : head.getBoundingClientRect().bottom) - map.getBoundingClientRect().top;
   }
   // now：立刻判断一次（首次画在页面上时用，第一帧就是对的版面）
   function pinMap(stage, ui, now) {
@@ -519,14 +532,18 @@ window.SlurmUI = (() => {
       if (!stage.isConnected) return;
       const map = stage.querySelector(":scope > .slurm-pair > .slurm-map");
       const board = stage.querySelector(":scope > .slurm-pair > .slurm-board");
-      const top = pinTop();
+      let top = pinTop();
       let on = false;
       if (map && board && matchMedia(PIN_WIDE).matches) {
         // 量两栏不拉伸时的自然高度：同一帧里加上再去掉，不会画出来
         stage.classList.add("slurm-measure");
         // 作业栏本身一屏放得下时不吸附：上下一起看得全，两栏保持等高
         const room = innerHeight - top;
-        on = map.offsetHeight <= room && map.offsetHeight < board.offsetHeight - 1 && board.offsetHeight > room;
+        on = map.offsetHeight < board.offsetHeight - 1 && board.offsetHeight > room;
+        // 放得下（不算底部空白内边距）时贴顶栏下方；放不下时底边贴视口底部，但至少把标题栏整个提到顶栏后面
+        const height = map.offsetHeight, style = getComputedStyle(map);
+        const pad = parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth);
+        if (on && height - pad > room) top = Math.min(innerHeight - height - PIN_GAP, Math.floor(top - headDepth(map)));
         stage.classList.remove("slurm-measure");
       }
       ui.pin = { on, top };
@@ -1568,7 +1585,7 @@ window.SlurmUI = (() => {
       else {
         root.appendChild(kpis(raw.summary || {}));
         // 热力图和作业面板放在一起：指到一个作业或一张卡，两边同时标出来。
-        // 宽屏上两者左右并排；分配趋势也放进这一组：节点多（作业也多）时排在热力图下方，否则整宽排在下面。
+        // 宽屏上两者左右并排；分配趋势也放进这一组，宽屏上总是整宽排在两栏下面（节点多少、吸附与否都一样）。
         // 两者包在 .slurm-pair 里：吸附时它自成一行，热力图只在这一行里上下移动，不会压到下面的趋势图。
         const drawn = {};
         const map = heatmap(cluster, raw, drawn);

@@ -174,7 +174,7 @@ body[data-theme="light"] .slurm-stage { --slurm-idle: #d98200; --slurm-hollow: c
   background: var(--slurm-fill, var(--slurm-tone, var(--muted)));
 }
 body[data-theme="light"] .slurm-meter-bar { --slurm-track: color-mix(in srgb, var(--muted) 42%, transparent); }
-/* ── 热力图与作业面板：宽屏（≥1180px）左右并排、两张纸页等高顶对齐，窄屏上下排 ──
+/* ── 热力图与作业面板：宽屏（≥1180px）左右并排、两张纸页等高顶对齐，分配趋势总是整宽排在两栏下面；窄屏上下排 ──
    热力图和作业面板包在 .slurm-pair 里；平时它不成盒（display: contents），两者直接按 stage 的网格排。 */
 .slurm-stage { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; align-items: stretch; margin-bottom: 24px; }
 .slurm-stage .panel { margin-bottom: 0; }
@@ -184,13 +184,13 @@ body[data-theme="light"] .slurm-meter-bar { --slurm-track: color-mix(in srgb, va
   .slurm-stage .slurm-map { grid-area: map; }
   .slurm-stage .slurm-board { grid-area: board; }
   .slurm-stage > .slurm-trend { grid-area: trend; }
-  /* 节点多时作业也多：作业面板分得宽一些、占满两行，分配趋势挪到热力图下方；热力图和趋势各自贴合内容 */
-  .slurm-stage.compact { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); grid-template-areas: "map board" "trend board"; grid-template-rows: auto 1fr; }
-  .slurm-stage.compact > .slurm-trend { align-self: start; }
-  /* 作业栏比热力图高、热力图又放得进一屏时，热力图吸附在顶栏下方（slurm.js pinMap 判断并写 --slurm-pin-top）。
-     这时 .slurm-pair 自成一行（列沿用 stage 的子网格），热力图只在这一行里移动，能一直跟到作业栏底部；
-     分配趋势整宽排在下面，和节点少的集群一样 */
-  .slurm-stage.pinned, .slurm-stage.compact.pinned { grid-template-areas: "pair pair" "trend trend"; grid-template-rows: none; }
+  /* 节点多时作业也多：作业面板分得宽一些 */
+  .slurm-stage.compact { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); }
+  /* 作业栏比热力图高、作业栏一屏又放不下时，热力图吸附（slurm.js pinMap 判断并写 --slurm-pin-top），保持自身高度，不拉伸：
+     放得进一屏（底部空白内边距可以不算）就贴在顶栏下方；比窗口还高就先照常滚，底边到了视口底部再停住（--slurm-pin-top 为负），
+     这样它一直留在作业旁边，不会留下一个空框；停住时标题栏不会被顶栏切成半截（要么整个看得见，要么整个藏在顶栏后面）。
+     这时 .slurm-pair 自成一行（列沿用 stage 的子网格），热力图只在这一行里移动，能一直跟到作业栏底部，不会压到下面的趋势图 */
+  .slurm-stage.pinned { grid-template-areas: "pair pair" "trend trend"; }
   .slurm-stage.pinned > .slurm-pair { grid-area: pair; display: grid; grid-template-columns: subgrid; grid-template-areas: "map board"; min-width: 0; }
   .slurm-stage.pinned .slurm-map { position: sticky; top: var(--slurm-pin-top, 0px); align-self: start; }
   /* 判断时量两栏的自然高度用：同一帧里加上又去掉 */
@@ -370,8 +370,6 @@ body[data-theme="light"] .slurm-meter-bar { --slurm-track: color-mix(in srgb, va
   .slurm-home-strip .home-strip-g { grid-template-columns: repeat(8, 11px); grid-auto-rows: 11px; }
   .slurm-home-strip .home-strip i { width: 11px; height: 11px; }
 }
-/* 整宽的分配趋势：一条读数线不需要太高 */
-.slurm-trend .slurm-plot { height: 196px; }
 .slurm-map .pai-panel-head { row-gap: 8px; }
 
 /* ── 作业块、排队卡、热力图的细节 ─────────────────────────────────── */

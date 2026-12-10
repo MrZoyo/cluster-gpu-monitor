@@ -418,16 +418,51 @@ const web = path.resolve(__dirname, '../web');
         }
       }
 
-      // Wide screens: while the job column is longer than the heatmap, the heatmap stays pinned under the top while scrolling,
-      // so a hovered job and its cards are on screen together. Only when the heatmap itself fits the viewport; never in the stacked layout.
+      // Wide screens: while the job column is longer than the heatmap (and does not fit the window), the heatmap is pinned while scrolling,
+      // so a hovered job and its cards are on screen together. A heatmap that fits the window sits under the top; a taller one scrolls
+      // until its bottom reaches the window bottom and holds there. It keeps its own height either way. Never in the stacked layout.
       if (width >= 1180) {
+        const PIN_GAP = 12;  // slurm.js; this page has no top bar, so "under the top" is PIN_GAP
         const pinned = () => page.locator('.slurm-stage').evaluate(stage => stage.classList.contains('pinned'));
+        const geometry = () => page.evaluate(() => {
+          const stage = document.querySelector('#view .slurm-stage');
+          const map = document.querySelector('#view .slurm-map'), head = map.querySelector(':scope > .pai-panel-head');
+          return { top: parseFloat(stage.style.getPropertyValue('--slurm-pin-top')), inner: innerHeight, scroll: scrollY,
+            map: map.getBoundingClientRect().toJSON(), board: document.getElementById('slurmJobs').getBoundingClientRect().toJSON(),
+            head: head.getBoundingClientRect().bottom, row: head.nextElementSibling.getBoundingClientRect().top };
+        });
+        // Scrolls so the job column's bottom meets the window bottom (or stops `before` px short of that).
+        const toBoardEnd = (before = 0) => page.evaluate(before => scrollBy({ top: document.getElementById('slurmJobs').getBoundingClientRect().bottom - innerHeight - before, behavior: 'instant' }), before);
+        // Past the job column the heatmap leaves with it and never slides over the trend below.
+        const pastEnd = async () => {
+          for (const step of [200, 400, 800]) {
+            const past = await page.evaluate(step => {
+              scrollBy({ top: step, behavior: 'instant' });
+              const map = document.querySelector('.slurm-map').getBoundingClientRect(), board = document.getElementById('slurmJobs').getBoundingClientRect();
+              const trend = document.querySelector('.slurm-trend')?.getBoundingClientRect();
+              return { map: map.bottom, board: board.bottom, trend: trend?.top ?? Infinity };
+            }, step);
+            assert(past.map <= past.board + 0.5 && past.map <= past.trend, JSON.stringify(past));
+          }
+        };
+        // The allocation trend always runs full width below both columns, compact or not, pinned or not, whatever the window height.
+        const trendBelow = async state => {
+          await page.waitForSelector('#view .slurm-stage > .slurm-trend', { state: 'attached' });
+          const box = await page.locator('#view .slurm-stage').evaluate(stage => {
+            const rect = node => node.getBoundingClientRect().toJSON();
+            return { compact: stage.classList.contains('compact'), stage: rect(stage), map: rect(stage.querySelector('.slurm-map')),
+              board: rect(stage.querySelector('.slurm-board')), trend: rect(stage.querySelector(':scope > .slurm-trend')) };
+          });
+          assert(box.compact && box.trend.top >= Math.max(box.map.bottom, box.board.bottom) - 0.5
+            && Math.abs(box.trend.left - box.stage.left) < 1 && Math.abs(box.trend.right - box.stage.right) < 1, `trend below, ${state}: ${JSON.stringify(box)}`);
+        };
         // This fixture's heatmap is about 1,280px tall (long group names), so the window is made tall enough to hold it.
         const tall = 1400;
         await page.setViewportSize({ width, height: tall });
         await page.evaluate(() => window.draw('overview'));
         await settle();
         assert.equal(await pinned(), false, 'a heatmap taller than the job column is not pinned');
+        await trendBelow('not pinned, tall window');
         await page.evaluate(() => {
           window.few = window.sample.jobs;
           const extra = window.sample.nodes.slice(8, 64).map((node, n) => ({ id: `job-x${n}`, name: `Extra job ${n}`, state: 'RUNNING', user: `user${n}`,
@@ -440,7 +475,8 @@ const web = path.resolve(__dirname, '../web');
         await settle();
         assert.equal(await pinned(), true);
         assert.equal(await page.locator('.slurm-map').evaluate(map => getComputedStyle(map).position), 'sticky');
-        // The trend moves below both columns so the heatmap can follow the job column to its end.
+        await trendBelow('pinned');
+        // With the trend below both columns, the heatmap can follow the job column to its end.
         const [mapBox, boardBox] = await page.locator('.slurm-pair > .slurm-map, .slurm-pair > .slurm-board').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
         assert(mapBox < boardBox);
         const last = page.locator('#slurmJobs .slurm-lane[data-refresh-key="running"] .slurm-job').last();
@@ -460,24 +496,58 @@ const web = path.resolve(__dirname, '../web');
           return { scroll: scrollY, board: board.getBoundingClientRect().bottom, top: map.top, bottom: map.bottom };
         });
         assert(end.scroll > 200 && Math.abs(end.board - tall) < 2 && end.top >= 0 && end.bottom <= tall, JSON.stringify(end));
-        // Past the job column the heatmap leaves with it and never slides over the trend below.
-        for (const step of [200, 400, 800]) {
-          const past = await page.evaluate(step => {
-            scrollBy({ top: step, behavior: 'instant' });
-            const map = document.querySelector('.slurm-map').getBoundingClientRect(), board = document.getElementById('slurmJobs').getBoundingClientRect();
-            const trend = document.querySelector('.slurm-trend')?.getBoundingClientRect();
-            return { map: map.bottom, board: board.bottom, trend: trend?.top ?? Infinity };
-          }, step);
-          assert(past.map <= past.board + 0.5 && past.map <= past.trend, JSON.stringify(past));
-        }
+        await pastEnd();
         await page.evaluate(() => scrollTo({ top: 0, behavior: 'instant' }));
-        // A background refresh keeps it pinned; a low window or the stacked layout does not pin.
+        // A background refresh keeps it pinned; the stacked layout does not pin.
         await page.evaluate(() => window.draw('overview', null, true));
         await settle();
         assert.equal(await pinned(), true);
+        const natural = (await geometry()).map.height;
+        assert.equal((await geometry()).top, PIN_GAP, 'a heatmap that fits sits under the top');
+        // A window lower than the heatmap still pins it, at its own height (no empty stretched panel):
+        // it starts in its natural place, scrolls until its bottom reaches the window bottom, and holds there to the end of the job column.
         await page.setViewportSize({ width, height: 700 });
         await settle();
-        assert.equal(await pinned(), false, 'a heatmap taller than the viewport scrolls normally');
+        assert.equal(await pinned(), true, 'a heatmap taller than the window is pinned by its bottom');
+        await trendBelow('pinned, low window');
+        let low = await geometry();
+        assert(Math.abs(low.map.top - low.board.top) < 1 && Math.abs(low.map.height - natural) < 1 && low.map.height < low.board.height - 1, JSON.stringify(low));
+        assert(Math.abs(low.top - (700 - natural - PIN_GAP)) < 1, JSON.stringify(low));
+        await toBoardEnd();
+        low = await geometry();
+        assert(Math.abs(low.board.bottom - 700) < 2 && low.map.bottom <= 700 && Math.abs(low.map.bottom - (700 - PIN_GAP)) < 2
+          && low.map.bottom <= low.board.bottom + 0.5, JSON.stringify(low));
+        await pastEnd();
+        await page.evaluate(() => scrollTo({ top: 0, behavior: 'instant' }));
+        // Around the height where the heatmap fits. Its empty bottom padding may fall off screen, so up to that it still sits under the top.
+        // A bit taller, holding it by its bottom would show half of its head (title and legend): it is pulled up until the head is hidden
+        // and the first row is PIN_GAP under the top. Much taller, it is held by its bottom. The panel height never changes.
+        const { pad, body } = await page.locator('#view .slurm-map').evaluate(map => {
+          const style = getComputedStyle(map), top = map.getBoundingClientRect().top;
+          return { pad: parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth),
+            body: map.querySelector(':scope > .pai-panel-head').nextElementSibling.getBoundingClientRect().top - top };
+        });
+        const h = Math.round(natural);
+        assert(pad > 4 && body > pad + 30, JSON.stringify({ pad, body }));
+        const bands = [[h + 60, PIN_GAP], [h + PIN_GAP - Math.floor(pad / 2), PIN_GAP], [h + PIN_GAP - pad - 10, Math.floor(PIN_GAP - body)],
+          [h - 200, h - 200 - natural - PIN_GAP]];
+        const fit = [];
+        for (const [height, top] of bands) {
+          await page.setViewportSize({ width, height });
+          await settle();
+          assert.equal(await pinned(), true, `pinned at ${height}px high`);
+          const at = await geometry();
+          assert(Math.abs(at.top - top) < 1, `offset at ${height}px high: ${JSON.stringify({ at, top, pad, body })}`);
+          // While held (a little before the end of the job column, which may push it up by the bottom gap), the head is either
+          // whole on screen or hidden; unless it is held by its bottom, the first row is on screen.
+          await toBoardEnd(30);
+          const held = await geometry();
+          assert(Math.abs(held.map.top - top) < 1 && (held.head <= 0 || held.map.top >= 0) && (height === h - 200 || held.row >= 0),
+            `held at ${height}px high: ${JSON.stringify(held)}`);
+          await page.evaluate(() => scrollTo({ top: 0, behavior: 'instant' }));
+          fit.push(at.map.height);
+        }
+        assert(fit.every(height => Math.abs(height - fit[0]) < 0.5), JSON.stringify(fit));
         await page.setViewportSize({ width: 1100, height: tall });
         await settle();
         assert.equal(await pinned(), false, 'no pinning in the stacked layout');
