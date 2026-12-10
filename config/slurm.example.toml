@@ -6,6 +6,9 @@ request_timeout_s = 8
 stale_after_s = 480
 retention_hours = 24
 ranking_timezone = "Asia/Shanghai"
+# Only used when a cluster sets inbox = true. Loopback only; route POST /ingest/slurm/* here from a reverse proxy.
+inbox_host = "127.0.0.1"
+inbox_port = 9897
 
 [[clusters]]
 id = "slurm-example"
@@ -15,6 +18,11 @@ name = "Slurm"
 source_url = "https://slurm-source.example.invalid/v1/snapshot"
 token_env = "GPUMON_SLURM_SOURCE_TOKEN"
 # For local replay, replace source_url and token_env with replay_file = "data/slurm-sample.json".
+# For push mode, replace them with inbox = true and secret_env = "GPUMON_SLURM_PUSH_SECRET"; the
+# collector then normalizes raw envelopes itself with gres_names = ["gpu", "ppu"],
+# group_feature_prefix = "" and jobs_complete = false (the defaults shown).
+# card_memory = false hides card memory for telemetry that has none;
+# idle_uses_memory = false judges idle cards by compute utilization alone.
 history_enabled = false
 ranking_enabled = false
 idle_enabled = false

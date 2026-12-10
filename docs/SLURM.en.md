@@ -30,6 +30,10 @@ Web reads Monitor's local database, which serves page refreshes and concurrent u
 Each cluster runs one source process, and it only reads data. Compute nodes run no resident
 program; the source service reads card metrics over SSH.
 
+When the cluster cannot run the source service and the Monitor cannot reach into the cluster, use
+[push mode](#push-mode): a cluster host pushes raw output to the Monitor on a timer, and the
+Monitor parses it into the same `slurm.db`.
+
 | Data | Source and semantics |
 | --- | --- |
 | Nodes and allocation | `scontrol` JSON, covering accelerators, CPUs and memory (`real_memory`, `alloc_memory`). Capacity is deduplicated by execution node. Allocated and unallocated cards are shown separately from node states such as DRAIN and DOWN. |
@@ -100,11 +104,17 @@ need a non-zero `accounting_lookback_hours` on the source service, and then `his
 `timezone`, the configured `ranking_timezone`, which the page uses for weeks and days.
 
 `idle_enabled` is off by default. Once on, only complete and fresh per-card observations advance
-the idle timer. For now the module is conservative: any non-zero compute utilization or memory use
-on any card counts as use. A job enters the never-used 30/60-minute branch only if its first valid
+the idle timer. By default the module is conservative: any non-zero compute utilization or memory
+use on any card counts as use. With `idle_uses_memory = false` on a cluster, only compute
+utilization counts, and missing memory readings do not stop the timer. A job enters the never-used 30/60-minute branch only if its first valid
 zero-use sample arrives within two poll intervals of the job start. A job that has been observed
 in use enters the 60/120-minute branch. A missing sample or an attribution conflict interrupts the
 continuous count. Both levels are shown on the page only.
+
+For a cluster whose card telemetry has no memory figures, set `card_memory = false`. The page then
+leaves card memory out of tooltips, per-card tables, charts and legends, and in push mode missing
+memory no longer marks the telemetry partial. Such a cluster usually also needs
+`idle_uses_memory = false`; otherwise the idle state stays unknown.
 
 ### Cluster doc links
 
@@ -125,3 +135,66 @@ with `./` or `/`. Values starting with `//`, other schemes such as `http:` or `j
 values with whitespace, control characters or backslashes fail when the configuration loads. The
 overview API sends the links as `docs`. It reads the current configuration on every request, so a
 change needs no new collection.
+
+## Push mode
+
+Some clusters only allow dependency-free standard-library scripts on an old system Python, and
+nothing outside may connect in. Then a cluster host pushes on a timer and the Monitor-side
+collector receives:
+
+- The cluster host runs the single-file script in [contrib/slurm-push](../contrib/slurm-push/README.md)
+  (Python 3.6 or later). It runs the same `scontrol` and `squeue` queries as the source service and
+  an optional `sacct`, and keeps only the fields the parser reads. Command lines, working
+  directories, scripts, environment and output paths never leave the cluster. Per-card readings
+  the site already has can go along as a digest.
+- The Monitor-side collector listens on loopback, verifies the signature, builds a version 1
+  snapshot with the source service's own parsing functions and writes it to `slurm.db`. The Web
+  process takes no part and gains no write path.
+
+The payload is a JSON envelope (`kind = "gpumon-slurm-raw"`, `version = 1`) with `cluster_id`,
+`collected_at`, `sections` holding `nodes`, `partitions` and `jobs` (each with `at`, `ok`, the
+data parser, the cluster name, warnings, an error count and the kept raw records) and an optional
+`accounting` (`sacct --parsable2` text), plus an optional `telemetry` digest. A section with
+`ok = false` counts as a failed source; if it still carries the last good records the sender kept,
+they are used. Without node, job and partition records the whole push is rejected and the previous
+snapshot stays. In the digest, `index` is the Slurm device index of the
+GRES named in `telemetry.gres`, so a job's `gres_detail` indices name its cards directly and no
+UUID mapping is needed. A card claimed by two jobs is attributed to neither.
+
+The request is `POST /ingest/slurm/{cluster_id}` with a JSON body, optionally gzip-compressed.
+`X-Gpumon-Timestamp` carries Unix seconds and `X-Gpumon-Signature` the hex HMAC-SHA256, under the
+shared secret, of `"{timestamp}\n{cluster_id}\n{hex SHA-256 of the body exactly as sent}"`. The
+Monitor checks the signature before it decompresses or parses anything. It rejects a timestamp more
+than 120 seconds off, a `collected_at` not newer than the stored snapshot (409) or more than 150
+seconds ahead, and a body over 2 MiB on the wire or 8 MiB decompressed (413). Success is 204.
+
+Monitor-side settings (each cluster takes exactly one of `source_url`, `replay_file` and
+`inbox = true`):
+
+```toml
+inbox_host = "127.0.0.1"   # loopback addresses only
+inbox_port = 9897
+
+[[clusters]]
+id = "example-slurm"
+name = "Slurm"
+inbox = true
+secret_env = "GPUMON_SLURM_PUSH_SECRET"   # variable holding the shared secret, at least 32 bytes
+gres_names = ["gpu", "ppu"]
+group_feature_prefix = ""
+jobs_complete = false
+card_memory = true
+idle_uses_memory = true
+```
+
+`gres_names`, `group_feature_prefix` and `jobs_complete` mean what they mean in the source service
+configuration and apply only to push clusters. With a push cluster configured, the long-running
+collector starts listening by itself. `--once` pulls only `source_url` and `replay_file`
+clusters and exits with an error when there are none. A push cluster without an accepted push for
+`stale_after_s` is marked failed. Set `poll_interval_s` to the push interval (300 seconds is
+fine): the idle timer treats a gap longer than two intervals as a break, and `stale_after_s` must
+be at least twice `poll_interval_s`.
+
+Do not expose the port directly. On the existing reverse proxy, forward only
+`POST /ingest/slurm/*` to the loopback port, cap the request body at 2 MiB, and forward no other
+path or method.

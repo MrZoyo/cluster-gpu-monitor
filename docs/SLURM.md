@@ -14,6 +14,8 @@ Slurm 模块默认关闭。启用后，每个页面读取一个集群的快照�
 
 每个集群运行一个采集服务进程，它只读取数据。计算节点不部署常驻程序，逐卡指标由采集服务通过 SSH 读取。
 
+集群里跑不了采集服务、Monitor 也连不进集群时，改用[推送模式](#推送模式)：集群主机定时把原始输出推给 Monitor，解析在 Monitor 侧完成，写进同一个 `slurm.db`。
+
 | 数据 | 来源和口径 |
 | --- | --- |
 | 节点与分配 | `scontrol` JSON，含加速卡、CPU 和内存（`real_memory`、`alloc_memory`）。容量按执行节点去重。已分配、未分配与 DRAIN、DOWN 等节点状态各自展示。 |
@@ -52,7 +54,9 @@ uv run gpumon web --host 127.0.0.1 --port 8848
 
 Monitor 路径包括 `/api/slurm/status`、`/api/slurm/{id}/overview` 和 `/api/slurm/{id}/series`。在现有受保护的站点中访问这些路径。`history` 和 `ranking` 需要在控制侧配置非零 `accounting_lookback_hours`，再分别打开 Monitor 的 `history_enabled`、`ranking_enabled`。两者的响应都带 `timezone`，即 `ranking_timezone`，页面用它划分周和天。
 
-`idle_enabled` 默认关闭。开启后，只有完整且新鲜的逐卡观测能推进闲置计时。当前保守地将任一卡的非零计算利用率或显存用量视为使用。首个有效零用量样本须在作业启动后两个轮询周期以内才进入从未使用的 30/60 分钟分支。已经观测到使用的作业进入 60/120 分钟分支。缺测或归属冲突中断连续计时。两档状态仅供网页查看。
+`idle_enabled` 默认关闭。开启后，只有完整且新鲜的逐卡观测能推进闲置计时。默认保守地将任一卡的非零计算利用率或显存用量视为使用；集群设 `idle_uses_memory = false` 后只看计算利用率，显存读数缺失也不影响计时。首个有效零用量样本须在作业启动后两个轮询周期以内才进入从未使用的 30/60 分钟分支。已经观测到使用的作业进入 60/120 分钟分支。缺测或归属冲突中断连续计时。两档状态仅供网页查看。
+
+设备指标里没有显存的集群，设 `card_memory = false`：页面上的悬停提示、逐卡表格、曲线和图例都不显示显存，推送模式下显存为空也不算指标缺失。这类集群通常还要设 `idle_uses_memory = false`，否则闲置计时一直是未知。
 
 ### 集群文档链接
 
@@ -65,3 +69,36 @@ accounting = ""   # 空字符串表示不显示这一条
 ```
 
 没写的键保持默认。要整体不显示，在集群里写 `docs = false`，不要再写 `[clusters.docs]`。地址只接受 `https://` 开头，或以 `./`、`/` 开头的站内路径；`//`、`http:`、`javascript:`、空白、控制字符和反斜杠在加载配置时就会报错。链接由 overview 接口的 `docs` 字段下发，每次请求读取当前配置，改了配置不用重新采集。
+
+## 推送模式
+
+有的集群只允许在旧版系统 Python 上运行无依赖的标准库脚本，外部也不能连进集群。这时由集群主机定时推送，Monitor 侧的采集进程接收：
+
+- 集群主机运行 [contrib/slurm-push](../contrib/slurm-push/README.md) 里的单文件脚本（Python 3.6 起可用）。它执行与采集服务相同的 `scontrol`、`squeue` 查询和可选的 `sacct`，只保留解析需要的字段，命令行、工作目录、脚本、环境变量和输出路径都不出集群。站点已有的逐卡数据可以整理成一份摘要随同发送。
+- Monitor 侧采集进程在回环地址上监听，校验签名后用采集服务的同一套解析函数生成版本 1 快照，再写入 `slurm.db`。Web 进程不参与接收，也不多出写接口。
+
+推送内容是一个 JSON 信封（`kind = "gpumon-slurm-raw"`，`version = 1`），含 `cluster_id`、`collected_at`，`sections` 下是 `nodes`、`partitions`、`jobs`（各带 `at`、`ok`、data parser、集群名、警告、错误数和保留下来的原始记录）以及可选的 `accounting`（`sacct --parsable2` 原文），另有可选的 `telemetry`。`ok` 为 false 的部分记为采集失败，若还带着发送端保留的上次记录，记录照用；节点、作业、分区三部分缺任何一个，整次推送都被拒绝，已有快照保留。逐卡摘要里的 `index` 就是 `telemetry.gres` 这一 GRES 的 Slurm 设备序号，作业的 `gres_detail` 序号直接对应到卡，不需要 UUID 映射表；同一张卡被两个作业认领时，两边都不归属。
+
+请求是 `POST /ingest/slurm/{cluster_id}`，正文为 JSON，可用 gzip 压缩。请求头 `X-Gpumon-Timestamp` 是 Unix 秒，`X-Gpumon-Signature` 是 HMAC-SHA256（共享密钥，`"{timestamp}\n{cluster_id}\n{正文按发送原样计算的 SHA-256 十六进制}"`）的十六进制值。Monitor 先验签再解压和解析；时间戳与本机相差超过 120 秒、`collected_at` 不比已存快照新（409）、超过 150 秒的未来时间、线上正文超过 2 MiB 或解压后超过 8 MiB（413）都会被拒绝。成功返回 204。
+
+Monitor 侧配置（每个集群三选一：`source_url`、`replay_file`、`inbox = true`）：
+
+```toml
+inbox_host = "127.0.0.1"   # 只接受回环地址
+inbox_port = 9897
+
+[[clusters]]
+id = "example-slurm"
+name = "Slurm"
+inbox = true
+secret_env = "GPUMON_SLURM_PUSH_SECRET"   # 存放共享密钥的环境变量，至少 32 字节
+gres_names = ["gpu", "ppu"]
+group_feature_prefix = ""
+jobs_complete = false
+card_memory = true
+idle_uses_memory = true
+```
+
+`gres_names`、`group_feature_prefix`、`jobs_complete` 的含义与采集服务配置相同，只对推送集群生效。有推送集群时，常驻采集进程自动开始监听；`--once` 只拉取 `source_url` 和 `replay_file` 集群，只有推送集群时直接报错退出。某个推送集群超过 `stale_after_s` 没有成功推送，采集进程把它标为失败。`poll_interval_s` 要设成推送间隔（300 秒也可以）：闲置计时把超过两个间隔的空档当作中断，`stale_after_s` 也至少是它的两倍。
+
+接收端口不要直接暴露。在已有的反向代理上只把 `POST /ingest/slurm/*` 转发到这个回环端口，并把请求体上限设为 2 MiB，其余路径和方法一律不转发。
