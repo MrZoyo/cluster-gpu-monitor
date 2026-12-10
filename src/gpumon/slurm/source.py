@@ -633,27 +633,100 @@ def _command_env() -> dict[str, str]:
     return env
 
 
-def _slurm_rows(output: str, field: str, cluster_id: str) -> tuple[list[dict], bool]:
-    result = json.loads(output)
-    if not isinstance(result, dict) or result.get("errors"):
+def slurm_section(
+    field: str, rows: object, cluster_id: str, *, data_parser: object = None, cluster: object = None,
+    errors: object = None, warnings: Iterable[object] = (),
+) -> tuple[list[dict], bool]:
+    """Check one Slurm JSON result and say whether its warnings make it partial.
+
+    The source service passes the fields of a command's own output; the push receiver passes the
+    same fields as a cluster-side sender kept them. Warnings are their descriptions.
+    """
+    if errors:
         raise SourceError("Slurm JSON reports errors")
-    metadata = _object(result.get("meta"))
-    plugin = _object(metadata.get("plugin")).get("data_parser")
-    if plugin is not None and plugin != f"data_parser/{PARSER}":
+    if data_parser is not None and data_parser != f"data_parser/{PARSER}":
         raise SourceError("unexpected Slurm data parser")
-    cluster = _object(metadata.get("slurm")).get("cluster")
     if cluster and cluster != cluster_id:
         raise SourceError("unexpected Slurm cluster")
-    rows = result.get(field)
     if not isinstance(rows, list) or len(rows) > MAX_ROWS[field] or any(not isinstance(row, dict) for row in rows):
         raise SourceError("invalid Slurm JSON records")
-    warnings = result.get("warnings") or []
     # 26.05.6 emits this warning for a successful query against an empty queue.
-    partial = not isinstance(warnings, list) or any(
-        not (field == "jobs" and not rows and _object(warning).get("description") == "Zero jobs to dump")
-        for warning in warnings
-    )
+    partial = any(not (field == "jobs" and not rows and warning == "Zero jobs to dump") for warning in warnings)
     return rows, partial
+
+
+def _slurm_rows(output: str, field: str, cluster_id: str) -> tuple[list[dict], bool]:
+    result = json.loads(output)
+    if not isinstance(result, dict):
+        raise SourceError("Slurm JSON reports errors")
+    metadata = _object(result.get("meta"))
+    warnings = result.get("warnings") or []
+    return slurm_section(
+        field, result.get(field), cluster_id, data_parser=_object(metadata.get("plugin")).get("data_parser"),
+        cluster=_object(metadata.get("slurm")).get("cluster"), errors=result.get("errors"),
+        # A warning list Slurm did not print as a list still counts as one warning.
+        warnings=[_object(warning).get("description") for warning in warnings] if isinstance(warnings, list) else [None],
+    )
+
+
+def normalize_section(field: str, records: list[dict], config: SourceConfig) -> tuple[list[dict], dict]:
+    """Normalize one core section; for jobs, also return the GRES device indices each job holds."""
+    if field == "nodes":
+        return normalize_nodes(records, config), {}
+    if field == "jobs":
+        return normalize_jobs(records, config)
+    return normalize_partitions(records), {}
+
+
+def validate_rows(field: str, rows: list[dict]) -> list[dict]:
+    if len(rows) > MAX_ROWS[field]:
+        raise SourceError("normalized Slurm records exceed the limit")
+    return [row.model_dump() for row in ROW_MODELS[field].validate_python(rows)]
+
+
+def telemetry_state(samples: dict[str, list[dict]], nodes: list[dict], targets: Iterable[str],
+                    required: Iterable[str]) -> str:
+    """`error` without samples; `partial` when an expected node, a card or a required reading is missing."""
+    if not samples:
+        return "error"
+    known = {node["name"]: node["total_gpus"] for node in nodes}
+    required = tuple(required)
+    incomplete = set(samples) != set(targets) or any(
+        len(cards) != known.get(name) or any(any(card[key] is None for key in required) for card in cards)
+        for name, cards in samples.items()
+    )
+    return "partial" if incomplete else "ok"
+
+
+def claim_cards(places: dict[str, list[tuple[str, int]]]) -> dict[str, list[dict]]:
+    """Keep each job's `(node, index)` cards that no other job also claims."""
+    claimed = Counter(place for found in places.values() for place in found)
+    return {
+        job: [{"node": node, "index": index} for node, index in found if claimed[node, index] == 1]
+        for job, found in places.items()
+    }
+
+
+class SnapshotTooLarge(SourceError):
+    """The serialized snapshot would exceed MAX_SNAPSHOT_BYTES."""
+
+
+def build_snapshot(
+    cluster_id: str, collected_at: int, sources: dict[str, dict], rows: dict[str, list[dict]],
+    samples: dict[str, list[dict]], locations: dict[str, list[dict]], *, jobs_complete: bool,
+) -> tuple[Snapshot, bytes]:
+    """Join normalized rows, card samples and placements into a bounded version-1 snapshot."""
+    snapshot = Snapshot.model_validate({
+        "version": 1, "cluster_id": cluster_id, "collected_at": collected_at,
+        "sources": sources, "jobs_complete": jobs_complete and sources["jobs"]["state"] == "ok",
+        "nodes": [{**node, "cards": samples.get(node["name"], [])} for node in rows["nodes"]],
+        "jobs": [{**job, "assigned_cards": locations.get(job["id"], [])} for job in rows["jobs"]],
+        "partitions": rows["partitions"], "finished": rows.get("accounting", []),
+    })
+    body = snapshot.model_dump_json().encode()
+    if len(body) > MAX_SNAPSHOT_BYTES:
+        raise SnapshotTooLarge("Slurm snapshot exceeded the size limit")
+    return snapshot, body
 
 
 def _telemetry_argv(node: ProbeNode, timeout_seconds: int) -> tuple[str, ...]:
@@ -688,10 +761,7 @@ class SlurmSource:
         return _slurm_rows(output, field, self.config.cluster_id)
 
     def _record(self, field: str, rows: list[dict], *, partial: bool = False) -> None:
-        if len(rows) > MAX_ROWS[field]:
-            raise SourceError("normalized Slurm records exceed the limit")
-        validated = ROW_MODELS[field].validate_python(rows)
-        self._rows[field] = [row.model_dump() for row in validated]
+        self._rows[field] = validate_rows(field, rows)
         self.sources[field] = {"state": "partial" if partial else "ok", "at": int(time.time())}
 
     def _failed(self, field: str) -> None:
@@ -750,12 +820,8 @@ class SlurmSource:
         if not samples:
             self._failed("telemetry")
             return samples
-        incomplete = set(samples) != targets or any(
-            len(cards) != known[name] or any(
-                any(card[key] is None for key in ("compute_pct", "memory_total_mib", "memory_used_mib")) for card in cards
-            ) for name, cards in samples.items()
-        )
-        self.sources["telemetry"] = {"state": "partial" if incomplete else "ok", "at": int(time.time())}
+        state = telemetry_state(samples, nodes, targets, ("compute_pct", "memory_total_mib", "memory_used_mib"))
+        self.sources["telemetry"] = {"state": state, "at": int(time.time())}
         return samples
 
     def _mapped_assignments(self, requested: dict, samples: dict[str, list[dict]]) -> dict[str, list[dict]]:
@@ -763,10 +829,9 @@ class SlurmSource:
             node: {card["uuid"].lower(): card["index"] for card in cards if card["uuid"]}
             for node, cards in samples.items()
         }
-        mapping = {}
-        claimed: Counter = Counter()
+        places = {}
         for job, node_indices in requested.items():
-            places = []
+            found = []
             for node, indices in node_indices.items():
                 if node not in card_index:
                     continue
@@ -774,13 +839,9 @@ class SlurmSource:
                 for index in indices.get(ADAPTERS[settings.vendor].gres, ()):
                     live_index = card_index[node].get(settings.gres_uuids.get(index, "").lower())
                     if live_index is not None:
-                        places.append((node, live_index))
-            mapping[job] = places
-            claimed.update(places)
-        return {
-            job: [{"node": node, "index": index} for node, index in places if claimed[node, index] == 1]
-            for job, places in mapping.items()
-        }
+                        found.append((node, live_index))
+            places[job] = found
+        return claim_cards(places)
 
     async def poll(self) -> None:
         env = _command_env()
@@ -792,32 +853,24 @@ class SlurmSource:
                 samples = await self._telemetry(self._rows.get("nodes", []), env)
             try:
                 records, partial = await self._slurm_query(section, env)
-                if section == "nodes":
-                    rows = normalize_nodes(records, self.config)
-                elif section == "jobs":
-                    rows, assigned = normalize_jobs(records, self.config)
-                else:
-                    rows = normalize_partitions(records)
+                rows, found = normalize_section(section, records, self.config)
+                if section == "jobs":
+                    assigned = found
                 self._record(section, rows, partial=partial)
             except ValueError:
                 self._failed(section)
-        nodes = self._rows.get("nodes", [])
         await self._accounting(env)
         if not all(section in self._rows for section in SLURM_COMMANDS):
             return
         locations = self._mapped_assignments(assigned, samples) if self.sources["jobs"]["state"] == "ok" and self.sources["nodes"]["state"] == "ok" else {}
-        snapshot = Snapshot.model_validate({
-            "version": 1, "cluster_id": self.config.cluster_id, "collected_at": int(time.time()),
-            "sources": self.sources, "jobs_complete": self.config.jobs_complete and self.sources["jobs"]["state"] == "ok",
-            "nodes": [{**node, "cards": samples.get(node["name"], [])} for node in nodes],
-            "jobs": [{**job, "assigned_cards": locations.get(job["id"], [])} for job in self._rows["jobs"]],
-            "partitions": self._rows["partitions"], "finished": self._rows.get("accounting", []),
-        })
-        body = snapshot.model_dump_json().encode()
-        if len(body) > MAX_SNAPSHOT_BYTES:
+        try:
+            _, self.body = build_snapshot(
+                self.config.cluster_id, int(time.time()), self.sources, self._rows, samples, locations,
+                jobs_complete=self.config.jobs_complete,
+            )
+        except SnapshotTooLarge:
             LOG.warning("Slurm snapshot exceeded the size limit")
-            return  # Keep the previous snapshot and its original timestamps.
-        self.body = body
+            # Keep the previous snapshot and its original timestamps.
 
     async def run(self) -> None:
         while True:
