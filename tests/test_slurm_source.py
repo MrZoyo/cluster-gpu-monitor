@@ -476,6 +476,22 @@ def test_commands_are_time_and_output_bounded():
         asyncio.run(run("import time; time.sleep(20)", 0.1, 50))
 
 
+def _lock_holders(tmp_path):
+    """On Linux, the processes that still hold the probe lock open: pid, group, state and command line."""
+    holders = []
+    for descriptor in Path("/proc").glob("[0-9]*/fd/*"):
+        try:
+            if not os.readlink(descriptor).endswith("gpu-probe.lock"):
+                continue
+            pid = descriptor.parts[2]
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")[:160]
+            holders.append(f"pid {pid} state {fields[0]} ppid {fields[1]} pgid {fields[2]}: {command}")
+        except OSError:
+            continue
+    return f"lock still held under {tmp_path}: {holders or 'no holder found'}"
+
+
 @pytest.mark.parametrize("vendor", ["ppu", "nvidia"])
 def test_remote_probe_holds_lock_across_hangup_and_kills_device_query(tmp_path, vendor):
     timeout = shutil.which("gtimeout") or shutil.which("timeout")
@@ -538,7 +554,7 @@ else:
     while (result := subprocess.run(argv, env=env, capture_output=True, text=True, timeout=3)).returncode == 75 \
             and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert result.returncode == 0
+    assert result.returncode == 0, _lock_holders(tmp_path)
     assert source_module.ADAPTERS[vendor].parse(result.stdout, 123)[0]["compute_pct"] == 27
     assert (tmp_path / f"gpumon-{os.getuid()}").stat().st_mode & 0o777 == 0o700
 
