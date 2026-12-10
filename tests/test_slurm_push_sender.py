@@ -675,14 +675,19 @@ def _collect_and_send(sender, tmp_path, monkeypatch, config, saved, telemetry=No
 
 
 def _store_envelope(tmp_path, raw):
-    from gpumon.slurm.envelope import parse_envelope
+    """Store an envelope through the receiver's own processing step; it must answer 204."""
+    from gpumon.slurm import collector
 
     cluster = _cluster(card_memory=False, idle_uses_memory=False, idle_enabled=True)
     settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[cluster])
     store = SlurmStore(settings.db_path)
     store.init()
-    snapshot = normalize(parse_envelope(json.dumps(raw).encode()), cluster, NOW)
-    assert store.ingest(snapshot, cluster, settings)
+    original = collector.time.time
+    collector.time.time = lambda: NOW
+    try:
+        assert Inbox(store, settings)._store(cluster, json.dumps(raw).encode(), False) == 204
+    finally:
+        collector.time.time = original
     return store.latest(CLUSTER)
 
 
