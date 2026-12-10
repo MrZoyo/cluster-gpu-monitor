@@ -385,4 +385,5 @@ def fixtures(now: int) -> dict:
             if cluster.ranking_enabled:
                 for window in ("week", "last_week"):
                     out[f"slurm_ranking.{cluster.id}.{window}.json"] = _ranking(store, cluster, cfg, now, window)
+        store.close()
     return out

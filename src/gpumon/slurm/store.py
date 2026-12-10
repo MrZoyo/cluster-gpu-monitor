@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -49,9 +50,18 @@ CREATE INDEX IF NOT EXISTS slurm_finished_terminal ON finished(cluster, ended_at
 
 
 class SlurmStore:
+    """Snapshots in one SQLite database: the collector writes, the Web reads with mode=ro.
+
+    Every write goes through one connection that stays open for the life of the store, shared
+    by the collector's threads under a lock. Closing the last connection deletes the -wal and
+    -shm files, and a mode=ro reader that cannot create them then fails. Readers never open it.
+    """
+
     def __init__(self, path: Path, *, query_timeout_s: float = 2):
         self.path = path
         self.query_timeout_s = query_timeout_s
+        self._writer: sqlite3.Connection | None = None
+        self._lock = threading.RLock()
 
     @contextmanager
     def reader(self):
@@ -63,17 +73,34 @@ class SlurmStore:
             db.execute("BEGIN")
             yield db
 
+    def _connection(self) -> sqlite3.Connection:
+        # Called with self._lock held.
+        if self._writer is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._writer = sqlite3.connect(self.path, timeout=3, check_same_thread=False)
+        return self._writer
+
     @contextmanager
     def writer(self):
-        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
+        with self._lock:
+            db = self._connection()
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
 
     def init(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
+        with self._lock:
+            db = self._connection()
+            with db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.executescript(SCHEMA)
+
+    def close(self):
+        """Close the writer; as the last connection, this removes the -wal and -shm files."""
+        with self._lock:
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
 
     def mark_failure(self, cluster: str):
         with self.writer() as db:

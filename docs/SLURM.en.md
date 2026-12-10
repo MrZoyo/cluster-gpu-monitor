@@ -294,6 +294,10 @@ PAI, the deployment installs the Monitor-side Slurm collector itself; the same p
   data directory of its own (for example a setgid `/var/lib/gpumon-slurm` owned by Web's group) so
   that, with UMask 0027, Web can read the database, WAL and SHM. Only one collector may run per
   database; a second one exits with an error.
+  The collector keeps its write connection open while it runs, so the WAL and SHM files stay. When
+  the last read-write connection closes (the collector exiting normally, or a `--once` run ending),
+  SQLite removes them; read-only Web cannot recreate them, so the Slurm API answers 503 until the
+  collector runs again.
 - Give the shared secret (`secret_env`) or bearer token (`token_env`) to the collector only, for
   example through a root-only `EnvironmentFile`; Web does not need them.
 - With push clusters only, the receiver listens on loopback and needs no outbound connection, so

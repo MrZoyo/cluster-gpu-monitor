@@ -145,6 +145,8 @@ server {
 - 用独立的无登录服务账号运行 `python -m gpumon.slurm.collector`，`GPUMON_ROOT` 和 `GPUMON_SLURM_CONFIG` 与 Web 相同。
   `db_path` 可写绝对路径，放在独立数据目录（例如 setgid 的 `/var/lib/gpumon-slurm`，属组为 Web 所在的组）；
   UMask 0027 让 Web 能读库、WAL 和 SHM。一个数据库同时只能有一个采集进程，第二个会报错退出。
+  采集进程运行期间一直开着写连接，WAL 和 SHM 因此保留。最后一个读写连接关闭时（例如采集进程正常退出、`--once`
+  跑完），SQLite 会删掉这两个文件，只读的 Web 无法重建，Slurm 接口返回 503，直到采集进程再次运行。
 - 共享密钥（`secret_env`）或 Bearer token（`token_env`）只注入采集进程，例如 root 0600 的 `EnvironmentFile`；Web 不需要它们。
 - 只有推送集群时，接收进程只在回环地址上收请求，不需要任何出站连接，可以再加 `IPAddressDeny=any`、`IPAddressAllow=localhost`；
   拉取集群需要能连到采集服务。

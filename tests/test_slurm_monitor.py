@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -258,3 +260,61 @@ def test_history_reports_the_ranking_timezone(local):
     ranking = client.get("/api/slurm/pilot/ranking").json()
     assert history["timezone"] == ranking["timezone"] == "Europe/Berlin"
     assert set(history) == {"jobs", "truncated", "state", "timezone"}
+
+
+def _side_files(path):
+    return [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm")]
+
+
+def test_writer_keeps_wal_side_files_while_the_store_lives(local):
+    # Closing the last connection deletes -wal and -shm, and a mode=ro reader that cannot
+    # create them (the Web account, directory not writable) then fails on its first query.
+    cfg, store, client = local
+    store.init()
+    assert all(path.exists() for path in _side_files(cfg.db_path))
+    store.ingest(Snapshot.model_validate(example_snapshot(int(time.time()))), cfg.clusters[0], cfg)
+    assert all(path.exists() for path in _side_files(cfg.db_path))
+    # The inbox writes from its request threads, the pull loop from the main thread.
+    errors = []
+    worker = threading.Thread(target=lambda: _capture(errors, store.mark_failure, "other"))
+    worker.start()
+    worker.join()
+    assert errors == [] and all(path.exists() for path in _side_files(cfg.db_path))
+    assert client.get("/api/slurm/pilot/overview").json()["state"] == "ok"
+    assert client.get("/api/slurm/other/overview").json()["state"] == "error"
+    assert all(path.exists() for path in _side_files(cfg.db_path)), "reading must not remove them"
+    store.close()
+    assert not any(path.exists() for path in _side_files(cfg.db_path))
+
+
+def _capture(errors, function, *args):
+    try:
+        function(*args)
+    except Exception as exc:  # noqa: BLE001 - reported by the test
+        errors.append(exc)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="permission bits do not restrict root")
+def test_reader_without_write_permission_reads_after_a_write(tmp_path):
+    directory = tmp_path / "slurm"
+    cfg = SlurmSettings(enabled=True, db_path=directory / "slurm.db",
+                        clusters=[ClusterSettings(id="pilot", name="Pilot", replay_file=tmp_path / "sample.json")])
+    store = SlurmStore(cfg.db_path)
+    store.init()
+    store.ingest(Snapshot.model_validate(example_snapshot(int(time.time()))), cfg.clusters[0], cfg)
+    files = [cfg.db_path, *_side_files(cfg.db_path)]
+    existing = [path for path in files if path.exists()]
+    try:
+        # As for the Web account: nothing can be created in the directory or written to the files.
+        for path in existing:
+            path.chmod(0o444)
+        directory.chmod(0o555)
+        snapshot, failed, _ = SlurmStore(cfg.db_path).latest("pilot")
+        assert snapshot is not None and snapshot.cluster_id == "pilot" and not failed
+        assert SlurmStore(cfg.db_path).series("pilot", 0)["points"]
+    finally:
+        directory.chmod(0o755)
+        for path in existing:
+            path.chmod(0o644)
+        store.close()
