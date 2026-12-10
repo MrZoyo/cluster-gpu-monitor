@@ -199,6 +199,9 @@ window.SlurmUI = (() => {
     return card.fresh === false ? null : number(card.compute_pct);
   }
 
+  // features.card_memory === false：这个集群的设备指标没有显存，悬停提示、表格、曲线和图例里都不画显存。
+  const cardMemory = raw => raw?.features?.card_memory !== false;
+
   function memoryPct(card) {
     const used = number(card.memory_used_mib);
     const total = number(card.memory_total_mib);
@@ -242,13 +245,13 @@ window.SlurmUI = (() => {
 
   // 一张卡的格子。free：确定没有分给任何作业，画成空心（上面有明显读数时仍按读数上色）。
   // idle：所属作业有闲置提醒，加一圈提醒色。compact：节点很多时缩成小方块，不写数字。
-  function heatCell(card, { owner, free, idle, compact } = {}) {
+  function heatCell(card, { owner, free, idle, compact, withMemory = true } = {}) {
     const compute = computePct(card);
-    const memory = memoryPct(card);
+    const memory = withMemory ? memoryPct(card) : null;
     const hollow = !!free && compute != null && compute < 10;
     const style = [compute == null || hollow ? null : UI.utilStyle(compute),
       memory == null ? null : `--slurm-memory:${memory}%`].filter(Boolean).join(";");
-    const readings = [`${t("计算", "Compute")} ${fmtPct(compute)}`, `${t("显存", "Memory")} ${fmtPct(memory)}`,
+    const readings = [`${t("计算", "Compute")} ${fmtPct(compute)}`, withMemory ? `${t("显存", "Memory")} ${fmtPct(memory)}` : null,
       owner ? owner.name || owner.id : free ? t("未分配", "Not allocated") : null].filter(Boolean);
     const kind = compute == null ? "unknown" : hollow ? "free" : compute < 10 ? "measured cold" : "measured";
     const node = el("span", {
@@ -339,15 +342,16 @@ window.SlurmUI = (() => {
     const sizes = new Set([...groups.values()].map(members => members.length));
     const rack = compact && sizes.size === 1 && [...sizes][0] >= 5 && [...sizes][0] <= 8 ? [...sizes][0] : null;
     const seen = { free: false, idle: false, unknown: false, meters: false, levels: new Set(), alerts: { bad: new Set(), warn: new Set() } };
+    const withMemory = cardMemory(raw);
     const nodeTile = node => {
       const cards = node.cards || [];
       const absent = Math.max(0, Math.min(512, node.total_gpus || 0) - cards.length);
       const settled = number(node.allocated_gpus) != null && (owned.get(node.name) || 0) === node.allocated_gpus;
       const cells = cards.map(card => {
         const owner = owners.get(`${node.name}/${card.index}`);
-        return heatCell(card, { owner, free: settled && !owner, idle: !!raw.features?.idle && idleFlagged(owner), compact });
+        return heatCell(card, { owner, free: settled && !owner, idle: !!raw.features?.idle && idleFlagged(owner), compact, withMemory });
       });
-      for (let i = 0; i < absent; i++) cells.push(heatCell({}, { compact }));
+      for (let i = 0; i < absent; i++) cells.push(heatCell({}, { compact, withMemory }));
       for (const cell of cells) {
         for (const key of ["free", "idle", "unknown"]) if (cell.classList.contains(key)) seen[key] = true;
         if (cell._level != null) seen.levels.add(cell._level);
@@ -388,7 +392,7 @@ window.SlurmUI = (() => {
     // 图例只列画出来了的东西。
     const legend = el("div", { class: "pai-legend" }, [
       ...bandKeys(seen.levels),
-      compact ? null : legendKey("mem", t("显存", "Memory")),
+      compact || !withMemory ? null : legendKey("mem", t("显存", "Memory")),
       seen.free ? legendKey("slurm-free-key", t("未分配", "Not allocated")) : null,
       seen.idle ? idleKey() : null,
       seen.unknown ? unknownKey() : null,
@@ -790,8 +794,8 @@ window.SlurmUI = (() => {
     return new Map(order.map((index, at) => [index, colors[at]]));
   }
   // colorOf(node, index)：这张卡在下面的曲线里时返回它的线色，表格行才挂上联动并画色标
-  function cardTable(cluster, cards, includeNode, owners, colorOf) {
-    const fields = [t("卡", "Card"), t("型号", "Model"), t("计算", "Compute"), t("显存 GiB", "Memory GiB")];
+  function cardTable(cluster, cards, includeNode, owners, colorOf, withMemory = true) {
+    const fields = [t("卡", "Card"), t("型号", "Model"), t("计算", "Compute"), ...(withMemory ? [t("显存 GiB", "Memory GiB")] : [])];
     if (includeNode) fields.unshift(t("节点", "Node"));
     if (owners) fields.push(t("作业", "Job"));
     const tint = ({ node, card }) => card.index != null ? colorOf?.(node, card.index) || null : null;
@@ -805,7 +809,8 @@ window.SlurmUI = (() => {
         ...(includeNode ? [nodeLink(cluster, node)] : []),
         color ? el("span", { class: "slurm-card-id" }, [el("i", { class: "slurm-card-swatch", style: `--c:${color}`, "aria-hidden": "true" }), `#${card.index}`]) : `#${card.index}`,
         card.model,
-        fmtPct(computePct(card)), card.fresh === false ? dash : `${gib(card.memory_used_mib)} / ${gib(card.memory_total_mib)}`,
+        fmtPct(computePct(card)),
+        ...(withMemory ? [card.fresh === false ? dash : `${gib(card.memory_used_mib)} / ${gib(card.memory_total_mib)}`] : []),
         ...(owners ? [owner ? jobLink(cluster, owner) : dash] : []),
       ]];
     }), unknown(), { row: key => series.get(key) ? {
@@ -839,7 +844,7 @@ window.SlurmUI = (() => {
   }
 
   // palette：逐卡曲线的颜色表（卡号 → 颜色），和上面表格的色标一致
-  async function seriesPanel(root, cluster, filter, controls, palette) {
+  async function seriesPanel(root, cluster, filter, controls, palette, withMemory = true) {
     const cardView = filter.node != null || filter.job != null;
     const title = cardView ? t("逐卡曲线", "Per-card history") : t("加速卡分配趋势", "Accelerator allocation trend");
     const plot = el("div", { class: "slurm-history-plot" });
@@ -874,7 +879,8 @@ window.SlurmUI = (() => {
     // 分配趋势：总卡数是灰色虚线（容量），已分配是强调蓝的实线（两条线的区分色：灰 + 蓝）；图例样本跟着线色走
     const colors = lines.map((line, at) => cardView ? palette?.get(line.index) || fallback[at]
       : line === curves.get("allocated") ? fallback[1] : fallback[0]);
-    const charts = cardView ? [["compute", t("计算 %", "Compute %")], ["memory", t("显存 %", "Memory %")]] : [["cards", t("卡数", "Cards")]];
+    const charts = cardView ? [["compute", t("计算 %", "Compute %")], ...(withMemory ? [["memory", t("显存 %", "Memory %")]] : [])]
+      : [["cards", t("卡数", "Cards")]];
     // 先把每张图的格子都放进版面，再逐个初始化：第一张图在第二个格子加进来之前初始化，会按整行宽度画，压到第二张上。
     const drawn = [];
     for (const [field, label] of charts) {
@@ -921,7 +927,7 @@ window.SlurmUI = (() => {
     const palette = cardPalette(cards.map(card => card.index));
     if (node.total_gpus > 0 || cards.length) {
       root.appendChild(panel(t("逐卡读数", "Per-card readings"), [
-        cardTable(cluster, cards.map(card => ({ node: node.name, card })), false, cardOwners(jobs), (_, index) => palette.get(index)),
+        cardTable(cluster, cards.map(card => ({ node: node.name, card })), false, cardOwners(jobs), (_, index) => palette.get(index), cardMemory(raw)),
       ]));
     }
     root.appendChild(panel(t("节点作业", "Node jobs"), [jobTable(cluster, jobs, raw.features?.idle)]));
@@ -932,7 +938,7 @@ window.SlurmUI = (() => {
       ui.cardIndex = next || null;
       GM.render({ soft: true });
     }) : null;
-    await seriesPanel(root, cluster, { node: node.name, hours: 1, ...(ui.cardIndex == null ? {} : { index: Number(ui.cardIndex) }) }, picker, palette);
+    await seriesPanel(root, cluster, { node: node.name, hours: 1, ...(ui.cardIndex == null ? {} : { index: Number(ui.cardIndex) }) }, picker, palette, cardMemory(raw));
   }
 
   async function jobDetail(root, cluster, job, raw, ui) {
@@ -958,14 +964,14 @@ window.SlurmUI = (() => {
     if (options.length && (ui.chartJob !== job.id || !options.includes(ui.chartNode))) { ui.chartJob = job.id; ui.chartNode = options[0]; }
     // 下面的曲线只画一个节点：这个节点的卡对应的行才和曲线联动
     const palette = cardPalette(assigned.filter(entry => entry.node === ui.chartNode).map(entry => entry.card.index));
-    root.appendChild(panel(t("已关联加速卡", "Mapped accelerators"), [assigned.length ? cardTable(cluster, assigned, true, null, (name, index) => name === ui.chartNode ? palette.get(index) : null)
+    root.appendChild(panel(t("已关联加速卡", "Mapped accelerators"), [assigned.length ? cardTable(cluster, assigned, true, null, (name, index) => name === ui.chartNode ? palette.get(index) : null, cardMemory(raw))
       : note(t("暂无可确认的逐卡归属", "No confirmed card mappings"))]));
     if (!options.length) return;
     const picker = options.length > 1 ? select(t("曲线节点", "Series node"), options.map(name => [name, name]), ui.chartNode, next => {
       ui.chartNode = next;
       GM.render({ soft: true });
     }) : null;
-    await seriesPanel(root, cluster, { job: job.id, node: ui.chartNode, hours: 1 }, picker, palette);
+    await seriesPanel(root, cluster, { job: job.id, node: ui.chartNode, hours: 1 }, picker, palette, cardMemory(raw));
   }
 
   // ── 已完成作业 ─────────────────────────────────────────────────────
