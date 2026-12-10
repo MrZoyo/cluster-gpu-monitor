@@ -258,6 +258,28 @@ def test_resulting_snapshot_size_is_bounded(monkeypatch):
         _normalize(_raw())
 
 
+def test_card_claims_beyond_the_card_budget_are_rejected_before_attribution(monkeypatch):
+    from gpumon.slurm import envelope as envelope_module
+    from gpumon.slurm.source import MAX_JOB_CARDS, SnapshotTooLarge
+
+    claimed, expanded = [], [0]
+    monkeypatch.setattr(envelope_module, "_claimed_places", lambda *args: claimed.append(args) or {})
+    original = source_module._device_indices
+    monkeypatch.setattr(source_module, "_device_indices",
+                        lambda value: (found := original(value), expanded.__setitem__(0, expanded[0] + len(found)))[0])
+    # 64 jobs, each claiming every card of the same 32 nodes: within the node-name budget, but
+    # 524,288 card claims for 8,192 cards.
+    every_node = "node[001-032]"
+    nodes = [_node(f"node{i:03d}", gres="ppu:256", gres_used="ppu:256(IDX:0-255)") for i in range(1, 33)]
+    jobs = [_job(job_id, nodes=every_node, gres_detail=["ppu:256(IDX:0-255)"] * 32,
+                 tres_alloc_str="cpu=16,gres/ppu=8192", job_resources={"nodes": {"list": every_node}, "cpus": 16})
+            for job_id in range(1, 65)]
+    telemetry = _telemetry({f"node{i:03d}": _cards(256) for i in range(1, 33)})
+    with pytest.raises(SnapshotTooLarge):
+        _normalize(_raw(nodes=nodes, jobs=jobs, telemetry=telemetry))
+    assert not claimed and expanded[0] <= MAX_JOB_CARDS + 256
+
+
 def test_job_hostlists_beyond_the_budget_are_rejected_before_any_output(monkeypatch):
     from gpumon.slurm import envelope as envelope_module
     from gpumon.slurm.source import SnapshotTooLarge

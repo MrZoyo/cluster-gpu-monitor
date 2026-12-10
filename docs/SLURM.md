@@ -79,7 +79,7 @@ accounting = ""   # 空字符串表示不显示这一条
 
 推送内容是一个 JSON 信封（`kind = "gpumon-slurm-raw"`，`version = 1`），含 `cluster_id`、`collected_at`，`sections` 下是 `nodes`、`partitions`、`jobs`（各带 `at`、`ok`、data parser、集群名、警告、错误数和保留下来的原始记录；警告只有空队列的 `Zero jobs to dump` 保留原文，其余只以 `null` 占位）以及可选的 `accounting`（`sacct --parsable2` 原文），另有可选的 `telemetry`。`ok` 为 false 的部分记为采集失败，若还带着发送端保留的上次记录，记录照用；节点、作业、分区三部分缺任何一个，整次推送都被拒绝，已有快照保留。逐卡摘要里的 `index` 就是 `telemetry.gres` 这一 GRES 的 Slurm 设备序号，作业的 `gres_detail` 序号直接对应到卡，不需要 UUID 映射表；同一张卡被两个作业认领时，两边都不归属。每一轮都必须先取逐卡摘要、再查询队列：`sampled_at` 比 `jobs` 部分的 `at` 晚 5 秒以上的卡，读数照常显示，但不归属任何作业，因为它可能已属于这份队列里还没有的作业。
 
-请求是 `POST /ingest/slurm/{cluster_id}`，正文为 JSON，可用 gzip 压缩。请求头 `X-Gpumon-Timestamp` 是 Unix 秒，`X-Gpumon-Signature` 是 HMAC-SHA256（共享密钥，`"{timestamp}\n{cluster_id}\n{正文按发送原样计算的 SHA-256 十六进制}"`）的十六进制值。Monitor 先验签再解压和解析；时间戳与本机相差超过 120 秒、`collected_at` 不比已存快照新（409）、超过 150 秒的未来时间、线上正文超过 2 MiB 或解压后超过 8 MiB（413）都会被拒绝。所有作业的节点列表合计最多展开 65536 个节点名（64 × 1024，足够 5000 个作业各占六台节点，或 32 个作业各占满 1024 台）；超出时在生成快照之前就以 413 拒绝，采集服务那一侧则把这一轮作业记为失败。成功返回 204。
+请求是 `POST /ingest/slurm/{cluster_id}`，正文为 JSON，可用 gzip 压缩。请求头 `X-Gpumon-Timestamp` 是 Unix 秒，`X-Gpumon-Signature` 是 HMAC-SHA256（共享密钥，`"{timestamp}\n{cluster_id}\n{正文按发送原样计算的 SHA-256 十六进制}"`）的十六进制值。Monitor 先验签再解压和解析；时间戳与本机相差超过 120 秒、`collected_at` 不比已存快照新（409）、超过 150 秒的未来时间、线上正文超过 2 MiB 或解压后超过 8 MiB（413）都会被拒绝。所有作业的节点列表合计最多展开 65536 个节点名（64 × 1024，足够 5000 个作业各占六台节点，或 32 个作业各占满 1024 台），所有作业持有的卡序号合计最多 262144 个（1024 台 × 256 张，一张卡同一时刻只属于一个作业）；任一项超出时在生成快照之前就以 413 拒绝，采集服务那一侧则把这一轮作业记为失败。成功返回 204。
 
 Monitor 侧配置（每个集群三选一：`source_url`、`replay_file`、`inbox = true`）：
 

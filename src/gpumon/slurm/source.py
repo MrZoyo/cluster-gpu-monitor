@@ -34,6 +34,10 @@ MAX_CARDS_PER_NODE = 256
 # or 5000 jobs on six nodes each. At 128-byte names that is about 8 MiB of names, the size of a
 # whole snapshot; anything beyond would be rejected as too large only after being built.
 MAX_JOB_NODE_NAMES = 64 * MAX_NODES
+# Card indices the jobs of one section may hold in all. A card belongs to one job at a time, so a
+# valid queue never holds more than MAX_NODES nodes of MAX_CARDS_PER_NODE cards; this also bounds
+# the places attribution later considers.
+MAX_JOB_CARDS = MAX_NODES * MAX_CARDS_PER_NODE
 PPU_SEPARATOR = "---PPU-UTIL---"
 # Both card commands keep timeout's direct child waiting when a device query ignores TERM.
 PPU_COMMAND = (
@@ -88,14 +92,20 @@ class SourceError(ValueError):
 
 
 class SnapshotTooLarge(SourceError):
-    """The serialized snapshot would exceed MAX_SNAPSHOT_BYTES, or its job hostlists the expansion budget."""
+    """The serialized snapshot would exceed MAX_SNAPSHOT_BYTES, or its jobs the expansion budget."""
 
 
 class NameBudget:
-    """Node names one jobs section may still expand."""
+    """Node names and card indices one jobs section may still expand."""
 
-    def __init__(self, total: int = MAX_JOB_NODE_NAMES):
-        self.left = total
+    def __init__(self):
+        self.left = MAX_JOB_NODE_NAMES
+        self.cards = MAX_JOB_CARDS
+
+    def take_cards(self, count: int) -> None:
+        self.cards -= count
+        if self.cards < 0:
+            raise SnapshotTooLarge("Slurm jobs hold more cards than the expansion budget")
 
 
 class ProbeNode(BaseModel):
@@ -434,16 +444,22 @@ def _allocated_details(
         total += sum(count for _, count, _ in rows)
         # Each GRES name numbers its own devices. The node's card adapter later maps only its own name.
         by_name: dict[str, list[int]] = {}
+        repeated = set()  # A name listing one device twice on a node is not attributed there.
         for name, count, index_list in rows:
-            if not count or not index_list:
+            if not count or not index_list or name in repeated:
                 continue
             try:
                 parsed = [int(index) for index in _device_indices(index_list)]
             except SourceError:
                 continue
             if len(parsed) == len(set(parsed)) == count and max(parsed) < MAX_CARDS_PER_NODE:
-                by_name.setdefault(name, []).extend(parsed)
-        indices = {name: found for name, found in by_name.items() if len(found) == len(set(found))}
+                found = by_name.setdefault(name, [])
+                if set(found).intersection(parsed):
+                    repeated.add(name)
+                    continue
+                budget.take_cards(len(parsed))
+                found.extend(parsed)
+        indices = {name: found for name, found in by_name.items() if name not in repeated}
         if indices:
             assignments[node] = indices
     return total, assignments

@@ -216,9 +216,11 @@ class Inbox:
         encoding = headers.get("Content-Encoding", "identity").strip().lower()
         if encoding not in ("gzip", "identity"):
             return 415
-        # Worst case in memory: MAX_CONNECTIONS wire bodies of MAX_WIRE_BYTES being read, plus this one
-        # envelope: at most MAX_SNAPSHOT_BYTES of JSON, its parsed records and a bounded snapshot
-        # (a 6 MiB envelope with 1024 nodes and 5000 jobs peaked near 100 MiB when measured).
+        # Bounded here: MAX_CONNECTIONS wire bodies of MAX_WIRE_BYTES being read, and one envelope at a
+        # time beyond that. Its JSON is at most MAX_SNAPSHOT_BYTES; its parsed objects grow with that
+        # JSON, its job hostlists expand to at most MAX_JOB_NODE_NAMES names, its job cards to at most
+        # MAX_JOB_CARDS indices, and attribution keeps one owner per sampled card. No total in bytes is
+        # enforced; parsing alone takes several times the JSON size.
         with self._work:
             return self._store(cluster, body, encoding == "gzip")
 

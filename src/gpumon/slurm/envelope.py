@@ -15,7 +15,7 @@ from .config import ClusterSettings
 from .model import ClusterID, Snapshot, Time
 from .source import (
     MAX_CARDS_PER_NODE, MAX_NODES, MAX_ROWS, SLURM_COMMANDS, SLURM_OUTPUT_LIMIT, GresName, SourceConfig,
-    SnapshotTooLarge, SourceError, _cards, _metric, build_snapshot, claim_cards, normalize_section, slurm_section, telemetry_state,
+    SnapshotTooLarge, SourceError, _cards, _metric, build_snapshot, normalize_section, slurm_section, telemetry_state,
     validate_rows,
 )
 
@@ -146,18 +146,28 @@ def _telemetry(telemetry: Telemetry | None, nodes: list[dict], config: SourceCon
     return {"state": state, "at": telemetry.at}, samples
 
 
-def _places(requested: dict, samples: dict[str, list[dict]], gres: str,
-            jobs_at: int) -> dict[str, list[tuple[str, int]]]:
+def _claimed_places(requested: dict, samples: dict[str, list[dict]], gres: str, jobs_at: int) -> dict[str, list[dict]]:
+    """Each job's sampled cards that no other claim names, as `claim_cards` keeps them.
+
+    Ownership is kept per sampled card, so memory follows the cards read, not the claims made.
+    """
     # The telemetry index is the Slurm device index, so a job's GRES indices name the cards directly.
     # A reading taken after the queue query may already belong to a job the queue does not show yet.
     present = {node: {card["index"] for card in cards
                       if card["sampled_at"] is None or card["sampled_at"] <= jobs_at + ATTRIBUTION_SKEW_S}
                for node, cards in samples.items()}
-    return {
-        job: [(node, index) for node, by_name in node_indices.items() if node in present
-              for index in by_name.get(gres, ()) if index in present[node]]
-        for job, node_indices in requested.items()
-    }
+    owners: dict[tuple[str, int], str | None] = {}
+    for job, node_indices in requested.items():
+        for node, by_name in node_indices.items():
+            for index in by_name.get(gres, ()) if node in present else ():
+                if index in present[node]:
+                    owners[node, index] = None if (node, index) in owners else job  # None: claimed twice
+    locations: dict[str, list[dict]] = {job: [] for job in requested}
+    # A job's first claims come in its own order, so each job's cards keep the order it listed them.
+    for (node, index), job in owners.items():
+        if job is not None:
+            locations[job].append({"node": node, "index": index})
+    return locations
 
 
 def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapshot:
@@ -210,7 +220,7 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
     sources["telemetry"], samples = _telemetry(envelope.telemetry, rows["nodes"], config, cluster.card_memory)
     locations = {}
     if sources["jobs"]["state"] == "ok" and sources["nodes"]["state"] == "ok" and samples:
-        locations = claim_cards(_places(assigned, samples, envelope.telemetry.gres, envelope.sections.jobs.at))
+        locations = _claimed_places(assigned, samples, envelope.telemetry.gres, envelope.sections.jobs.at)
     snapshot, _ = build_snapshot(cluster.id, envelope.collected_at, sources, rows, samples, locations,
                                  jobs_complete=config.jobs_complete)
     return snapshot

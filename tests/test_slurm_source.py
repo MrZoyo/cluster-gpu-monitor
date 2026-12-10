@@ -195,6 +195,39 @@ def test_a_realistic_queue_fits_the_expansion_budget():
     assert len(jobs) == 5000 and len(jobs[0]["nodes"]) == 1024
 
 
+def _counting_devices(monkeypatch):
+    expanded = [0]
+    original = source_module._device_indices
+
+    def counted(value):
+        indices = original(value)
+        expanded[0] += len(indices)
+        return indices
+
+    monkeypatch.setattr(source_module, "_device_indices", counted)
+    return expanded
+
+
+def test_repeated_gres_entries_for_one_node_stop_accumulating(monkeypatch):
+    expanded = _counting_devices(monkeypatch)
+    detail = ",".join(["ppu:256(IDX:0-255)"] * 2000)
+    _, locations = normalize_jobs([_job(gres_detail=[detail], tres_alloc_str="cpu=16")], _config())
+    assert locations == {"41": {}}
+    assert expanded[0] <= 2 * 256
+    # Distinct entries for the same GRES on one node still merge.
+    _, locations = normalize_jobs([_job(gres_detail=["ppu:1(IDX:0),ppu:1(IDX:3)"])], _config())
+    assert locations == {"41": {"node001": {"ppu": [0, 3]}}}
+
+
+def test_job_card_indices_share_one_budget(monkeypatch):
+    monkeypatch.setattr(source_module, "MAX_JOB_CARDS", 4)
+    _, locations = normalize_jobs([_job(gres_detail=["ppu:2(IDX:0,3)"]), _job(42, gres_detail=["ppu:2(IDX:1,2)"])],
+                                  _config())
+    assert locations == {"41": {"node001": {"ppu": [0, 3]}}, "42": {"node001": {"ppu": [1, 2]}}}
+    with pytest.raises(source_module.SnapshotTooLarge):
+        normalize_jobs([_job(job_id, gres_detail=["ppu:2(IDX:0,3)"]) for job_id in (41, 42, 43)], _config())
+
+
 def test_device_lists_stop_expanding_past_one_node_of_cards(monkeypatch):
     expanded = [0]
     original = source_module._index_range
