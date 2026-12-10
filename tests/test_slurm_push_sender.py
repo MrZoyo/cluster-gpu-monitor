@@ -1,0 +1,384 @@
+"""The stdlib sender in contrib/slurm-push: allowlist, envelope, Python 3.6 syntax and a round trip."""
+import ast
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import stat
+import time
+from pathlib import Path
+
+import pytest
+
+from gpumon.slurm import accounting, source as source_module
+from gpumon.slurm.collector import Inbox
+from gpumon.slurm.config import ClusterSettings, SlurmSettings
+from gpumon.slurm.envelope import Envelope, normalize
+from gpumon.slurm.source import (
+    PARSER, SLURM_COMMANDS, SlurmSource, SourceConfig, normalize_jobs, normalize_nodes, normalize_partitions,
+)
+from gpumon.slurm.store import SlurmStore
+from test_slurm_source import _envelope, _job, _node, _partition, _slurm_value
+
+SENDER_PATH = Path(__file__).parents[1] / "contrib" / "slurm-push" / "gpumon_slurm_push.py"
+SHARED_KEY = "example-shared-key-for-tests-0123456789"
+CLUSTER = "example-slurm"
+SACCT = "41|sSLUID|check|dev|general|train|normal|COMPLETED|2026-11-30T16:00:00|2026-11-30T16:15:00|900|cpu=16,gres/ppu=2\n"
+
+
+@pytest.fixture(scope="module")
+def sender():
+    spec = importlib.util.spec_from_file_location("gpumon_slurm_push", SENDER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _planted(record):
+    return {**record, "command": "/home/alice/run.sh --token x", "current_working_directory": "/home/alice",
+            "standard_output": "/home/alice/out.log", "environment": ["HOME=/home/alice"], "script": "#!/bin/sh"}
+
+
+def _nodes():
+    return [_planted(_node()), _node("node002", gres="", gres_used="", features=[], state=["IDLE"])]
+
+
+def _jobs():
+    return [
+        _planted(_job()),
+        _job(42, job_state=["PENDING"], tres_req_str="cpu=32,mem=8G", tres_per_node="gres:ppu:2", nodes="",
+             tres_alloc_str="", job_resources={}, gres_detail=[], node_count=_slurm_value(2),
+             max_nodes=_slurm_value(2), state_reason="Resources"),
+        _job(43, array_job_id=_slurm_value(43), array_task_id=_slurm_value(1), gres_detail=["ppu:1(IDX:4)"],
+             tres_alloc_str="cpu=16,gres/ppu=1"),
+        _job(44, het_job_id=_slurm_value(40), het_job_offset=_slurm_value(1), gres_detail=["ppu(IDX:1,2)"],
+             tres_alloc_str="cpu=16"),
+        _job(45, job_state=["PENDING"], tres_req_str=None, tres_per_task="gres/ppu:1", tasks=_slurm_value(4),
+             nodes="", tres_alloc_str="", job_resources={}, gres_detail=[], job_size_str=[]),
+    ]
+
+
+def _outputs(directory: Path, *, accounting_text=SACCT):
+    directory.mkdir(exist_ok=True)
+    partitions = [_planted(_partition())]
+    for field, rows in (("nodes", _nodes()), ("partitions", partitions), ("jobs", _jobs())):
+        (directory / f"{field}.json").write_text(_envelope(field, rows, cluster=CLUSTER))
+    if accounting_text is not None:
+        (directory / "sacct.txt").write_text(accounting_text)
+    return directory
+
+
+def _config(tmp_path, **override):
+    key_file = tmp_path / "secret"
+    if not key_file.exists():
+        key_file.write_text(SHARED_KEY + "\n")
+        key_file.chmod(0o600)
+    path = tmp_path / "push.json"
+    path.write_text(json.dumps({"cluster_id": CLUSTER, "url": "https://monitor.example.invalid/ingest/slurm/x",
+                                "secret_file": str(key_file), **override}))
+    return path
+
+
+def _cluster(**override):
+    return ClusterSettings(**{"id": CLUSTER, "name": "Example", "inbox": True, "secret_env": "GPUMON_TEST_PUSH_SECRET",
+                              "group_feature_prefix": "pool_", "jobs_complete": True, **override})
+
+
+# ── Compatibility with the Monitor ──────────────────────────────────────────
+
+
+def test_sender_runs_the_service_queries(sender):
+    assert dict(sender.SLURM_COMMANDS) == SLURM_COMMANDS
+    assert sender.PARSER == PARSER
+    assert sender.SACCT_FIELDS == accounting.SACCT_FIELDS
+    assert sender.MAX_JSON_BYTES == source_module.MAX_SNAPSHOT_BYTES
+
+
+class _Tracked(dict):
+    """Record every key the normalizer reads, with its path."""
+
+    def __init__(self, value, path, reads):
+        super().__init__({key: _track(item, f"{path}{key}.", reads) for key, item in value.items()})
+        self._path, self._reads = path, reads
+
+    def get(self, key, default=None):
+        self._reads.add(self._path + key)
+        return super().get(key, default)
+
+
+def _track(value, path, reads):
+    return _Tracked(value, path, reads) if isinstance(value, dict) else value
+
+
+def test_allowlist_is_exactly_what_the_normalizer_reads(sender):
+    config = SourceConfig(cluster_id=CLUSTER, group_feature_prefix="pool_")
+    variants = {
+        "nodes": [*_nodes(), _node("node003", gres=None, gres_used=None, tres="cpu=8,gres/gpu=2", tres_used="")],
+        "partitions": [_partition()],
+        "jobs": _jobs(),
+    }
+    normalizers = {"nodes": lambda rows: normalize_nodes(rows, config),
+                   "partitions": normalize_partitions, "jobs": lambda rows: normalize_jobs(rows, config)}
+    for field, records in variants.items():
+        reads = set()
+        normalizers[field]([_track(record, "", reads) for record in records])
+        allowed = set(sender.ALLOWLIST[field])
+        # A read below an allowlisted key (such as `submit_time.number`) is covered by that key, and so is
+        # the read of its parent object (`partition` on the way to `partition.state`).
+        covered = {read for read in reads if any(
+            read == key or read.startswith(key + ".") or key.startswith(read + ".") for key in allowed)}
+        assert covered == reads, f"{field} reads keys the sender drops: {sorted(reads - covered)}"
+        used = {key for key in allowed if any(read == key or read.startswith(key + ".") for read in reads)}
+        assert used == allowed, f"{field} keeps keys nobody reads: {sorted(allowed - used)}"
+        # Dropping everything else changes nothing.
+        kept = [sender.keep(record, sender.TREES[field]) for record in records]
+        assert normalizers[field](kept) == normalizers[field](records)
+
+
+def test_collect_from_dir_and_dry_run_produce_an_accepted_envelope(sender, tmp_path, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(sender.time, "time", lambda: now)
+    outputs = _outputs(tmp_path / "saved")
+    config = _config(tmp_path)
+    sections = tmp_path / "state" / "sections.json"
+    sections.parent.mkdir()
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)]) == 0
+    assert stat.S_IMODE(sections.stat().st_mode) == 0o640
+    text = sections.read_text()
+    for planted in ("current_working_directory", "/home/alice", "run.sh", "HOME=", "standard_output", "#!/bin/sh"):
+        assert planted not in text
+    telemetry = tmp_path / "telemetry.json"
+    telemetry.write_text(json.dumps({"at": now, "ok": True, "gres": "ppu", "extra": "dropped", "nodes": {
+        "node001": [{"index": i, "compute_pct": 5.0, "private": "dropped", "sampled_at": now} for i in range(8)]}}))
+    envelope_path = tmp_path / "envelope.json"
+    assert sender.main(["send", "--config", str(config), "--sections", str(sections), "--telemetry", str(telemetry),
+                        "--dry-run", "--output", str(envelope_path)]) == 0
+    raw = envelope_path.read_bytes()
+    assert b"dropped" not in raw and b"/home/alice" not in raw
+    envelope = Envelope.model_validate_json(raw)
+    snapshot = normalize(envelope, _cluster(card_memory=False), now)
+    assert snapshot.sources["nodes"].state == snapshot.sources["jobs"].state == "ok"
+    assert snapshot.sources["telemetry"].state == "ok" and snapshot.sources["accounting"].state == "ok"
+    assert [job.id for job in snapshot.jobs] == ["41", "42", "43_1", "40+1", "45"]
+    assert {job.id: [(card.node, card.index) for card in job.assigned_cards] for job in snapshot.jobs}["41"] == [
+        ("node001", 0), ("node001", 3)]
+    assert snapshot.finished[0].allocated_gpus == 2
+
+
+def test_sender_envelope_matches_the_source_service(sender, tmp_path, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(sender.time, "time", lambda: now)
+    outputs = _outputs(tmp_path / "saved", accounting_text=None)
+
+    async def command(argv, **kwargs):
+        for field, args in SLURM_COMMANDS.items():
+            if argv == args:
+                return (outputs / f"{field}.json").read_text()
+        raise AssertionError(argv)
+
+    source = SlurmSource(SourceConfig(cluster_id=CLUSTER, group_feature_prefix="pool_", jobs_complete=True),
+                         command=command)
+    asyncio.run(source.poll())
+    config = _config(tmp_path)
+    sections = tmp_path / "sections.json"
+    sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)])
+    envelope = tmp_path / "envelope.json"
+    sender.main(["send", "--config", str(config), "--sections", str(sections), "--dry-run", "--output", str(envelope)])
+    snapshot = normalize(Envelope.model_validate_json(envelope.read_bytes()), _cluster(), now)
+    assert json.loads(snapshot.model_dump_json()) == json.loads(source.body)
+
+
+def test_failed_and_old_sections_are_sent_as_failed(sender, tmp_path, monkeypatch):
+    now = int(time.time())
+    clock = [now - 1000]
+    monkeypatch.setattr(sender.time, "time", lambda: clock[0])
+    outputs = _outputs(tmp_path / "saved")
+    config = _config(tmp_path)
+    sections = tmp_path / "sections.json"
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)]) == 0
+    # The next round cannot read the queue: the last good records stay, marked failed, with their time.
+    (outputs / "jobs.json").write_text("not json")
+    clock[0] = now
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)]) == 1
+    collected = json.loads(sections.read_text())
+    assert collected["jobs"]["ok"] is False and collected["jobs"]["at"] == now - 1000 and collected["jobs"]["rows"]
+    assert collected["nodes"]["ok"] is True and collected["nodes"]["at"] == now
+    collected["nodes"]["at"] = now - 181
+    sections.write_text(json.dumps(collected))
+    envelope = sender.build_envelope(sender.load_config(str(config)), collected, None, now)
+    assert [envelope["sections"][field]["ok"] for field in ("nodes", "partitions", "jobs")] == [False, True, False]
+    assert envelope["sections"]["accounting"]["ok"] is True
+    assert "telemetry" not in envelope
+    snapshot = normalize(Envelope.model_validate(envelope), _cluster(), now)
+    assert snapshot.sources["nodes"].state == snapshot.sources["jobs"].state == "error"
+    assert not snapshot.jobs_complete
+
+
+def test_unreadable_telemetry_is_sent_as_failed(sender, tmp_path):
+    config = sender.load_config(str(_config(tmp_path)))
+    now = int(time.time())
+    for content in ("not json", "[]", json.dumps({"at": now, "ok": True, "gres": "ppu", "nodes": {"node001": [1]}})):
+        (tmp_path / "telemetry.json").write_text(content)
+        envelope = sender.build_envelope(config, {}, str(tmp_path / "telemetry.json"), now)
+        assert envelope["telemetry"] == {"at": None, "ok": False, "nodes": {}}
+    (tmp_path / "telemetry.json").write_text(json.dumps({"at": now - 600, "ok": True, "gres": "ppu", "nodes": {}}))
+    assert sender.build_envelope(config, {}, str(tmp_path / "telemetry.json"), now)["telemetry"]["ok"] is False
+
+
+@pytest.mark.parametrize(("override", "message"), [
+    ({"cluster_id": "bad id"}, "cluster_id"),
+    ({"command_timeout_seconds": 0}, "command_timeout_seconds"),
+    ({"accounting_lookback_hours": True}, "accounting_lookback_hours"),
+    ({"slurm_bin_dir": "bin"}, "slurm_bin_dir"),
+    ({"unknown_key": 1}, "unknown configuration keys"),
+])
+def test_configuration_is_validated(sender, tmp_path, capsys, override, message):
+    config = _config(tmp_path, **override)
+    assert sender.main(["send", "--config", str(config), "--sections", "unused", "--dry-run"]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_commands_are_bounded_and_scrubbed(sender, tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setenv("SQUEUE_USERS", "alice")
+    monkeypatch.setenv("SLURM_CLUSTERS", "other")
+    monkeypatch.setenv("GPUMON_PUSH_SECRET", "x")
+    env = sender.command_env()
+    assert not {"SQUEUE_USERS", "SLURM_CLUSTERS", "GPUMON_PUSH_SECRET"} & set(env) and env["TZ"] == "UTC"
+    assert sender.run_command((sys.executable, "-c", "print('sample')"), 2, 50, env) == "sample\n"
+    with pytest.raises(sender.PushError, match="size limit"):
+        sender.run_command((sys.executable, "-c", "print('x' * 200_000)"), 2, 50, env)
+    started = time.monotonic()
+    with pytest.raises(sender.PushError, match="timed out"):
+        sender.run_command((sys.executable, "-c", "import time; time.sleep(20)"), 0.3, 50, env)
+    assert time.monotonic() - started < 5
+    with pytest.raises(sender.PushError, match="failed"):
+        sender.run_command((sys.executable, "-c", "raise SystemExit(3)"), 2, 50, env)
+
+
+def test_collect_runs_the_configured_binaries(sender, tmp_path):
+    import sys
+
+    outputs = _outputs(tmp_path / "saved")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (("scontrol", "import sys; field = sys.argv[-1]"), ("squeue", "field = 'jobs'"),
+                       ("sacct", "import sys; assert '--allusers' in sys.argv; print(open(OUT + '/sacct.txt').read(), end='')")):
+        script = bin_dir / name
+        tail = "" if name == "sacct" else "print(open(OUT + '/' + field + '.json').read())"
+        script.write_text(f"#!{sys.executable}\nOUT = {str(outputs)!r}\n{body}\n{tail}\n")
+        script.chmod(0o700)
+    config = _config(tmp_path, slurm_bin_dir=str(bin_dir), accounting_lookback_hours=24)
+    sections = tmp_path / "sections.json"
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections)]) == 0
+    collected = json.loads(sections.read_text())
+    assert [collected[field]["ok"] for field in ("nodes", "partitions", "jobs", "accounting")] == [True] * 4
+    assert collected["accounting"]["text"] == SACCT
+    # Accounting is reused until its interval passes.
+    (outputs / "sacct.txt").write_text("")
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections)]) == 0
+    assert json.loads(sections.read_text())["accounting"]["text"] == SACCT
+
+
+# ── Sending ─────────────────────────────────────────────────────────────────
+
+
+def test_secret_file_must_be_private(sender, tmp_path):
+    key_file = tmp_path / "secret"
+    key_file.write_text(SHARED_KEY)
+    for mode in (0o640, 0o604, 0o660):
+        key_file.chmod(mode)
+        with pytest.raises(sender.PushError, match="group or other"):
+            sender.read_secret(str(key_file))
+    key_file.chmod(0o600)
+    assert sender.read_secret(str(key_file)) == SHARED_KEY.encode()
+    link = tmp_path / "link"
+    link.symlink_to(key_file)
+    with pytest.raises(sender.PushError):
+        sender.read_secret(str(link))
+    key_file.write_text("short")
+    with pytest.raises(sender.PushError, match="32"):
+        sender.read_secret(str(key_file))
+    with pytest.raises(sender.PushError, match="absolute"):
+        sender.read_secret("secret")
+
+
+@pytest.mark.parametrize("url", [
+    "http://monitor.example.invalid/ingest", "ftp://monitor.example.invalid/", "https://user:pw@monitor.example.invalid/",
+    "https://monitor.example.invalid/#x", "https:///ingest", None,
+])
+def test_url_must_be_https_or_loopback(sender, url):
+    with pytest.raises(sender.PushError):
+        sender._check_url(url)
+
+
+def test_sender_round_trip_to_the_receiver(sender, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GPUMON_TEST_PUSH_SECRET", SHARED_KEY)
+    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_cluster()])
+    store = SlurmStore(settings.db_path)
+    store.init()
+    receiver = Inbox(store, settings, port=0)
+    port = receiver.start()
+    try:
+        outputs = _outputs(tmp_path / "saved")
+        config = _config(tmp_path, url=f"http://127.0.0.1:{port}/ingest/slurm/{CLUSTER}")
+        sections = tmp_path / "sections.json"
+        sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)])
+        now = int(time.time())
+        monkeypatch.setattr(sender.time, "time", lambda: now)
+        assert sender.main(["send", "--config", str(config), "--sections", str(sections)]) == 0
+        snapshot, failed, _ = store.latest(CLUSTER)
+        assert snapshot.collected_at == now and not failed and len(snapshot.jobs) == 5
+        # The same second again is not newer than the stored snapshot.
+        assert sender.main(["send", "--config", str(config), "--sections", str(sections)]) == 1
+        assert "answered 409" in capsys.readouterr().err
+        (tmp_path / "secret").write_text("another-shared-key-of-enough-length-0000000")
+        monkeypatch.setattr(sender.time, "time", lambda: now + 1)
+        assert sender.main(["send", "--config", str(config), "--sections", str(sections)]) == 1
+        err = capsys.readouterr().err
+        assert "answered 401" in err and SHARED_KEY not in err
+    finally:
+        receiver.close()
+
+
+# ── Python 3.6 ──────────────────────────────────────────────────────────────
+
+NEWER_NAMES = {"removeprefix", "removesuffix", "fromisoformat", "isascii", "capture_output", "breakpoint",
+               "create_task", "get_running_loop"}
+NEWER_MODULES = {"dataclasses", "contextvars", "zoneinfo", "tomllib", "graphlib", "importlib.resources"}
+
+
+def test_sender_is_python_3_6_syntax():
+    source = SENDER_PATH.read_text()
+    tree = ast.parse(source, feature_version=(3, 6))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module != "__future__" or all(alias.name != "annotations" for alias in node.names)
+            assert node.module not in NEWER_MODULES
+        if isinstance(node, ast.Import):
+            assert not {alias.name for alias in node.names} & NEWER_MODULES
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in NEWER_NAMES, node.attr
+        if isinstance(node, ast.keyword):
+            assert node.arg not in NEWER_NAMES | {"text"}, node.arg
+        if isinstance(node, ast.Name):
+            assert node.id not in NEWER_NAMES, node.id
+        if isinstance(node, (ast.AsyncFunctionDef, ast.NamedExpr)):
+            raise AssertionError("async code or assignment expressions")
+        if isinstance(node, ast.JoinedStr):
+            # f"{value=}" (3.8) leaves the expression text and "=" in front of the field.
+            segment = ast.get_source_segment(source, node) or ""
+            assert not re.search(r"=\s*(![rsa])?\s*(:[^{}]*)?}", segment), segment
+        if isinstance(node, ast.FunctionDef):
+            assert not node.args.posonlyargs
+            assert not any(isinstance(item, ast.Subscript) for item in node.decorator_list)
+        if isinstance(node, (ast.AnnAssign,)) or getattr(node, "returns", None) is not None:
+            raise AssertionError("annotations are kept out of the 3.6 sender")
+
+
+def test_sender_example_config_is_valid(sender):
+    example = SENDER_PATH.parent / "push.example.json"
+    config = sender.load_config(str(example))
+    assert config["cluster_id"] == CLUSTER and os.path.isabs(config["secret_file"])

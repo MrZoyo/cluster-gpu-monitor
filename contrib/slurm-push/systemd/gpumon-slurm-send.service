@@ -1,0 +1,27 @@
+# Signs the collected fields, adds the optional per-card digest and posts them to GPU Monitor.
+# Starting it first runs the collect step; a failed collect still sends, with its sections marked failed.
+[Unit]
+Description=Send Slurm state to GPU Monitor
+Wants=gpumon-slurm-collect.service
+After=gpumon-slurm-collect.service network-online.target
+
+[Service]
+Type=oneshot
+User=gpumon-push
+Group=gpumon-push
+# Drop --telemetry when there is no per-card digest.
+ExecStart=/usr/bin/python3 /opt/gpumon-slurm-push/gpumon_slurm_push.py send \
+    --config /etc/gpumon-slurm-push/push.json --sections /var/lib/gpumon-slurm-push/sections.json \
+    --telemetry /var/lib/gpumon-slurm-push/telemetry.json
+TimeoutStartSec=60
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=

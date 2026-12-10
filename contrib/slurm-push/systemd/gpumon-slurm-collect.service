@@ -1,0 +1,30 @@
+# Runs the read-only Slurm queries and writes the kept fields for the send step.
+# It needs an identity that may read every job (for example with PrivateData=jobs set),
+# so it runs privileged, but it never talks to GPU Monitor.
+[Unit]
+Description=Collect Slurm state for GPU Monitor
+
+[Service]
+Type=oneshot
+User=root
+# Files it writes belong to this group, so the unprivileged send step can read them (mode 0640).
+Group=gpumon-push
+ExecStart=/usr/bin/python3 /opt/gpumon-slurm-push/gpumon_slurm_push.py collect \
+    --config /etc/gpumon-slurm-push/push.json --output /var/lib/gpumon-slurm-push/sections.json
+StateDirectory=gpumon-slurm-push
+StateDirectoryMode=0750
+UMask=0027
+TimeoutStartSec=120
+# No route outside the cluster. Replace the placeholder with the addresses of slurmctld and
+# slurmdbd (sacct talks to slurmdbd); localhost covers MUNGE and a local resolver.
+IPAddressDeny=any
+IPAddressAllow=localhost
+# IPAddressAllow=<slurmctld address> <slurmdbd address>
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/gpumon-slurm-push
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

@@ -1,0 +1,62 @@
+# Slurm push sender
+
+`gpumon_slurm_push.py` sends a cluster's Slurm state to GPU Monitor when the Monitor cannot reach
+into the cluster and the cluster cannot run the source service. It is one file, uses only the
+Python standard library, and runs on Python 3.6 and later. It parses nothing: it keeps an
+allowlist of raw fields and GPU Monitor normalizes them. See [push mode](../../docs/SLURM.en.md#push-mode).
+
+## Steps
+
+`collect` runs the same read-only queries as the source service (`scontrol show nodes`,
+`scontrol show partitions`, `squeue --states=all`, all with `--json=v0.0.45`, and an optional
+bounded `sacct`), each with a timeout and an output cap and a scrubbed environment. It keeps only
+the fields GPU Monitor reads; command lines, working directories, scripts, environment and output
+paths are dropped. It writes the result atomically with mode 0640. A query that fails keeps its
+last good records, marked failed.
+
+```sh
+python3 gpumon_slurm_push.py collect --config push.json --output /var/lib/gpumon-slurm-push/sections.json
+```
+
+`send` builds the envelope, gzips it, signs it with the shared secret and posts it. TLS is
+verified, redirects and ambient proxies are not followed, and any failure exits non-zero. A
+section older than `max_section_age_seconds` (accounting: plus `accounting_interval_seconds`) is
+sent marked failed.
+
+```sh
+python3 gpumon_slurm_push.py send --config push.json --sections /var/lib/gpumon-slurm-push/sections.json \
+    [--telemetry telemetry.json] [--dry-run [--output envelope.json]]
+```
+
+`collect --from-dir DIR` reads saved `nodes.json`, `partitions.json`, `jobs.json` and an optional
+`sacct.txt` instead of running commands, and `send --dry-run` writes the envelope instead of
+posting it. Together they let you check a cluster's output offline.
+
+## Configuration
+
+Copy [push.example.json](push.example.json). `url` is the Monitor's `/ingest/slurm/<cluster_id>`
+address behind its reverse proxy; `https://` is required except on loopback. `secret_file` is an
+absolute path to a regular file of at least 32 bytes with no group or other access, holding the
+same value as the Monitor's `secret_env` variable (for example `openssl rand -hex 32`). `ca_file`
+names a private CA bundle if needed. `accounting_lookback_hours = 0` leaves accounting off;
+otherwise `sacct` runs at most once per `accounting_interval_seconds`.
+
+## Per-card digest
+
+`--telemetry FILE` adds per-card readings that the site already has. `index` must be the Slurm
+GRES device index of the GRES named in `gres`, so GPU Monitor attributes cards to jobs directly.
+Unknown readings are `null`; keys other than these are dropped. An unreadable digest is sent as
+failed and the rest still goes out.
+
+```json
+{"at": 1796000000, "ok": true, "gres": "ppu",
+ "nodes": {"node01": [{"index": 0, "uuid": null, "model": null, "compute_pct": 12.5,
+                       "memory_used_mib": null, "memory_total_mib": null, "sampled_at": 1796000000}]}}
+```
+
+## systemd
+
+[systemd/](systemd/) splits the work: `gpumon-slurm-collect.service` runs privileged with no route
+outside the cluster, and `gpumon-slurm-send.service` runs as an unprivileged `gpumon-push` user that
+can read the sections file and the secret but not Slurm. The timer starts the send unit every two
+minutes, which runs the collect unit first.
