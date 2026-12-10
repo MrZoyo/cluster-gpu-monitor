@@ -13,7 +13,8 @@ bounded `sacct`), each with a timeout and an output cap and a scrubbed environme
 the fields GPU Monitor reads; command lines, working directories, scripts, environment and output
 paths are dropped. A count or time keeps only `set`, `infinite` and `number`, an object or list
 found inside a kept field is sent empty, and every warning text except Slurm's `Zero jobs to dump`
-is sent as `null`, so only the number of warnings goes out. It writes the result atomically with mode 0640. A query that fails, including
+is sent as `null`, so only the number of warnings goes out. A string longer than 16,384 characters,
+which GPU Monitor would not read, is sent as an empty object. It writes the result atomically with mode 0640. A query that fails, including
 one that exits 0 but whose JSON lists errors, keeps its last good records and their time, marked
 failed, and `collect` exits non-zero.
 
@@ -51,7 +52,7 @@ run, also when that run failed. A failed `sacct` makes `collect` exit non-zero i
 `--telemetry FILE` adds per-card readings that the site already has. `index` must be the Slurm
 GRES device index of the GRES named in `gres`, so GPU Monitor attributes cards to jobs directly.
 Unknown readings are `null`; keys other than these are dropped. An unreadable digest is sent as
-failed and the rest still goes out.
+failed and the rest still goes out. So is a digest of more than 16,384 cards, GPU Monitor's limit.
 
 Take the digest BEFORE the queue query of each cycle, that is before `collect` starts (for example
 from a unit ordered `Before=gpumon-slurm-collect.service`). A card read after the queue was read

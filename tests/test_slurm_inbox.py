@@ -156,6 +156,15 @@ def test_receiver_rejects_job_hostlists_beyond_the_expansion_budget(inbox):
     assert store.latest(CLUSTER)[0] is None
 
 
+def test_receiver_refuses_a_hostile_structure_with_413(inbox):
+    from gpumon.slurm.envelope import MAX_JSON_CONTAINERS
+    from test_slurm_envelope import _hostile
+
+    _, store, port = inbox
+    assert _post(port, _hostile(b"[]", MAX_JSON_CONTAINERS + 1))[0] == 413
+    assert store.latest(CLUSTER)[0] is None
+
+
 def test_inflate_never_exceeds_the_limit():
     data = gzip.compress(b"\0" * 10_000_000)
     with pytest.raises(collector.Rejected) as rejected:

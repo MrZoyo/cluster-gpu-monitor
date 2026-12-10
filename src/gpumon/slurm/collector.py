@@ -20,7 +20,7 @@ from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .config import ClusterSettings, SlurmSettings, load_slurm_settings
-from .envelope import Envelope, normalize
+from .envelope import normalize, parse_envelope
 from .model import MAX_SNAPSHOT_BYTES, Snapshot
 from .source import SnapshotTooLarge
 from .store import SlurmStore
@@ -220,10 +220,12 @@ class Inbox:
         if encoding not in ("gzip", "identity"):
             return 415
         # Bounded here: MAX_CONNECTIONS wire bodies of MAX_WIRE_BYTES being read, and one envelope at a
-        # time beyond that. Its JSON is at most MAX_SNAPSHOT_BYTES; its parsed objects grow with that
-        # JSON, its job hostlists expand to at most MAX_JOB_NODE_NAMES names, its job cards to at most
-        # MAX_JOB_CARDS indices, and attribution keeps one owner per sampled card. No total in bytes is
-        # enforced; parsing alone takes several times the JSON size.
+        # time beyond that. Its JSON is at most MAX_SNAPSHOT_BYTES with at most MAX_JSON_CONTAINERS and
+        # MAX_JSON_SEPARATORS (checked before parsing) and MAX_TELEMETRY_CARDS; raw strings over
+        # MAX_FIELD_CHARS are not split; job hostlists and cards stay within their budgets. No total in
+        # bytes is enforced. Measured on macOS for the largest accepted envelopes (1024 nodes with 5000
+        # jobs and 8192 cards, or 3500 jobs and 16384 cards), parse to storage: about 250 MiB peak RSS,
+        # of which about 45 MiB is the idle process, and about 115 MiB traced by tracemalloc.
         with self._work:
             return self._store(cluster, body, encoding == "gzip")
 
@@ -233,7 +235,7 @@ class Inbox:
         elif len(body) > MAX_SNAPSHOT_BYTES:
             return 413
         try:
-            envelope = Envelope.model_validate_json(body)
+            envelope = parse_envelope(body)
             if envelope.cluster_id != cluster.id:
                 return 422
             snapshot = normalize(envelope, cluster, int(time.time()))

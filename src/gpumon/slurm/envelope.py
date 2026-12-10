@@ -6,6 +6,7 @@ may add a per-card digest. All parsing happens here, with the functions the sour
 from __future__ import annotations
 
 import csv
+import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -14,7 +15,7 @@ from .accounting import parse_sacct
 from .config import ClusterSettings
 from .model import ClusterID, Snapshot, Time
 from .source import (
-    MAX_CARDS_PER_NODE, MAX_NODES, MAX_ROWS, SLURM_COMMANDS, SLURM_OUTPUT_LIMIT, GresName, SourceConfig,
+    MAX_CARDS_PER_NODE, MAX_JOB_NODE_NAMES, MAX_NODES, MAX_ROWS, SLURM_COMMANDS, SLURM_OUTPUT_LIMIT, GresName, SourceConfig,
     NameBudget, SnapshotTooLarge, SourceError, _cards, _metric, build_snapshot, normalize_section, slurm_section, telemetry_state,
     validate_rows,
 )
@@ -23,6 +24,24 @@ ENVELOPE_KIND = "gpumon-slurm-raw"
 MAX_FUTURE_S = 150
 # Clock skew allowed between the card digest and the queue query, which may run on different hosts.
 ATTRIBUTION_SKEW_S = 5
+# Cards in one digest: 1024 nodes of 16. The sender sends a larger digest as failed.
+MAX_TELEMETRY_CARDS = 16_384
+# What the largest legitimate envelope can hold, counted outside strings before any JSON parsing,
+# from the fields the sender keeps. Containers: a node record with 3 lists and 4 count objects (8),
+# a job record with 3 lists, 2 resource objects and 12 count objects (18), a partition record (4),
+# a list per telemetry node and an object per card, and the frame. Separators: per node up to 128
+# keys and list items (20 for keys, the rest for partitions, features and states), per job 96 (53 for
+# keys, the rest for states and sizes) plus one gres_detail entry per job node name, per partition
+# 16, per card 7, per telemetry node 1, and the frame with its warnings.
+MAX_JSON_CONTAINERS = (8 * MAX_ROWS["nodes"] + 18 * MAX_ROWS["jobs"] + 4 * MAX_ROWS["partitions"]
+                       + MAX_NODES + MAX_TELEMETRY_CARDS + 64)
+MAX_JSON_SEPARATORS = (128 * MAX_ROWS["nodes"] + 96 * MAX_ROWS["jobs"] + MAX_JOB_NODE_NAMES
+                       + 16 * MAX_ROWS["partitions"] + 7 * MAX_TELEMETRY_CARDS + MAX_NODES + 512)
+# In valid JSON every string is a key or a value, so there are at most two per separator or container.
+MAX_JSON_STRINGS = 2 * (MAX_JSON_CONTAINERS + MAX_JSON_SEPARATORS) + 2
+# A JSON string, ended by its closing quote or by the end of the input. Possessive, so the scan keeps
+# no state per character and never backtracks.
+JSON_STRING = re.compile(rb'"[^"\\]*+(?:\\.[^"\\]*+)*+(?:"|\\?\Z)')
 Text = Annotated[str, Field(max_length=512)]
 Reading = Annotated[float, Field(allow_inf_nan=False)]
 
@@ -84,6 +103,8 @@ class Telemetry(_Timed):
     def bounded_nodes(self):
         if any(len(cards) > MAX_CARDS_PER_NODE for cards in self.nodes.values()):
             raise ValueError("too many cards on one node")
+        if sum(len(cards) for cards in self.nodes.values()) > MAX_TELEMETRY_CARDS:
+            raise ValueError("too many cards in the digest")
         if self.ok and self.gres is None:
             raise ValueError("successful telemetry names its GRES")
         return self
@@ -96,6 +117,35 @@ class Envelope(_Strict):
     collected_at: Time
     sections: Sections
     telemetry: Telemetry | None = None
+
+
+def parse_envelope(data: bytes) -> Envelope:
+    """Validate an envelope's JSON after refusing, unparsed, a structure no cluster needs.
+
+    Raises SnapshotTooLarge for such a structure and ValueError for an invalid envelope.
+    """
+    if not _structure_fits(data):
+        raise SnapshotTooLarge("Slurm envelope structure exceeds what a cluster needs")
+    return Envelope.model_validate_json(data)
+
+
+def _structure_fits(data: bytes) -> bool:
+    containers = data.count(b"[") + data.count(b"{")
+    separators = data.count(b",")
+    if containers <= MAX_JSON_CONTAINERS and separators <= MAX_JSON_SEPARATORS:
+        return True  # These counts include string contents, so they bound the structure from above.
+    containers = separators = strings = end = 0
+    for match in JSON_STRING.finditer(data):
+        start = match.start()
+        containers += data.count(b"[", end, start) + data.count(b"{", end, start)
+        separators += data.count(b",", end, start)
+        strings += 1
+        end = match.end()
+        if containers > MAX_JSON_CONTAINERS or separators > MAX_JSON_SEPARATORS or strings > MAX_JSON_STRINGS:
+            return False
+    containers += data.count(b"[", end) + data.count(b"{", end)
+    separators += data.count(b",", end)
+    return containers <= MAX_JSON_CONTAINERS and separators <= MAX_JSON_SEPARATORS
 
 
 def source_config(cluster: ClusterSettings) -> SourceConfig:

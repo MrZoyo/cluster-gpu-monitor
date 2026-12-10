@@ -29,6 +29,8 @@ TELEMETRY_OUTPUT_LIMIT = 128 * 1024
 MAX_NODES = 1024
 MAX_ROWS = {"nodes": MAX_NODES, "jobs": 5000, "partitions": 128, "accounting": 5000}
 MAX_CARDS_PER_NODE = 256
+# Longest raw string the normalizer splits or keeps (hostlists, GRES, TRES, names); longer is invalid.
+MAX_FIELD_CHARS = 16_384
 # Budgets for one pushed jobs section; the source service reads its own controller and has none.
 # Node names expanded from the hostlists of one jobs section. A running job names its nodes twice
 # (`nodes` and `job_resources.nodes.list`), so this admits 32 jobs that each span MAX_NODES nodes,
@@ -93,7 +95,7 @@ class SourceError(ValueError):
 
 
 class SnapshotTooLarge(SourceError):
-    """The serialized snapshot would exceed MAX_SNAPSHOT_BYTES, or its jobs the expansion budget."""
+    """The snapshot would exceed MAX_SNAPSHOT_BYTES, or a pushed envelope a structure or job budget."""
 
 
 class NameBudget:
@@ -183,7 +185,7 @@ def _time(value: object) -> int | None:
 
 
 def _text(value: object) -> str | None:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) > MAX_FIELD_CHARS:
         return None
     return "".join(char for char in value.strip()[:240] if char.isprintable()) or None
 
@@ -235,7 +237,7 @@ def _hostlist(value: object, budget: NameBudget | None = None) -> list[str]:
     """Expand a bounded Slurm hostlist while retaining allocation order."""
     if value in (None, "", "(null)"):
         return []
-    if not isinstance(value, str) or len(value) > 16_384:
+    if not isinstance(value, str) or len(value) > MAX_FIELD_CHARS:
         raise SourceError("invalid Slurm hostlist")
     names = []
     for token in _split_outside(value, "[", "]"):
@@ -276,7 +278,7 @@ def _gres(value: object, names: tuple[str, ...]) -> list[tuple[str, int, str | N
     """Parse `ppu:2(IDX:0,3)`, `ppu(IDX:0,3)` and typed GRES without splitting index lists."""
     if value == "":
         return []
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) > MAX_FIELD_CHARS:
         return None
     try:
         items = _split_outside(value, "(", ")")
@@ -311,7 +313,7 @@ def _gres(value: object, names: tuple[str, ...]) -> list[tuple[str, int, str | N
 
 
 def _tres(value: object) -> dict[str, int | None] | None:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) > MAX_FIELD_CHARS:
         return None
     fields = {}
     for item in value.split(",") if value else []:
@@ -327,7 +329,7 @@ MEMORY_UNITS = {"": 1, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1024**2, "P": 1024
 
 def _tres_memory(value: object) -> int | None:
     """MiB from the `mem` entry of a TRES string such as `cpu=8,mem=64G,node=1`."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) > MAX_FIELD_CHARS:
         return None
     amounts = [item.strip()[4:] for item in value.split(",") if item.strip().startswith("mem=")]
     match = re.fullmatch(r"([0-9]{1,10}(?:\.[0-9]{1,3})?)([KMGTP]?)", amounts[0]) if len(amounts) == 1 else None

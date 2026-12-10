@@ -177,7 +177,12 @@ jobs together may expand to at most 65,536 node names (64 × 1024: enough for 50
 each, or 32 jobs that each span 1024 nodes), and the card indices all jobs hold to at most 262,144
 (1024 nodes × 256 cards, since a card belongs to one job at a time). Beyond either, the push is
 rejected with 413 before any snapshot is built, and the log names which limit. Both limits apply to
-pushes only; the source service reads its own controller and has none. Success is 204.
+pushes only; the source service reads its own controller and has none. Before parsing the JSON, the
+Monitor counts the arrays, objects and commas outside strings and answers 413 when they exceed what
+the largest legitimate envelope needs (derived from 1024 nodes, 5000 jobs, 128 partitions and the
+digest cap). A digest may hold at most 16,384 cards in all; a larger one gets the whole push 422 (the
+sender sends it as failed first). A raw hostlist, GRES, TRES or other string longer than 16,384
+characters counts as unreadable and is not split. Success is 204.
 
 Monitor-side settings (each cluster takes exactly one of `source_url`, `replay_file` and
 `inbox = true`):

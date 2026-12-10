@@ -70,6 +70,9 @@ OUTPUT_LIMIT = 16 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_WIRE_BYTES = 2 * 1024 * 1024
 MAX_WARNINGS = 64
+# GPU Monitor's limits: the cards of one digest, and the longest raw string it reads.
+MAX_TELEMETRY_CARDS = 16384
+MAX_FIELD_CHARS = 16384
 MIN_SECRET_LENGTH = 32
 # Kept in the sections file beside the sections, so a failed sacct also waits its interval; never sent.
 ACCOUNTING_ATTEMPT = "accounting_attempted_at"
@@ -114,8 +117,9 @@ TREES = dict((field, _tree(paths)) for field, paths in ALLOWLIST.items())
 
 
 def _bare(value):
-    # GPU Monitor reads only the type of an object or a list found where it expects a scalar.
-    if isinstance(value, dict):
+    # GPU Monitor reads only the type of an object or a list found where it expects a scalar, and
+    # treats a string longer than MAX_FIELD_CHARS like such an object.
+    if isinstance(value, dict) or (isinstance(value, str) and len(value) > MAX_FIELD_CHARS):
         return {}
     if isinstance(value, list):
         return []
@@ -388,6 +392,8 @@ def load_telemetry(path, now, max_age):
             nodes[name] = [dict((key, card[key]) for key in CARD_KEYS if key in card) for card in cards]
             if any(isinstance(item, (dict, list)) for card in nodes[name] for item in card.values()):
                 raise PushError("telemetry card readings must be plain values")
+        if sum(len(cards) for cards in nodes.values()) > MAX_TELEMETRY_CARDS:
+            raise PushError("telemetry has more than {} cards".format(MAX_TELEMETRY_CARDS))
         if data.get("gres") is not None and not isinstance(data["gres"], str):
             raise PushError("telemetry gres must be a name")
     except PushError as error:

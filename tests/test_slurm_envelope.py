@@ -458,3 +458,123 @@ def test_inbox_settings_load_from_toml(tmp_path, monkeypatch):
     monkeypatch.setenv("GPUMON_SLURM_CONFIG", str(path))
     with pytest.raises(ValueError, match="loopback"):
         load_slurm_settings()
+
+
+# ── Bounded memory for a signed envelope ────────────────────────────────────
+
+
+def _count(value):
+    return {"set": True, "infinite": False, "number": value}
+
+
+def _largest(cards=8192, jobs=5000, per_node=8):
+    """The largest legitimate envelope: 1024 nodes, 128 partitions and every field the sender keeps."""
+    nodes = [_node(f"node{i:04d}", features=["pool_rack%d" % (i // 32), "x86_64", "ib", "nvme"],
+                   gres=f"ppu:{per_node}(S:0-1)", gres_used=f"ppu:{per_node}(IDX:0-{per_node - 1})",
+                   tres=f"cpu=128,mem=1000G,billing=128,gres/ppu={per_node}", tres_used="cpu=64,mem=500G",
+                   state=["MIXED"], reason=None, partitions=["train", "debug", "long"], real_memory=_count(1024000),
+                   alloc_memory=_count(512000), cpus=_count(128), alloc_cpus=_count(64)) for i in range(1, 1025)]
+    for node in nodes:
+        del node["address"]
+    rows = []
+    for j in range(jobs):
+        running = j < 4000
+        node = f"node{j % 1024 + 1:04d}"
+        rows.append({
+            "job_id": _count(100000 + j), "array_job_id": _count(0), "array_task_id": _count(None),
+            "het_job_id": _count(0), "het_job_offset": _count(0), "job_state": ["RUNNING" if running else "PENDING"],
+            "nodes": node if running else "", "tres_req_str": "cpu=16,mem=64G,node=1,billing=16,gres/ppu=1",
+            "tres_alloc_str": "cpu=16,mem=64G,node=1,billing=16,gres/ppu=1" if running else "",
+            "tres_per_job": "", "tres_per_node": "gres/ppu:1", "tres_per_socket": "", "tres_per_task": "",
+            "tasks": _count(1), "node_count": _count(1), "max_nodes": _count(1), "job_size_str": [],
+            "job_resources": {"nodes": {"list": node}, "cpus": _count(16)} if running else {},
+            "gres_detail": [f"ppu:1(IDX:{j // 1024})"] if running else [], "name": "training-run-%05d" % j,
+            "user_name": "user%03d" % (j % 300), "account": "group-%02d" % (j % 40), "partition": "train",
+            "qos": "normal", "state_reason": "None" if running else "Resources", "cpus": _count(16),
+            "submit_time": _count(NOW - 7200), "start_time": _count(NOW - 3600 if running else 0)})
+    partitions = [{"name": f"part{i:03d}", "partition": {"state": ["UP"]}, "nodes": {"configured": "node[0001-1024]"}}
+                  for i in range(128)]
+    telemetry = _telemetry({f"node{i:04d}": [
+        {"index": c, "uuid": f"PPU-{i:04d}-{c:02d}-0123456789abcdef", "model": "Example PPU", "compute_pct": 37.5,
+         "memory_used_mib": 40960.0, "memory_total_mib": 98304.0, "sampled_at": NOW - 30} for c in range(per_node)]
+        for i in range(1, cards // per_node + 1)})
+    return _raw(nodes=nodes, jobs=rows, partitions=partitions, telemetry=telemetry)
+
+
+def _body(raw):
+    return json.dumps(raw, separators=(",", ":")).encode()
+
+
+@pytest.mark.parametrize("raw", [_largest(), _largest(cards=16384, jobs=3500, per_node=16)])
+def test_the_largest_legitimate_envelopes_are_accepted(raw):
+    from gpumon.slurm.envelope import parse_envelope
+    from gpumon.slurm.model import MAX_SNAPSHOT_BYTES
+
+    body = _body(raw)
+    assert len(body) <= MAX_SNAPSHOT_BYTES
+    snapshot = normalize(parse_envelope(body), _inbox_cluster(jobs_complete=True), NOW)
+    assert len(snapshot.nodes) == 1024 and len(snapshot.jobs) == len(raw["sections"]["jobs"]["rows"])
+    assert sum(len(node.cards) for node in snapshot.nodes) == sum(map(len, raw["telemetry"]["nodes"].values()))
+
+
+def _hostile(unit, count, *, top_level=False):
+    body = _body(_raw())
+    filler = b'"zz":[' + b",".join([unit] * count) + b"],"
+    if top_level:
+        return b"{" + filler + body[1:]
+    marker = b'"rows":[{'
+    at = body.index(marker) + len(marker)
+    return body[:at] + filler + body[at:]
+
+
+@pytest.mark.parametrize(("unit", "limit", "top_level"), [
+    (b"[]", "MAX_JSON_CONTAINERS", False), (b"{}", "MAX_JSON_CONTAINERS", False), (b"[[]]", "MAX_JSON_CONTAINERS", True),
+    (b"1.5", "MAX_JSON_SEPARATORS", False), (b'"ab"', "MAX_JSON_SEPARATORS", False), (b"[" * 60 + b"]" * 60, None, False),
+])
+def test_hostile_structure_is_refused_before_any_json_parsing(monkeypatch, unit, limit, top_level):
+    from gpumon.slurm import envelope as envelope_module
+
+    count = getattr(envelope_module, limit) + 1 if limit else 20_000
+    parsed = []
+    monkeypatch.setattr(envelope_module.Envelope, "model_validate_json", classmethod(lambda cls, data: parsed.append(1)))
+    with pytest.raises(source_module.SnapshotTooLarge):
+        envelope_module.parse_envelope(_hostile(unit, count, top_level=top_level))
+    assert parsed == []
+
+
+def test_separators_inside_strings_do_not_count():
+    from gpumon.slurm.envelope import MAX_JSON_SEPARATORS, parse_envelope
+
+    names = "," * 400
+    jobs = [_job(job_id, name=names, gres_detail=[]) for job_id in range(1, 2501)]
+    body = _body(_raw(jobs=jobs))
+    assert body.count(b",") > MAX_JSON_SEPARATORS
+    assert len(normalize(parse_envelope(body), _inbox_cluster(), NOW).jobs) == 2500
+
+
+def test_digests_beyond_the_card_cap_are_refused_before_normalization(monkeypatch):
+    from gpumon.slurm import envelope as envelope_module
+    from gpumon.slurm.envelope import MAX_TELEMETRY_CARDS, parse_envelope
+
+    nodes = [_node(f"node{i:04d}", gres="ppu:256") for i in range(1, 66)]
+    telemetry = _telemetry({f"node{i:04d}": [{"index": c} for c in range(256)] for i in range(1, 66)})
+    assert sum(map(len, telemetry["nodes"].values())) > MAX_TELEMETRY_CARDS
+    with pytest.raises(ValueError, match="too many cards"):
+        parse_envelope(_body(_raw(nodes=nodes, telemetry=telemetry)))
+
+
+@pytest.mark.parametrize("field", ["gres_detail", "tres_req_str", "tres_alloc_str", "tres_per_node", "nodes"])
+def test_long_raw_strings_are_never_split(monkeypatch, field):
+    from gpumon.slurm.source import MAX_FIELD_CHARS
+
+    split = []
+    original = source_module._split_outside
+    monkeypatch.setattr(source_module, "_split_outside", lambda value, *args: split.append(len(value)) or original(value, *args))
+    long = ",".join(["ppu:1"] * (MAX_FIELD_CHARS // 6 + 1))
+    job = _job(**{field: [long] if field == "gres_detail" else long})
+    if field == "nodes":
+        with pytest.raises(ValueError):
+            _normalize(_raw(jobs=[job]))
+    else:
+        _normalize(_raw(jobs=[job]))
+    assert all(length <= MAX_FIELD_CHARS for length in split)

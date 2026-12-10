@@ -93,6 +93,9 @@ def test_sender_runs_the_service_queries(sender):
     assert sender.PARSER == PARSER
     assert sender.SACCT_FIELDS == accounting.SACCT_FIELDS
     assert sender.MAX_JSON_BYTES == source_module.MAX_SNAPSHOT_BYTES
+    assert sender.MAX_FIELD_CHARS == source_module.MAX_FIELD_CHARS
+    from gpumon.slurm.envelope import MAX_TELEMETRY_CARDS
+    assert sender.MAX_TELEMETRY_CARDS == MAX_TELEMETRY_CARDS
 
 
 class _Tracked(dict):
@@ -153,6 +156,20 @@ def test_kept_leaves_carry_no_nested_objects(sender):
     assert "/home/alice" not in json.dumps(kept)
     assert kept["job_resources"] == {"nodes": {"list": "node001"}, "cpus": 16}
     config = SourceConfig(cluster_id=CLUSTER)
+    assert normalize_jobs([kept], config) == normalize_jobs([job], config)
+
+
+def test_over_long_strings_are_sent_as_the_receiver_reads_them(sender):
+    long = "x," * sender.MAX_FIELD_CHARS
+    job = _job(name=long, nodes=long, gres_detail=[long], tres_req_str=long, tres_per_node=long)
+    kept = sender.keep(job, sender.TREES["jobs"])
+    assert kept["name"] == kept["nodes"] == kept["tres_req_str"] == {} and kept["gres_detail"] == [{}]
+    config = SourceConfig(cluster_id=CLUSTER)
+    with pytest.raises(ValueError):
+        normalize_jobs([job], config)
+    with pytest.raises(ValueError):
+        normalize_jobs([kept], config)
+    del job["nodes"], kept["nodes"]
     assert normalize_jobs([kept], config) == normalize_jobs([job], config)
 
 
@@ -288,6 +305,8 @@ def test_unreadable_telemetry_is_sent_as_failed(sender, tmp_path):
     now = int(time.time())
     for content in ("not json", "[]", json.dumps({"at": now, "ok": True, "gres": "ppu", "nodes": {"node001": [1]}}),
                     json.dumps({"at": now, "ok": True, "gres": {"name": "ppu"}, "nodes": {}}),
+                    json.dumps({"at": now, "ok": True, "gres": "ppu", "nodes": {
+                        f"node{i:04d}": [{"index": c} for c in range(256)] for i in range(65)}}),
                     json.dumps({"at": now, "ok": True, "gres": "ppu", "nodes": {"node001": [{"index": 0, "model": {}}]}})):
         (tmp_path / "telemetry.json").write_text(content)
         envelope = sender.build_envelope(config, {}, str(tmp_path / "telemetry.json"), now)
