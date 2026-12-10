@@ -4,10 +4,10 @@
 
 The optional Slurm module is disabled by default. Once enabled, each page reads the snapshot of
 one cluster. With several clusters configured, switch between them at the top of the Slurm page;
-the home page has a card per cluster with its allocation, measured compute mean and running and
-queued job counts. The Slurm page has Overview, Nodes and Jobs tabs, plus Finished jobs and
-Ranking when they are enabled. The overview opens with the allocation of accelerators, CPUs and
-memory and the job counts. On the left, a per-card heatmap by hardware group; each node block also
+the home page has a card per cluster with its allocation, cluster utilization (measured compute
+across all cards) and running and queued job counts. The Slurm page has Overview, Nodes and Jobs tabs, plus Finished jobs and
+Ranking when they are enabled. The overview opens with the accelerator allocation, the compute mean on
+cards held by jobs, the cluster utilization, the allocation of CPUs and memory, and the job counts. On the left, a per-card heatmap by hardware group; each node block also
 carries the share of its CPUs and memory that is allocated. On the right, a job panel draws running
 and queued jobs as blocks of squares, one square per card, and pointing at a job marks its nodes
 and cards. When the job panel is longer than the screen, the heatmap stays on screen while the

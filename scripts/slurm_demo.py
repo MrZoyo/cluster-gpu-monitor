@@ -22,7 +22,7 @@ TREND_HOURS = 6  # the overview chart asks for six hours
 CARD_HOURS = 1   # per-card charts ask for one
 HOUR, DAY = 3600, 86400
 SEED = 20261210  # finished jobs are random but repeatable for the same export time
-HISTORY_LIMIT = 200  # what /history returns by default
+HISTORY_LIMIT = 1000  # what the finished-jobs page asks /history for
 
 
 def _minute(ts: float) -> int:
@@ -146,7 +146,7 @@ BIG_USERS = [  # user, account, usual card counts, job names, relative frequency
 
 
 def _big_history(rng, end: int) -> list[dict]:
-    """A large busy cluster: far more than /history returns, so the history page shows the latest 200 (truncated)."""
+    """A large busy cluster: two weeks of finished jobs from a dozen users, enough to fill the timeline and the day groups."""
     ledger = _Ledger(512, "big", end)
     for n in range(10):
         ledger.add(rng, user="demo-grace", account="demo-speech", name=f"演示 · 声学参数扫描 #{n + 1:02d}", gpus=2,
@@ -211,7 +211,7 @@ def _big_jobs() -> list[tuple]:
 # CPUs, mean compute %, share of card memory in use, queue reason.
 # demo-ppu has hardware groups and every optional feature. demo-nvidia is a plain cluster without
 # groups, accounting, idle notices or documentation links, so both shapes of the page stay covered.
-# demo-big has 64 nodes in eight racks: the compact heatmap and a history long enough to be truncated.
+# demo-big has 64 nodes in eight racks: the compact heatmap and two weeks of finished jobs.
 # It is shaped like a push-mode cluster: its card telemetry has no memory figures (idle is judged by
 # compute utilization alone), and the sender left out low-priority queued jobs past its row limit,
 # sending the queue's true running and pending totals instead.

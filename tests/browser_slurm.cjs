@@ -204,6 +204,20 @@ const web = path.resolve(__dirname, '../web');
       }));
       assert.equal(await page.locator('#slurmQueue').count(), 0);
       assert.match(await page.locator('.slurm-kpis').textContent(), /32 \/ 128 TiB/);
+      // The header reads like the PAI one: the compute mean on cards held by jobs, then the cluster-wide utilization.
+      assert.deepEqual(await page.locator('.slurm-kpis .kpi').evaluateAll(cells => cells.slice(1, 3).map(cell => cell.textContent)),
+        locale === 'zh' ? ['0%计算均值（作业）', '64%集群利用率'] : ['0%Compute mean (jobs)', '64%Cluster utilization']);
+      assert.equal(await page.locator('.slurm-kpis .kpi').count(), 7);
+      // A card that still shows load with no job on it (its job has just ended) gets one line of explanation in the job panel.
+      assert.equal(await page.locator('.slurm-stray').count(), 0);
+      await page.evaluate(() => { window.sample.nodes[5].allocated_gpus = 0; window.sample.nodes[0].cards[0].compute_pct = 5; return window.draw('overview'); });
+      // Two cards are held by a job, reading 5% and 0%: the mean keeps one decimal below 10%.
+      assert.match(await page.locator('.slurm-kpis .kpi').nth(1).textContent(), /^2\.5%/);
+      assert.match(await page.locator('#slurmJobs .slurm-stray').textContent(), locale === 'zh' ? /^6 张未分配的卡仍有读数/ : /^6 unallocated cards still show load/);
+      assert.match(await page.locator('.slurm-map [data-refresh-key="accelerator-execution-node-5"] .slurm-cell.measured:not(.cold)').first().getAttribute('title'),
+        locale === 'zh' ? /未分配 · 读数取自稍早/ : /Not allocated · Readings cover/);
+      await page.evaluate(() => { window.sample.nodes[5].allocated_gpus = 3; window.sample.nodes[0].cards[0].compute_pct = 0; return window.draw('overview'); });
+      assert.equal(await page.locator('.slurm-stray').count(), 0);
       const board = page.locator('#slurmJobs');
       const running = board.locator('.slurm-lane').nth(0);
       const queued = board.locator('.slurm-lane').nth(1);
@@ -429,6 +443,15 @@ const web = path.resolve(__dirname, '../web');
       if (width >= 760) {
         // Timeline: one bar per allocation; hovering a bar shows its tooltip and lights its row.
         assert.equal(await page.locator('.slurm-h-bar').count(), 5);
+        // The window follows the records (two days here, cut at the oldest end because the list is truncated):
+        // a date at each midnight and clock times in between, none of them outside the plot.
+        const ticks = await page.locator('.slurm-h-ticks span').evaluateAll(spans => spans.map(span => [span.textContent, span.className]));
+        assert.deepEqual(ticks.filter(([, cls]) => cls.includes('day')).map(([text]) => text), ['12-08', '12-09']);
+        assert(ticks.length >= 6 && ticks.filter(([, cls]) => !cls.includes('day')).every(([text]) => /^\d\d:00$/.test(text)), JSON.stringify(ticks));
+        assert(await page.locator('.slurm-h-ticks').evaluate(box => [...box.children].every(span =>
+          span.getBoundingClientRect().right <= box.getBoundingClientRect().right + 1)));
+        // The oldest record started before the window (which begins where it ended), so its bar is cut at the left edge.
+        assert.deepEqual(await page.locator('.slurm-h-bar.cut').evaluateAll(bars => bars.map(bar => bar.dataset.hjob)), ['a700-0']);
         await page.locator('.slurm-h-bar[data-hjob="a790"]').hover();
         await page.waitForTimeout(250);
         assert.equal(await page.locator('.slurm-h-tip').isVisible(), true);

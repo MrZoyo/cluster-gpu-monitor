@@ -6,7 +6,7 @@ window.I18n = {
     zh: {
       // 导航与面包屑
       'overview': '总览',
-      'user_ranking': '用户排行',
+      'user_ranking': '排行',
       'back_to_overview': '‹ 返回总览',
       'back_to': '‹ 返回 {name}',
 
@@ -200,7 +200,7 @@ window.I18n = {
     en: {
       // Navigation & Breadcrumb
       'overview': 'Overview',
-      'user_ranking': 'User Ranking',
+      'user_ranking': 'Ranking',
       'back_to_overview': '‹ Back to Overview',
       'back_to': '‹ Back to {name}',
 

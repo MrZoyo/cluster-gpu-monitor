@@ -2315,6 +2315,12 @@ th.num { font-family: var(--sans); }
 @media (min-width: 761px) {
   .slurm-table th.num, .slurm-table td.num { padding-right: 28px; }
   .slurm-table th.num:last-child, .slurm-table td.num:last-child { padding-right: 0; }
+  /* PAI 表：右对齐的数字列后面紧跟"数字 + 细条"的均值列，14px 的列距看着像粘在一起。
+     数字列和均值条列后面都留 28px，均值条列前面再让出 10px（紧跟数字列的那一列让出 18px），几列之间的间隔看着均匀 */
+  .pai-table th.num, .pai-table td.num, .pai-table th.c-bar, .pai-table td.c-bar { padding-right: 28px; }
+  .pai-table th.c-bar, .pai-table td.c-bar { padding-left: 10px; }
+  .pai-table :is(th, td).num + .c-bar { padding-left: 18px; }
+  .pai-table :is(th, td):is(.num, .c-bar):last-child { padding-right: 0; }
 }
 /* 主机详情的 GPU 卡：和裸金属主机行同一画法、固定尺寸，只大一档（88×66，主机行是 64×54）；
    不随行宽拉伸，8 张一排、右侧留空。≤900 宽缩到 72×58（仍是 8 张一排），≤760 宽一排 4 张 */

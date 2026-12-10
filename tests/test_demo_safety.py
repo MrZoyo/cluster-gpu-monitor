@@ -284,7 +284,9 @@ def test_slurm_demo_history_and_ranking_have_enough_fictional_data():
     sweep = [job for job in ppu["jobs"] if job["name"].startswith("演示 · 学习率扫描 #")]
     assert {job["name"][-2:] for job in sweep} >= {f"{n:02d}" for n in range(1, 13)}
     big_history = data["slurm_history.demo-big.json"]
-    assert big_history["truncated"] is True and len(big_history["jobs"]) == 200
+    # The page asks for up to 1000 records, so the whole two weeks of the large cluster come along.
+    assert big_history["truncated"] is False and len(big_history["jobs"]) == 600
+    assert big_history["jobs"][0]["ended_at"] - big_history["jobs"][-1]["ended_at"] > 7 * 86400
     # Allocations without a card count are listed but not counted.
     assert data["slurm_ranking.demo-big.week.json"]["omitted"] > 0
     # The same export time gives the same data.

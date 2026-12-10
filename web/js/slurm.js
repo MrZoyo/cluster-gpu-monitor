@@ -176,19 +176,35 @@ window.SlurmUI = (() => {
       }, [label])));
   }
 
-  function kpis(summary) {
+  // 利用率读数：不到 10% 时留一位小数。大集群上只有几张卡在跑时，整数会显示成 0%，看着像没有读数。
+  const meanPct = input => number(input) == null ? dash : input > 0 && input < 0.05 ? "<0.1%"
+    : input > 0 && input < 9.95 ? `${input.toFixed(1)}%` : fmtPct(input);
+  // 和 PAI 页头同一组读数：已分配、作业占用的卡上的计算均值、摊到全部卡上的集群利用率。
+  function kpis(summary, raw = {}) {
     const { compute_pct: compute, compute_sampled: sampled } = summary;
-    const coverage = number(sampled) == null ? null : t(`采到 ${sampled} 张卡`, `${sampled} cards sampled`);
+    // 作业占用的卡（能对上唯一作业的）上的读数，每卡等权；没有读数的卡不计
+    const owners = cardOwners(raw.jobs || []);
+    const held = (raw.nodes || []).flatMap(node => (node.cards || [])
+      .filter(card => owners.get(`${node.name}/${card.index}`)).map(computePct)).filter(reading => reading != null);
+    const jobMean = held.length ? held.reduce((sum, reading) => sum + reading, 0) / held.length : null;
+    const share = number(summary.allocated_gpus) != null && summary.total_gpus > 0 ? summary.allocated_gpus / summary.total_gpus * 100 : null;
     const fields = [
-      [t("加速卡 已分配 / 总数", "Allocated / accelerators"), resourcePair(summary.allocated_gpus, summary.total_gpus),
-        t("未分配的卡能否调度，还取决于节点状态和资源限制。", "Whether an unallocated card can be scheduled also depends on node state and resource limits.")],
-      [t("实测计算均值", "Measured compute"), fmtPct(number(compute)), coverage],
+      [t("加速卡 已分配 / 总数", "Allocated / cards"), resourcePair(summary.allocated_gpus, summary.total_gpus),
+        (share == null ? "" : t(`分配率 ${meanPct(share)}。`, `${meanPct(share)} allocated. `))
+          + t("未分配的卡能否调度，还取决于节点状态和资源限制。", "Whether an unallocated card can be scheduled also depends on node state and resource limits.")],
+      [t("计算均值（作业）", "Compute mean (jobs)"), meanPct(jobMean), held.length
+        ? t(`运行作业占用的 ${count(held.length)} 张卡的实测计算均值，每卡等权；没有读数的卡不计`,
+          `Measured compute across the ${count(held.length)} ${held.length === 1 ? "card" : "cards"} held by running jobs, weighted equally; cards without a reading are left out`)
+        : t("没有占卡的运行作业，或它们的卡没有读数", "No running job holds a card, or their cards have no reading")],
+      [t("集群利用率", "Cluster utilization"), meanPct(number(compute)), number(sampled) == null ? null
+        : t(`全部 ${count(sampled)} 张有读数的卡的实测计算均值，没分出去的卡也算在内`,
+          `Measured compute across all ${count(sampled)} sampled ${sampled === 1 ? "card" : "cards"}, unallocated ones included`)],
       [t("CPU 已分配 / 总数", "Allocated / CPUs"), resourcePair(summary.allocated_cpus, summary.total_cpus)],
       [t("内存 已分配 / 总量", "Allocated / memory"), memoryPair(summary.allocated_memory_mib, summary.total_memory_mib)],
       [t("运行作业", "Running jobs"), count(summary.running)],
       [t("排队作业", "Queued jobs"), count(summary.pending)],
     ];
-    // 六格共用一个字号，按最长的数值算，窄屏上“已分配 / 总数”也不折行。
+    // 各格共用一个字号，按最长的数值算，窄屏上“已分配 / 总数”也不折行。
     const chars = Math.max(...fields.map(([, amount]) => String(amount).length));
     return el("div", { class: "kpis slurm-kpis", style: `--slurm-kpi-chars:${chars}` }, fields.map(([label, amount, hint]) =>
       el("div", { class: "kpi", title: hint, tabindex: hint ? "0" : null,
@@ -265,6 +281,8 @@ window.SlurmUI = (() => {
   }
 
   const idleFlagged = job => ["warning", "would_cancel"].includes(job?.idle?.state);
+  const STRAY_TIP = () => t("读数取自稍早的一段时间，作业刚结束时卡上还会留着读数；一直不消失的话，可能有调度之外的进程在用卡",
+    "Readings cover a slightly earlier period, so a card can still show load right after its job ends; if it stays, a process outside the scheduler may be using the card");
 
   // 一张卡的格子。free：确定没有分给任何作业，画成空心（上面有明显读数时仍按读数上色）。
   // idle：所属作业有闲置提醒，加一圈提醒色。compact：节点很多时缩成小方块，不写数字。
@@ -272,10 +290,13 @@ window.SlurmUI = (() => {
     const compute = computePct(card);
     const memory = withMemory ? memoryPct(card) : null;
     const hollow = !!free && compute != null && compute < 10;
+    // 没分给任何作业、卡上却有明显读数：读数取自稍早的一段时间，作业刚结束（下一批还没开始）时会这样。
+    const stray = !!free && compute != null && !hollow;
     const style = [compute == null || hollow ? null : UI.utilStyle(compute),
       memory == null ? null : `--slurm-memory:${memory}%`].filter(Boolean).join(";");
     const readings = [`${t("计算", "Compute")} ${fmtPct(compute)}`, withMemory ? `${t("显存", "Memory")} ${fmtPct(memory)}` : null,
-      owner ? owner.name || owner.id : free ? t("未分配", "Not allocated") : null].filter(Boolean);
+      owner ? owner.name || owner.id : free ? t("未分配", "Not allocated") : null,
+      stray ? STRAY_TIP() : null].filter(Boolean);
     const kind = compute == null ? "unknown" : hollow ? "free" : compute < 10 ? "measured cold" : "measured";
     const node = el("span", {
       class: `pai-cell slurm-cell ${kind}${idle ? " idle" : ""}`,
@@ -284,6 +305,7 @@ window.SlurmUI = (() => {
     }, [compact || hollow ? "" : compute == null ? dash : Math.round(compute)]);
     // 记下这一格落在哪一档，图例只列画出来了的档
     if (compute != null && !hollow) node._level = UI.utilColor(compute).level;
+    node._stray = stray;
     return node;
   }
   // 利用率档位的图例样本：与 PAI 热力图同一种画法（色块 + 档名），只列出现过的档
@@ -364,7 +386,7 @@ window.SlurmUI = (() => {
     // 各分组一样大（常见的一柜 8 台）时，宽屏上一行正好排一个分组。
     const sizes = new Set([...groups.values()].map(members => members.length));
     const rack = compact && sizes.size === 1 && [...sizes][0] >= 5 && [...sizes][0] <= 8 ? [...sizes][0] : null;
-    const seen = { free: false, idle: false, unknown: false, meters: false, levels: new Set(), alerts: { bad: new Set(), warn: new Set() } };
+    const seen = { free: false, idle: false, unknown: false, meters: false, stray: 0, levels: new Set(), alerts: { bad: new Set(), warn: new Set() } };
     const withMemory = cardMemory(raw);
     const nodeTile = node => {
       const cards = node.cards || [];
@@ -378,6 +400,7 @@ window.SlurmUI = (() => {
       for (const cell of cells) {
         for (const key of ["free", "idle", "unknown"]) if (cell.classList.contains(key)) seen[key] = true;
         if (cell._level != null) seen.levels.add(cell._level);
+        if (cell._stray) seen.stray++;
       }
       // 节点上没有分配时不画条。两条的位置固定：左 CPU，右内存。
       const busy = node.allocated_cpus > 0 || node.allocated_memory_mib > 0;
@@ -437,7 +460,7 @@ window.SlurmUI = (() => {
         .map(tone => legendKey(`slurm-alert-key ${tone}`, [...seen.alerts[tone]].slice(0, 2).join(t("、", ", ")))),
       // "闲置规则"不放进图例（会独占一行）；页底"集群文档"那条里有。
     ]);
-    Object.assign(drawn, { idle: seen.idle, unknown: seen.unknown });
+    Object.assign(drawn, { idle: seen.idle, unknown: seen.unknown, stray: seen.stray });
     const section = panel(t("加速卡热力图", "Accelerator heatmap"), content.length ? content : [note(t("暂无加速卡节点", "No accelerator nodes"))], legend);
     section.classList.add("slurm-map");
     if (compact) section.classList.add("compact");
@@ -707,7 +730,11 @@ window.SlurmUI = (() => {
     const keys = [seen.wait ? waitKey() : null, seen.idle && !drawn.idle ? idleKey() : null,
       seen.unknown && !drawn.unknown ? unknownKey() : null].filter(Boolean);
     const legend = keys.length ? el("div", { class: "pai-legend" }, keys) : null;
-    const section = panel(t("作业", "Jobs"), [lanes],
+    // 热力图上有卡亮着、这边却没有对应的作业：写一句原因，免得看着像漏了作业。详细说明在悬停提示里。
+    const stray = drawn.stray > 0 ? el("p", { class: "note slurm-note slurm-stray", role: "status", title: STRAY_TIP() }, [t(
+      `${count(drawn.stray)} 张未分配的卡仍有读数 · 采样略早于作业列表`,
+      `${count(drawn.stray)} unallocated ${drawn.stray === 1 ? "card still shows" : "cards still show"} load · readings slightly predate the job list`)]) : null;
+    const section = panel(t("作业", "Jobs"), [lanes, stray],
       el("div", { class: "slurm-board-tools" }, [legend, link(t("查看列表", "Open jobs"), href(cluster, "jobs"))]));
     section.id = "slurmJobs";
     section.classList.add("slurm-board");
@@ -1092,6 +1119,8 @@ window.SlurmUI = (() => {
   // 一批作业：名字只差末尾编号（"扫描 #01"、"扫描 #02"），去掉编号后相同
   const batchBase = name => String(name ?? "").replace(/[\s_.#-]+\d+$/, "").trim();
   const H_PAGE = 20;
+  // 一次取多少条已结束的作业（接口上限）。短作业多的集群一天就有几百条，取少了只够看几个小时。
+  const H_LIMIT = 1000;
   const H_LANES = 8;
   const H_SUBROWS = 4;
 
@@ -1181,17 +1210,23 @@ window.SlurmUI = (() => {
 
   // 时间线：每个用户一条泳道（按卡时取前 8 位），作业从开始画到结束。其余用户并成"其他 N 人"一条，
   // 不再画单个作业，画按时段分桶的卡时密度柱（中性色，不参与悬停联动）。
-  // 时间窗按全部记录定（筛选时不跳）：最近 7 天，数据跨度不足就按实际跨度，至少 24 小时。
+  // 时间窗按全部记录定（筛选时不跳）：最近 7 天，数据跨度不足就按实际跨度，至少 1 小时。
+  // 短作业多的集群，取到的记录可能只覆盖几个小时：窗口跟着数据走，不固定撑到一天（否则所有细条挤在右边一小段）。
+  // truncated：接口只给了最新的一批，更早结束的作业不在里面。这时窗口从这批里最早的结束时间起，
+  // 更早开始的作业在左边截断；否则左边会空出一段，看着像没人用，其实只是没取到。
   const H_BUCKETS = 84;
-  function historyTimeline(jobs, all) {
+  const H_MIN_SPAN = 3600;
+  // 刻度间隔跟着窗口长短走：一屏 4 到 10 道。不足一天的间隔从零点起算，标"时:分"；零点那道标日期。
+  const tickStep = span => [[1.5, 0.25], [3, 0.5], [6, 1], [14, 2], [30, 3], [60, 6], [96, 12]].find(([hours]) => span <= hours * 3600)?.[1] * 3600 || 86400;
+  function historyTimeline(jobs, all, truncated) {
     const ends = all.map(job => number(job.ended_at)).filter(ts => ts != null);
     const begins = all.map(job => number(job.started_at) ?? number(job.ended_at)).filter(ts => ts != null);
     if (!ends.length) return { body: note(t("暂无记录", "No records")), legend: null };
     const end = Math.ceil(Math.max(...ends) / 3600) * 3600;
-    const span = Math.min(7 * 86400, Math.max(86400, end - Math.min(...begins)));
+    const span = Math.min(7 * 86400, Math.max(H_MIN_SPAN, end - Math.min(...(truncated ? ends : begins))));
     const start = end - span;
     const x = ts => Math.max(0, Math.min(100, (ts - start) / span * 100));
-    const inside = jobs.filter(job => number(job.ended_at) != null && job.ended_at > start);
+    const inside = jobs.filter(job => number(job.ended_at) != null && job.ended_at >= start);
     const byId = new Map(inside.map(job => [hid(job), job]));
     const byUser = new Map();
     for (const job of inside) {
@@ -1255,14 +1290,26 @@ window.SlurmUI = (() => {
         el("div", { class: "slurm-h-track", "aria-hidden": others ? "true" : null }, others ? density(lane) : drawn.bars),
       ]);
     };
-    // 报表时区里每天零点一道细刻度，刻度右边是等宽日期
+    // 报表时区里的细刻度：每天零点一道，标等宽日期；窗口不长时中间再按整点加几道，标"时:分"。
+    // 每天从零点重新起算，夏令时换日那天刻度也落在整点上。靠近右端的日期写在刻度左边，不伸出图外；
+    // 靠近右端的"时:分"只留刻度线不写字（写在左边会压住前一个标签）。
+    const step = tickStep(span);
     const ticks = [];
-    for (let midnight = zoneMidnight(start + 86400); midnight < end; midnight = zoneMidnight(midnight + 86400 + 7200)) ticks.push(midnight);
+    for (let midnight = zoneMidnight(start), next; midnight < end; midnight = next) {
+      next = zoneMidnight(midnight + 86400 + 7200);
+      for (let ts = midnight; ts < next && (step < 86400 || ts === midnight); ts += step) {
+        if (ts > start && ts < end) ticks.push({ ts, day: ts === midnight });
+      }
+    }
+    const atEnd = tick => x(tick.ts) > 94;
+    const tickClass = tick => [tick.day ? "day" : "", atEnd(tick) ? "end" : ""].filter(Boolean).join(" ");
     const scale = el("div", { class: "slurm-h-scale", "aria-hidden": "true" }, [
       el("span", { class: "slurm-h-who" }, [t("用户 · 卡时", "User · card-h")]),
-      el("div", { class: "slurm-h-ticks" }, ticks.map(ts => el("span", { style: `left:${x(ts).toFixed(3)}%` }, [mmdd(ts)]))),
+      el("div", { class: "slurm-h-ticks" }, ticks.map(tick => el("span", { class: tickClass(tick), style: `left:${x(tick.ts).toFixed(3)}%` },
+        [tick.day ? mmdd(tick.ts) : atEnd(tick) ? "" : hhmm(tick.ts)]))),
     ]);
-    const grid = el("div", { class: "slurm-h-grid", "aria-hidden": "true" }, ticks.map(ts => el("i", { style: `left:${x(ts).toFixed(3)}%` })));
+    const grid = el("div", { class: "slurm-h-grid", "aria-hidden": "true" }, ticks.map(tick =>
+      el("i", { class: tick.day ? "day" : "", style: `left:${x(tick.ts).toFixed(3)}%` })));
     const move = event => {
       const bar = event.target.closest?.(".slurm-h-bar");
       if (!bar) return;
@@ -1395,7 +1442,7 @@ window.SlurmUI = (() => {
   }
 
   async function historyPanel(root, cluster, ui) {
-    const data = await API.slurmHistory(cluster);
+    const data = await API.slurmHistory(cluster, H_LIMIT);
     if (!root.isConnected) return;
     reportZone = knownZone(data.timezone);
     const all = (data.jobs || []).filter(job => job && job.id != null)
@@ -1409,7 +1456,11 @@ window.SlurmUI = (() => {
     if (ui.hPartition && !partitions.includes(ui.hPartition)) ui.hPartition = "";
     // 页头一行：接口截断时写"仅显示最新 N 条"（总数只在"结束作业"读数里出现一次），再写一次时区（写法同排行页）
     const zone = zoneName(reportZone || localZone());
+    // 这批记录覆盖的时间段（最早和最新的结束时间），写法同排行页的时间范围
+    const reach = all.map(job => number(job.ended_at)).filter(ts => ts != null);
     const scope = el("div", { class: "pai-rank-range slurm-h-scope" }, [
+      reach.length ? el("span", { class: "mono", title: t("这批记录里最早和最新的结束时间", "Earliest and latest end time among these records") },
+        [`${mmdd(Math.min(...reach))} ${hhmm(Math.min(...reach))} → ${mmdd(Math.max(...reach))} ${hhmm(Math.max(...reach))}`]) : null,
       data.truncated ? el("span", {}, [t(`仅显示最新 ${count(all.length)} 条`, `Showing the latest ${count(all.length)} only`)]) : null,
       el("span", { title: reportZone ? null : t("接口没有给出时区，按浏览器本地时区显示", "No timezone from the server; using this browser's") },
         [t(`按${/^[\u4e00-\u9fff]/.test(zone) ? zone : ` ${zone} `}显示`, `Times in ${zone}`)]),
@@ -1466,7 +1517,7 @@ window.SlurmUI = (() => {
         ]),
       );
 
-      const line = historyTimeline(visible, all);
+      const line = historyTimeline(visible, all, data.truncated === true);
       UI.live(timeHost).replaceChildren(line.body);
       UI.live(legendHost).replaceChildren(...(line.legend ? [line.legend] : []));
 
@@ -1641,7 +1692,7 @@ window.SlurmUI = (() => {
       else if (tab === "history" && features.history) await historyPanel(root, cluster, ui);
       else if (tab === "ranking" && features.ranking) await rankingPanel(root, cluster, ui);
       else {
-        root.appendChild(kpis(raw.summary || {}));
+        root.appendChild(kpis(raw.summary || {}, raw));
         // 热力图和作业面板放在一起：指到一个作业或一张卡，两边同时标出来。
         // 宽屏上两者左右并排；分配趋势也放进这一组，宽屏上总是整宽排在两栏下面（节点多少、吸附与否都一样）。
         // 两者包在 .slurm-pair 里：吸附时它自成一行，热力图只在这一行里上下移动，不会压到下面的趋势图。
@@ -1711,7 +1762,8 @@ window.SlurmUI = (() => {
           many ? el("div", { class: "slurm-home-cluster-head" }, [link(info.name || info.id, href(info.id)), ...status(raw)]) : null,
           raw.summary ? el("div", { class: "home-stats" }, [
             stat(t("已分配 / 总卡数", "Allocated / total cards"), resourcePair(summary.allocated_gpus, summary.total_gpus)),
-            stat(t("实测计算均值", "Measured compute"), fmtPct(number(summary.compute_pct))),
+            stat(t("集群利用率", "Utilization"), meanPct(number(summary.compute_pct)),
+              t("全部有读数的卡的实测计算均值", "Measured compute across all sampled cards")),
             stat(t("运行作业", "Running jobs"), count(summary.running)),
             stat(t("排队作业", "Queued jobs"), count(summary.pending)),
           ]) : note(raw.state === "error" ? t("快照读取失败", "Unable to read snapshot") : t("等待首轮采集", "Waiting for the first snapshot")),
@@ -1722,7 +1774,7 @@ window.SlurmUI = (() => {
       if (!many) home.status.replaceChildren(...status(snapshots[0]).filter(Boolean));
       // 读数字号按各栏里最宽的读数定（所有栏同一个字号，数字仍在一条线上）：真实数据里"1,024 / 2,048"这类长数字也不越出格子
       const widest = Math.max(3, ...snapshots.flatMap(raw => raw.summary ? [resourcePair(raw.summary.allocated_gpus, raw.summary.total_gpus),
-        fmtPct(number(raw.summary.compute_pct)), count(raw.summary.running), count(raw.summary.pending)] : []).map(figureEm));
+        meanPct(number(raw.summary.compute_pct)), count(raw.summary.running), count(raw.summary.pending)] : []).map(figureEm));
       home.body.replaceChildren(el("div", { class: "slurm-home-clusters", style: `--slurm-home-em:${widest.toFixed(2)}` }, blocks),
         // replaceChildren 会把 null 写成文字"null"，所以没有共用说明时什么都不传。
         ...(many && legend ? [legend] : []));

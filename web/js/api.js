@@ -31,7 +31,7 @@ window.API = (function () {
     }),
     slurmOverview: (cluster) => slurm(cluster, "overview"),
     slurmSeries: (cluster, params) => slurm(cluster, "series", params),
-    slurmHistory: (cluster) => slurm(cluster, "history"),
+    slurmHistory: (cluster, limit) => slurm(cluster, "history", {limit}),
     slurmRanking: (cluster, window) => slurm(cluster, "ranking", {window}),
     meta: () => getJSON("/api/meta"),
     topology: () => getJSON("/api/topology"),

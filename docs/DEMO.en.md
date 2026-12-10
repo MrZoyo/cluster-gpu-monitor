@@ -123,7 +123,8 @@ come along; the page says it lists only part of the jobs and counts running and 
 totals. Finished
 jobs are generated from a fixed random seed relative to the export time and cover about two weeks:
 the 8-node cluster has a parameter sweep (`#01`–`#12`) and several end states; the 64-node cluster
-has more records than the 200 the API returns by default, so its page says it shows only the latest.
+has about six hundred records from a dozen users: the list covers the two weeks and the timeline
+shows the last 7 days.
 Rankings are computed from the same records the way the real API does, with about a dozen users in
 this week and last week; how many fall into this week depends on the weekday of the export. The
 documentation links use the configuration defaults and point at the placeholder page

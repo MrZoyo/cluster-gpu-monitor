@@ -33,7 +33,7 @@
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.slurm-kpis { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.slurm-kpis { grid-template-columns: repeat(7, minmax(0, 1fr)); }
 /* 数值字号随格子宽度和最长数值收缩（等宽字约 0.6em 一个字符），行高固定，各格高度一致。 */
 .slurm-kpis .kpi { container-type: inline-size; }
 .slurm-kpis .kpi .v { overflow-wrap: anywhere; line-height: 32px; font-size: clamp(15px, calc(160cqi / var(--slurm-kpi-chars, 6)), 28px); }
@@ -201,6 +201,7 @@ body[data-theme="light"] .slurm-meter-bar { --slurm-track: color-mix(in srgb, va
 .slurm-board { position: relative; container: slurm-board / inline-size; }
 .slurm-board-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; }
 .slurm-board-tools a { font-size: 12px; }
+.slurm-board .slurm-stray { margin-top: 14px; color: var(--faint); font-size: 12px; line-height: 18px; }
 /* 运行中、排队中默认上下两段，中间一条发丝线；作业面板够宽（窄屏下整宽）且排队少于 4 个时左右 7:3。 */
 .slurm-lanes { display: grid; grid-template-columns: minmax(0, 1fr); }
 .slurm-lane { min-width: 0; container-type: inline-size; }
@@ -284,7 +285,12 @@ body[data-theme="light"] .slurm-meter-bar { --slurm-track: color-mix(in srgb, va
 .slurm-home-clusters + .note { margin-top: 2px; }
 
 @media (max-width: 1180px) {
-  .slurm-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .slurm-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+/* 七格排成 4 + 3：竖发丝线按四列算（通用规则按三列） */
+@media (min-width: 761px) and (max-width: 1180px) {
+  #view > div > .slurm-kpis > .kpi:nth-child(3n+1) { box-shadow: inset 1px 0 0 var(--line); }
+  #view > div > .slurm-kpis > .kpi:nth-child(4n+1) { box-shadow: none; }
 }
 @media (max-width: 760px) {
   .slurm-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -516,9 +522,15 @@ body[data-theme="light"] .slurm-cell::after { background: color-mix(in srgb, var
 .slurm-h-ticks { position: relative; height: 15px; }
 .slurm-h-ticks span { position: absolute; bottom: 0; padding-left: 5px; color: var(--faint); font: 11px/1 var(--mono); white-space: nowrap; }
 .slurm-h-ticks span::before { content: ""; position: absolute; left: 0; bottom: -6px; width: 1px; height: 15px; background: var(--line-strong); }
+/* 零点那道标日期，颜色深一档；整点刻度短一些。靠近右端的标签写在刻度左边 */
+.slurm-h-ticks span.day { color: var(--muted); }
+.slurm-h-ticks span:not(.day)::before { height: 9px; background: var(--line); }
+.slurm-h-ticks span.end { transform: translateX(-100%); padding: 0 5px 0 0; }
+.slurm-h-ticks span.end::before { left: auto; right: 0; }
 .slurm-h-lanes { position: relative; border-top: 1px solid var(--line-strong); }
 .slurm-h-grid { position: absolute; top: 0; bottom: 0; left: var(--who); right: 0; pointer-events: none; }
 .slurm-h-grid i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+.slurm-h-grid i:not(.day) { opacity: .55; }
 .slurm-h-lane { display: grid; grid-template-columns: var(--who) minmax(0, 1fr); align-items: start; border-bottom: 1px solid var(--line); }
 .slurm-h-lane:last-child { border-bottom: 0; }
 .slurm-h-who { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; padding: 10px 16px 10px 0; font-size: 12.5px; line-height: 16px; color: var(--table-ink); }

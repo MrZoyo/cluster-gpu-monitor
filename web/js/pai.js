@@ -101,6 +101,8 @@ window.PaiUI = (() => {
   const oversoldChip = (text) => el("span", { class: "pai-chip oversold", title: OVERSOLD_TIP() }, [text || t("闲时", "Idle-time")]);
 
   // 复用裸金属 .cellbar：计算用利用率热力色，显存固定用紫色（避免与"满载红"语义混淆）。
+  // 表格列的类别 → class：true 为数值列，字符串原样用（如均值条列的 "c-bar"）
+  const colClass = (kind) => (kind === true ? "num" : kind || "");
   function bar(v, opts) {
     opts = opts || {};
     if (v == null) return el("span", { class: "pai-dash", title: opts.title || t("无近期指标", "No recent metric") }, ["—"]);
@@ -957,8 +959,8 @@ window.PaiUI = (() => {
     }
     // 排队任务固定置顶，硬性不满足的最前。
     rows.sort((a, b) => (b.unschedulable - a.unschedulable) || (b.queued - a.queued));
-    const cols = [["name", t("任务", "Workload")], ["owner", "Owner"], ["gpu", "GPU", "num"], ["compute", t("计算均值", "Compute")],
-      ["memory", t("显存均值", "Memory"), "c-sec"], [null, t("单卡计算", "Per GPU"), "c-sec"], ["cpu", t("CPU · 内存", "CPU · RAM"), "c-sec"], [null, t("节点", "Node")], [null, t("状态", "State")]]
+    const cols = [["name", t("任务", "Workload")], ["owner", "Owner"], ["gpu", "GPU", "num"], ["compute", t("计算均值", "Compute"), "c-bar"],
+      ["memory", t("显存均值", "Memory"), "c-sec c-bar"], [null, t("单卡计算", "Per GPU"), "c-sec"], ["cpu", t("CPU · 内存", "CPU · RAM"), "c-sec"], [null, t("节点", "Node")], [null, t("状态", "State")]]
       .filter(([k]) => !(opts.hideOwner && k === "owner"));
     const label = (k) => (cols.find((c) => c[0] === k) || [])[1];
     const head = el("tr", {}, cols.map(([k, label, cls]) => el("th", {
@@ -977,9 +979,9 @@ window.PaiUI = (() => {
         opts.hideOwner ? null : el("td", { "data-label": "Owner" }, [link(w.UserName, href("user", w.UserId))]),
         el("td", { class: "num", "data-label": "GPU", title: t("任务申请卡数（逻辑量）", "Requested GPUs (logical)") }, [gpus(requested),
           scheduled != null && scheduled !== requested ? el("small", { class: "pai-muted" }, [t(` · 调度 ${gpus(scheduled)}`, ` · sched ${gpus(scheduled)}`)]) : null]),
-        el("td", { "data-label": label("compute") }, [el("span", { class: "pai-inline" }, [bar(w.compute, { title: tip, stale: w.stale }),
+        el("td", { "data-label": label("compute"), class: "c-bar" }, [el("span", { class: "pai-inline" }, [bar(w.compute, { title: tip, stale: w.stale }),
           w.low ? el("small", { class: "pai-low" }, [t(`${w.low} 卡<${LOW}%`, `${w.low} <${LOW}%`)]) : null])]),
-        el("td", { "data-label": label("memory"), class: "c-sec" }, [bar(w.memory, { memory: true, stale: w.stale })]),
+        el("td", { "data-label": label("memory"), class: "c-sec c-bar" }, [bar(w.memory, { memory: true, stale: w.stale })]),
         el("td", { "data-label": t("单卡计算", "Per GPU"), class: "c-sec" }, [strip(w)]),
         el("td", { "data-label": t("CPU · 内存", "CPU · RAM"), class: "c-sec" }, [hostCell(w)]),
         el("td", { "data-label": t("节点", "Node") }, [nodeCell(w)]),
@@ -1056,19 +1058,19 @@ window.PaiUI = (() => {
         u.quotaUse.length ? el("small", {}, [u.quotaUse.map((q) => q.name + (q.oversold ? t("（闲时）", " (idle-time)") : "")).join(" · ")]) : null])
       : link(u.Username, href("user", u.UserId));
     const lowCell = (u) => (u.low ? el("span", { class: "pai-low" }, [String(u.low)]) : "0");
-    // [列名, 取值, 是否数值列]
+    // [列名, 取值, 列的类别]：true 为数值列（等宽右对齐），"c-bar" 为均值条列（和左右的列多留一段空）
     const cols = (compact
       ? [[t("用户", "User"), userCell], [t("任务", "Jobs"), (u) => gpus(u.running_workloads), true], [t("申请 GPU", "Requested"), (u) => gpus(u.submitted_gpu), true],
-        [t("计算均值", "Compute"), (u) => bar(u.compute, { stale: u.stale })], [t("显存均值", "Memory"), (u) => bar(u.memory, { memory: true, stale: u.stale })],
+        [t("计算均值", "Compute"), (u) => bar(u.compute, { stale: u.stale }), "c-bar"], [t("显存均值", "Memory"), (u) => bar(u.memory, { memory: true, stale: u.stale }), "c-bar"],
         [t("核对", "Check"), conflictFlag]]
       : [[t("用户", "User"), userCell], [t("运行任务", "Running"), (u) => gpus(u.running_workloads), true],
         [t("申请 GPU", "Requested GPU"), (u) => gpus(u.submitted_gpu), true], [t("所在配额", "Quotas"), quotaChips],
         [t("配额统计用量", "Quota-counted usage"), (u) => gpus(u.used_gpu), true], [t("已映射物理卡", "Mapped GPUs"), (u) => String(u.mapped), true],
-        [t("计算均值", "Compute"), (u) => bar(u.compute, { stale: u.stale })], [t("显存均值", "Memory"), (u) => bar(u.memory, { memory: true, stale: u.stale })],
+        [t("计算均值", "Compute"), (u) => bar(u.compute, { stale: u.stale }), "c-bar"], [t("显存均值", "Memory"), (u) => bar(u.memory, { memory: true, stale: u.stale }), "c-bar"],
         [t(`计算<${LOW}%`, `<${LOW}%`), lowCell], [t("核对", "Check"), conflictFlag]]);
-    const body = rows.map((u) => el("tr", { "data-refresh-key": u.UserId }, cols.map(([label, cell, numeric]) => el("td", { "data-label": label, class: numeric ? "num" : "" }, [cell(u)]))));
+    const body = rows.map((u) => el("tr", { "data-refresh-key": u.UserId }, cols.map(([label, cell, kind]) => el("td", { "data-label": label, class: colClass(kind) }, [cell(u)]))));
     return el("div", { class: "pai-table-scroll" }, [el("table", { class: "pai-table" + (compact ? " compact" : "") }, [
-      el("thead", {}, [el("tr", {}, cols.map(([label, , numeric]) => el("th", { class: numeric ? "num" : "" }, [label])))]),
+      el("thead", {}, [el("tr", {}, cols.map(([label, , kind]) => el("th", { class: colClass(kind) }, [label])))]),
       el("tbody", {}, body.length ? body : [el("tr", {}, [el("td", { colspan: cols.length, class: "pai-empty" }, [t("当前无记录", "No records")])])]),
     ])]);
   }
@@ -1227,11 +1229,11 @@ window.PaiUI = (() => {
       [t("任务", "Jobs"), (u) => el("span", {}, [String(u.jobs), u.queued ? el("small", { class: "pai-low" }, [t(` · 排队 ${u.queued}`, ` · ${u.queued} queued`)]) : null]), true],
       [t("占用 GPU", "GPUs"), (u) => gpus(u.gpus), true],
       [t("其中闲时", "Idle-time"), (u) => (u.oversold ? oversoldChip(gpus(u.oversold)) : el("span", { class: "pai-dash" }, ["—"])), true],
-      [t("计算均值", "Compute"), (u) => bar(u.compute)],
+      [t("计算均值", "Compute"), (u) => bar(u.compute), "c-bar"],
       [t(`计算<${LOW}%`, `<${LOW}%`), (u) => (u.low ? el("span", { class: "pai-low" }, [String(u.low)]) : "0"), true]];
     return el("div", { class: "pai-table-scroll" }, [el("table", { class: "pai-table compact" }, [
-      el("thead", {}, [el("tr", {}, cols.map(([label, , numeric]) => el("th", { class: numeric ? "num" : "" }, [label])))]),
-      el("tbody", {}, q.users.length ? q.users.map((u) => el("tr", { "data-refresh-key": u.id }, cols.map(([label, cell, numeric]) => el("td", { "data-label": label, class: numeric ? "num" : "" }, [cell(u)]))))
+      el("thead", {}, [el("tr", {}, cols.map(([label, , kind]) => el("th", { class: colClass(kind) }, [label])))]),
+      el("tbody", {}, q.users.length ? q.users.map((u) => el("tr", { "data-refresh-key": u.id }, cols.map(([label, cell, kind]) => el("td", { "data-label": label, class: colClass(kind) }, [cell(u)]))))
         : [el("tr", {}, [el("td", { colspan: cols.length, class: "pai-empty" }, [t("当前无任务", "No workloads")])])]),
     ])]);
   }
