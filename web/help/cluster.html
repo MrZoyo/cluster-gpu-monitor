@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; base-uri 'none'; connect-src 'none'; font-src 'self'; form-action 'none'; frame-src 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'" />
+  <meta name="robots" content="noindex" />
+  <title>集群使用说明（占位）· Cluster guide (placeholder)</title>
+  <link rel="icon" type="image/svg+xml" href="../icons/rocket.svg" />
+  <link rel="stylesheet" href="../css/style.css" />
+  <link rel="stylesheet" href="../css/slurm.css" />
+</head>
+<!-- Slurm 页面上的"集群文档"链接默认指向这一页。部署时在 Slurm 配置里给集群填上真实的说明地址
+     （[clusters.docs]），或用 docs = false 关掉，这一页就不会再被链接到。
+     资源都用相对路径，站点放在根路径或子路径下都能打开；唯一的脚本是同目录的 theme.js，用来跟随站点主题。 -->
+<body class="slurm-help">
+  <script src="theme.js"></script>
+  <div class="wrap">
+    <header class="slurm-help-head">
+      <h1>集群使用说明 <span lang="en">Cluster guide</span></h1>
+      <p>这是一张占位页面。部署时把 Slurm 页面里的文档链接换成你们自己的说明地址。
+        <span lang="en">Placeholder page. Point the Slurm documentation links at your own guide when you deploy.</span></p>
+    </header>
+    <section class="panel" id="guide">
+      <h3>使用说明 <span lang="en">User guide</span></h3>
+      <p>在这里填写集群的使用说明：怎么登录、怎么提交作业、有哪些分区和 QoS。
+        <span lang="en">Describe how to log in, submit jobs, and which partitions and QoS exist.</span></p>
+    </section>
+    <section class="panel" id="queue">
+      <h3>排队说明 <span lang="en">Queueing</span></h3>
+      <p>在这里填写排队规则：优先级怎么算、常见的排队原因各表示什么、等多久算不正常。
+        <span lang="en">Explain how priority works, what the common pending reasons mean, and how long a wait is unusual.</span></p>
+    </section>
+    <section class="panel" id="idle">
+      <h3>闲置规则 <span lang="en">Idle rules</span></h3>
+      <p>在这里填写闲置提醒的规则：多长时间几乎不用算闲置、提醒发给谁、达到什么条件会取消作业。
+        <span lang="en">State when an allocation counts as idle, who is notified, and when a job may be cancelled.</span></p>
+    </section>
+    <section class="panel" id="accounting">
+      <h3>卡时口径 <span lang="en">Card-hour accounting</span></h3>
+      <p>在这里填写卡时的统计口径：卡数 × 运行时长、只计已结束的分配、按哪个时区和哪一天开始算一周。
+        <span lang="en">Define card-hours (cards × run time), which allocations count, and the timezone and start of the reporting week.</span></p>
+    </section>
+  </div>
+</body>
+</html>

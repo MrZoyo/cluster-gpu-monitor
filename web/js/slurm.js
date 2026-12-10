@@ -46,7 +46,44 @@ window.SlurmUI = (() => {
     unknown: ["未知", "Unknown", "muted"], in_use: ["有使用记录", "Usage observed", "ok"],
     observing: ["观察中", "Observing", "muted"], warning: ["闲置告警", "Idle warning", "warn"],
     would_cancel: ["达到取消阈值", "At cancellation threshold", "bad"],
+    OUT_OF_MEMORY: ["内存不足", "Out of memory", "bad"], NODE_FAIL: ["节点故障", "Node failure", "bad"],
+    BOOT_FAIL: ["启动失败", "Boot failure", "bad"], DEADLINE: ["超过截止时间", "Deadline", "bad"],
   };
+  // 集群自己的说明文档。公开版都指向同一个占位页，自己部署时由配置换成真实地址（overview 接口的 docs）。
+  // 只接受 https:// 开头或站内相对路径（./、/ 开头，排除 // 和 /\ 这类会跳到别的站的写法）；其余一律不渲染。
+  const DOC_KEYS = {
+    guide: ["使用说明", "User guide"], queue: ["排队说明", "Queueing"],
+    idle: ["闲置规则", "Idle rules"], accounting: ["卡时口径", "Card-hour accounting"],
+  };
+  let clusterDocs = null;
+  function docUrl(input) {
+    if (typeof input !== "string") return null;
+    // 不去掉首尾空白：配置里带空白就是写错了，和中间有空白一样不画
+    const text = input;
+    if (!text || /[\s\\\u0000-\u001f\u007f]/.test(text)) return null;
+    if (/^https:\/\//i.test(text)) {
+      try { const url = new URL(text); return url.protocol === "https:" && url.hostname ? url.href : null; } catch { return null; }
+    }
+    return /^\.\//.test(text) || /^\/(?!\/)/.test(text) ? text : null;
+  }
+  // tip：链接旁边要说明的一句话（如卡时口径），放进悬停 / 聚焦时出现的小提示里，读屏也读得到
+  function doc(key, label, tip) {
+    if (!Object.hasOwn(DOC_KEYS, key) || !clusterDocs || typeof clusterDocs !== "object" || !Object.hasOwn(clusterDocs, key)) return null;
+    const url = docUrl(clusterDocs[key]);
+    if (!url) return null;
+    const name = t(...DOC_KEYS[key]);
+    return el("a", { class: `pai-doc slurm-doc${tip ? " slurm-tip" : ""}`, href: url, target: "_blank", rel: "noopener noreferrer",
+      title: tip ? null : t("集群文档：", "Cluster docs: ") + name, "data-tip": tip || null, "data-refresh-key": `doc:${key}` },
+      [label || name, " ↗", tip ? el("span", { class: "slurm-sr" }, [`（${tip}）`]) : null]);
+  }
+  // 英文单复数：plural(1, "个作业", "job", "jobs") → "1 job"
+  const plural = (n, zh, one, many) => t(`${count(n)} ${zh}`, `${count(n)} ${n === 1 ? one : many}`);
+  // 每个页签底部的一条：列出已配置的全部文档链接；一个都没有就不画。
+  function docsRow() {
+    const links = Object.keys(DOC_KEYS).map(key => doc(key)).filter(Boolean);
+    return links.length ? el("section", { class: "pai-docs slurm-docs", "aria-label": t("集群文档", "Cluster docs") }, [
+      el("span", { class: "pai-quota-label" }, [t("集群文档", "Cluster docs")]), ...links]) : null;
+  }
   const REASONS = {
     Priority: ["等待优先级", "Waiting for priority"], Resources: ["等待资源", "Waiting for resources"],
     Dependency: ["等待依赖作业", "Waiting for dependencies"],
@@ -62,6 +99,11 @@ window.SlurmUI = (() => {
       uiByCluster.set(cluster, {
         query: "", partition: "", kind: "", jobState: "", page: 0, lastWeek: false,
         chartJob: null, chartNode: null, cardNode: null, cardIndex: null,
+        // 已完成作业页：搜索、分区、结束状态（"" 全部，或某个状态）、页码、展开的批次
+        hQuery: "", hPartition: "", hState: "", hPage: 0, hOpen: new Set(),
+        rankAll: false,
+        // 总览页热力图是否吸附在顶栏下方：上次判断的结果，后台刷新先按它画，免得先掉下来再吸上去
+        pin: { on: false, top: 0 },
       });
     }
     return uiByCluster.get(cluster);
@@ -149,7 +191,7 @@ window.SlurmUI = (() => {
     return el("div", { class: "kpis slurm-kpis", style: `--slurm-kpi-chars:${chars}` }, fields.map(([label, amount, hint]) =>
       el("div", { class: "kpi", title: hint, tabindex: hint ? "0" : null,
         "aria-label": hint ? `${label} ${amount} · ${hint}` : null }, [
-        el("div", { class: "v" }, [amount]), el("div", { class: "k" }, [label]),
+        el("div", { class: "v" }, UI.figure(amount)), el("div", { class: "k" }, [label]),
       ])));
   }
 
@@ -204,32 +246,53 @@ window.SlurmUI = (() => {
     const compute = computePct(card);
     const memory = memoryPct(card);
     const hollow = !!free && compute != null && compute < 10;
-    const style = [compute == null || hollow ? null : `--util-color:${UI.utilColor(compute).bg}`,
+    const style = [compute == null || hollow ? null : UI.utilStyle(compute),
       memory == null ? null : `--slurm-memory:${memory}%`].filter(Boolean).join(";");
     const readings = [`${t("计算", "Compute")} ${fmtPct(compute)}`, `${t("显存", "Memory")} ${fmtPct(memory)}`,
       owner ? owner.name || owner.id : free ? t("未分配", "Not allocated") : null].filter(Boolean);
     const kind = compute == null ? "unknown" : hollow ? "free" : compute < 10 ? "measured cold" : "measured";
-    return el("span", {
+    const node = el("span", {
       class: `pai-cell slurm-cell ${kind}${idle ? " idle" : ""}`,
       "data-index": card.index, "data-job": owner?.id, style,
       title: card.index == null ? unknown() : `#${card.index} · ${readings.join(" · ")}`, "aria-hidden": "true",
     }, [compact || hollow ? "" : compute == null ? dash : Math.round(compute)]);
+    // 记下这一格落在哪一档，图例只列画出来了的档
+    if (compute != null && !hollow) node._level = UI.utilColor(compute).level;
+    return node;
   }
+  // 利用率档位的图例样本：与 PAI 热力图同一种画法（色块 + 档名），只列出现过的档
+  const BANDS = [[5, ["空闲", "Idle"]], [20, ["在用", "In use"]], [50, ["偏忙", "Busy"]], [80, ["繁忙", "Very busy"]], [95, ["满载", "Full"]]];
+  const bandKeys = levels => {
+    const shown = BANDS.filter(([v]) => levels.has(UI.utilColor(v).level));
+    return shown.length ? [el("span", { class: "pai-legend-cap", title: "0–10 · 10–40 · 40–70 · 70–90 · 90–100 %" }, [t("计算", "Compute")]),
+      ...shown.map(([v, [zh, en]]) => el("span", {}, [el("i", { style: `background:${UI.utilColor(v).bg}`, "aria-hidden": "true" }), t(zh, en)]))] : [];
+  };
 
+  // 作业名排版：" · " 换成不断行空格，（…）/(…) 整体不断开；只改显示，不改文字。
+  // 有括号时：括号前的部分作为一个词（keep-all），只在括号前断开；没有括号时按字均衡折行。
+  const nameParts = name => {
+    const parts = String(name).replace(/ · /g, "\u00a0·\u00a0").split(/([（(][^）)]*[）)])/).filter(Boolean);
+    if (parts.length < 2) return parts;
+    return parts.map(part => el("span", { class: /^[（(]/.test(part) ? "slurm-nowrap" : "slurm-keep" }, [part]));
+  };
   const legendKey = (cls, label, title) => el("span", { title }, [el("i", { class: cls, "aria-hidden": "true" }), label]);
-  const computeKey = () => legendKey("slurm-compute-key", t("计算 %", "Compute %"), "0–10 · 10–40 · 40–70 · 70–90 · 90–100");
   const idleKey = () => legendKey("slurm-idle-key", t("闲置提醒", "Idle notice"));
   const waitKey = () => legendKey("slurm-wait-key", t("申请的卡", "Requested"));
   const unknownKey = () => legendKey("unknown", t("未知", "Unknown"));
 
-  // 节点块底部的分配条：已分配占总量的比例，数字在悬停提示里；快占满时换成提醒色。
+  // 节点块底部的分配条：已分配占总量的比例，数字在悬停提示里。
+  // 填充按比例落在利用率五档里上色（阈值 10 / 40 / 70 / 90，和热力格同一把尺），没分出去的一段是空心轨道。
+  const meterBar = share => el("span", {
+    class: "slurm-meter-bar",
+    // 有分配就至少画 3px，免得很小的比例看着像一个渲染出来的脏点。
+    style: `--slurm-share:${share > 0 ? `max(${share.toFixed(1)}%, 3px)` : "0%"};--slurm-tone:${UI.utilColor(share).bg}`,
+  });
   function meter(label, tip, used, total) {
     if (number(used) == null || !(total > 0)) return null;
     const share = Math.min(100, 100 * used / total);
-    return el("span", { class: `slurm-meter${share >= 90 ? " hot" : ""}`, role: "img", title: tip, "aria-label": tip }, [
+    return el("span", { class: "slurm-meter", role: "img", title: tip, "aria-label": tip }, [
       el("span", { class: "slurm-meter-k", "aria-hidden": "true" }, [label]),
-      // 有分配就至少画 4px，免得很小的比例看着像一个渲染出来的脏点。
-      el("span", { class: "slurm-meter-bar", style: `--slurm-share:${share > 0 ? `max(${share.toFixed(1)}%, 4px)` : "0%"}` }),
+      meterBar(share),
     ]);
   }
 
@@ -275,7 +338,7 @@ window.SlurmUI = (() => {
     // 各分组一样大（常见的一柜 8 台）时，宽屏上一行正好排一个分组。
     const sizes = new Set([...groups.values()].map(members => members.length));
     const rack = compact && sizes.size === 1 && [...sizes][0] >= 5 && [...sizes][0] <= 8 ? [...sizes][0] : null;
-    const seen = { free: false, idle: false, unknown: false, meters: false, alerts: { bad: new Set(), warn: new Set() } };
+    const seen = { free: false, idle: false, unknown: false, meters: false, levels: new Set(), alerts: { bad: new Set(), warn: new Set() } };
     const nodeTile = node => {
       const cards = node.cards || [];
       const absent = Math.max(0, Math.min(512, node.total_gpus || 0) - cards.length);
@@ -285,7 +348,10 @@ window.SlurmUI = (() => {
         return heatCell(card, { owner, free: settled && !owner, idle: !!raw.features?.idle && idleFlagged(owner), compact });
       });
       for (let i = 0; i < absent; i++) cells.push(heatCell({}, { compact }));
-      for (const cell of cells) for (const key of ["free", "idle", "unknown"]) if (cell.classList.contains(key)) seen[key] = true;
+      for (const cell of cells) {
+        for (const key of ["free", "idle", "unknown"]) if (cell.classList.contains(key)) seen[key] = true;
+        if (cell._level != null) seen.levels.add(cell._level);
+      }
       // 节点上没有分配时不画条。两条的位置固定：左 CPU，右内存。
       const busy = node.allocated_cpus > 0 || node.allocated_memory_mib > 0;
       const pair = busy ? [
@@ -321,14 +387,18 @@ window.SlurmUI = (() => {
     ]));
     // 图例只列画出来了的东西。
     const legend = el("div", { class: "pai-legend" }, [
-      computeKey(),
+      ...bandKeys(seen.levels),
       compact ? null : legendKey("mem", t("显存", "Memory")),
       seen.free ? legendKey("slurm-free-key", t("未分配", "Not allocated")) : null,
       seen.idle ? idleKey() : null,
       seen.unknown ? unknownKey() : null,
-      compact && seen.meters ? legendKey("slurm-meter-key", t("CPU · 内存已分配", "CPU · memory allocated")) : null,
+      // 样例就是两条真的分配条（左 CPU，右内存），颜色和空心轨道与节点块里一致。
+      compact && seen.meters ? el("span", { title: t("左 CPU、右内存；颜色按已分配比例分档", "Left CPU, right memory; colored by allocated share") }, [
+        el("i", { class: "slurm-meter-key", "aria-hidden": "true" }, [meterBar(30), meterBar(60)]),
+        t("CPU · 内存已分配", "CPU · memory allocated")]) : null,
       ...["bad", "warn"].filter(tone => seen.alerts[tone].size)
         .map(tone => legendKey(`slurm-alert-key ${tone}`, [...seen.alerts[tone]].slice(0, 2).join(t("、", ", ")))),
+      // "闲置规则"不放进图例（会独占一行）；页底"集群文档"那条里有。
     ]);
     Object.assign(drawn, { idle: seen.idle, unknown: seen.unknown });
     const section = panel(t("加速卡热力图", "Accelerator heatmap"), content.length ? content : [note(t("暂无加速卡节点", "No accelerator nodes"))], legend);
@@ -427,6 +497,55 @@ window.SlurmUI = (() => {
     new ResizeObserver(() => { last = measure(); }).observe(section);
   }
 
+  // 宽屏左右并排时，作业栏常比热力图高；往下翻作业时热力图要留在屏幕里，悬停作业才看得到它占的卡。
+  // 所以热力图吸附在顶栏下方。只有热力图面板本身在"视口高度 − 顶栏高度"里放得下时才吸附，放不下就照常滚动，
+  // 不会出现热力图被截掉一截的状态；热力图不比作业栏矮、或作业栏一屏放得下时也不吸附（两栏保持等高）。
+  // 吸附时分配趋势整宽排在下面（和节点少的集群一样），热力图能一直跟到作业栏底部。
+  // 窗口缩放、后台刷新、数据变化后重新判断。结果写在 stage 的 class 和 --slurm-pin-top 上，并记进 ui.pin。
+  const PIN_WIDE = "(min-width: 1180px)";
+  const PIN_GAP = 12;  // 吸附时与顶栏之间留的空
+  const pinned = new WeakSet();
+  function pinTop() {
+    const bar = document.querySelector(".topbar");
+    if (!bar || !["sticky", "fixed"].includes(getComputedStyle(bar).position)) return PIN_GAP;
+    return Math.ceil(bar.getBoundingClientRect().bottom) + PIN_GAP;
+  }
+  // now：立刻判断一次（首次画在页面上时用，第一帧就是对的版面）
+  function pinMap(stage, ui, now) {
+    if (!stage?.isConnected || !window.ResizeObserver) return;
+    let frame = 0;
+    const check = () => {
+      frame = 0;
+      if (!stage.isConnected) return;
+      const map = stage.querySelector(":scope > .slurm-pair > .slurm-map");
+      const board = stage.querySelector(":scope > .slurm-pair > .slurm-board");
+      const top = pinTop();
+      let on = false;
+      if (map && board && matchMedia(PIN_WIDE).matches) {
+        // 量两栏不拉伸时的自然高度：同一帧里加上再去掉，不会画出来
+        stage.classList.add("slurm-measure");
+        // 作业栏本身一屏放得下时不吸附：上下一起看得全，两栏保持等高
+        const room = innerHeight - top;
+        on = map.offsetHeight <= room && map.offsetHeight < board.offsetHeight - 1 && board.offsetHeight > room;
+        stage.classList.remove("slurm-measure");
+      }
+      ui.pin = { on, top };
+      stage.classList.toggle("pinned", on);
+      if (on) stage.style.setProperty("--slurm-pin-top", `${top}px`); else stage.style.removeProperty("--slurm-pin-top");
+    };
+    const later = () => { if (!frame) frame = requestAnimationFrame(check); };
+    if (!pinned.has(stage)) {
+      pinned.add(stage);
+      const observer = new ResizeObserver(later);
+      // 热力图、作业栏任何一个变了大小都重新判断；后台刷新沿用同一批节点，观察一直有效
+      for (const node of stage.querySelectorAll(":scope > .slurm-pair > :is(.slurm-map, .slurm-board)")) observer.observe(node);
+      observer.observe(stage);
+      const onResize = () => { if (!stage.isConnected) { observer.disconnect(); removeEventListener("resize", onResize); return; } later(); };
+      addEventListener("resize", onResize);
+    }
+    if (now) check(); else later();
+  }
+
   // 作业面板：每个作业一块，方格数等于卡数，按所在节点分组。
   // 运行中的方格用所在卡的计算利用率上色（和热力图同一把尺），排队中的是空心方格。
   const BOARD_JOBS = 40;
@@ -485,9 +604,8 @@ window.SlurmUI = (() => {
       }, [
         el("span", { class: "slurm-job-head" }, [
           idle ? el("i", { class: "slurm-job-flag", "aria-hidden": "true" }) : null,
-          el("b", { class: "slurm-job-name" }, [
-            el("span", {}, [letters.slice(0, cut).join("")]), cut < letters.length ? el("span", {}, [letters.slice(cut).join("")]) : null,
-          ]),
+          // 名字完整显示，只控制断行位置：间隔号两侧不断开，括号连同里面的字作为一个整体
+          el("b", { class: "slurm-job-name" }, nameParts(job.name || job.id)),
         ]),
         groups.length ? el("span", { class: "slurm-squares", "aria-hidden": "true" }, [
           ...groups.map(group => el("span", { class: "slurm-squares-node", style: `--n:${Math.min(8, group.squares.length)}` }, group.squares)),
@@ -496,14 +614,15 @@ window.SlurmUI = (() => {
         el("span", { class: "slurm-job-foot" }, [
           el("span", { class: "slurm-job-user" }, [value(job.user)]),
           usage ? el("span", { class: "slurm-job-usage" }, [usage]) : null,
-          // 等了多久和前面的分隔符不拆行。
-          reason || waited ? el("span", { class: "slurm-job-wait" }, [reason,
-            waited ? el("span", { class: "slurm-nowrap" }, [`${reason ? "\u00a0·\u00a0" : ""}${waited}`]) : null]) : null,
+          // 排队原因和已等时长各占一行，折行时不会有一行以"·"开头
+          reason ? el("span", { class: "slurm-job-wait" }, [reason]) : null,
+          waited ? el("span", { class: "slurm-job-wait slurm-nowrap" }, [t(`已等 ${waited}`, `waited ${waited}`)]) : null,
         ]),
       ]);
     };
     const lane = (key, title, rows, meta, empty) => el("div", { class: "slurm-lane", "data-refresh-key": key }, [
-      el("div", { class: "slurm-lane-head" }, [el("h4", {}, [title]), el("span", { class: "slurm-muted" }, [meta])]),
+      el("div", { class: "slurm-lane-head" }, [el("h4", {}, [title]), el("span", { class: "slurm-muted" }, [meta]),
+        key === "pending" ? doc("queue") : null]),
       rows.length ? el("div", { class: "slurm-lane-jobs" }, rows.slice(0, BOARD_JOBS).map(tile)) : note(empty),
       rows.length > BOARD_JOBS ? el("a", {
         class: "slurm-more", href: href(cluster, "jobs"),
@@ -516,10 +635,10 @@ window.SlurmUI = (() => {
     const running = jobs.filter(job => !isPending(job)).sort((a, b) => flagged(b) - flagged(a) || cardsOf(b) - cardsOf(a));
     const lanes = jobs.length ? el("div", { class: "slurm-lanes" }, [
       lane("running", t("运行中", "Running"), running,
-        t(`${count(running.length)} 个作业 · ${cards(running)} 卡`, `${count(running.length)} jobs · ${cards(running)} cards`),
+        `${plural(running.length, "个作业", "job", "jobs")} · ${t(`${cards(running)} 卡`, `${cards(running)} ${cards(running) === "1" ? "card" : "cards"}`)}`,
         t("没有运行中的作业", "No running jobs")),
       lane("pending", t("排队中", "Queued"), pending,
-        t(`${count(pending.length)} 个作业 · 申请 ${cards(pending)} 卡`, `${count(pending.length)} jobs · ${cards(pending)} cards requested`),
+        `${plural(pending.length, "个作业", "job", "jobs")} · ${t(`申请 ${cards(pending)} 卡`, `${cards(pending)} ${cards(pending) === "1" ? "card" : "cards"} requested`)}`,
         t("没有排队的作业", "No queued jobs")),
     ]) : note(t("没有运行或排队的作业", "No running or queued jobs"));
     // 方格的颜色和上面的热力图是同一把尺，那边的图例解释过的不再重复，这里只补它没有的。
@@ -533,13 +652,21 @@ window.SlurmUI = (() => {
     return section;
   }
 
-  function table(columns, rows, empty) {
+  // 一列全是数字（含"已分配 / 申请"这种成对读数）时，表头和单元格都按数字列排：等宽、右对齐。
+  const NUMERIC = /^[\d.,\s/%—–-]*\d[\d.,\s/%—–-]*(?:\s?(?:[KMGT]i?B|核|卡|h|GPU·h))?$/;
+  // opts.row(key)：给某一行加属性（如逐卡读数行悬停时高亮对应曲线）；opts.head[index]：表头文字后再放一个节点（如文档链接）。
+  function table(columns, rows, empty, opts = {}) {
     if (!rows.length) return note(empty || t("暂无记录", "No records"));
-    const heading = el("thead", {}, [el("tr", {}, columns.map(label => el("th", { scope: "col" }, [label])))]);
+    const numeric = columns.map((_, index) => {
+      const cells = rows.map(([, values]) => values[index]).filter(item => item != null && item !== "" && item !== dash);
+      return cells.length > 0 && cells.every(item => typeof item === "number" || (typeof item === "string" && NUMERIC.test(item)));
+    });
+    const heading = el("thead", {}, [el("tr", {}, columns.map((label, index) => el("th", { scope: "col", class: numeric[index] ? "num" : null },
+      opts.head?.[index] ? [label, " ", opts.head[index]] : [label])))]);
     return el("div", { class: "pai-table-scroll" }, [el("table", { class: "pai-table compact slurm-table" }, [
       heading,
-      el("tbody", {}, rows.map(([key, values]) => el("tr", { "data-refresh-key": key }, values.map((item, index) =>
-        el("td", { "data-label": columns[index] }, [item == null || item === "" ? dash : item]))))),
+      el("tbody", {}, rows.map(([key, values]) => el("tr", { "data-refresh-key": key, ...(opts.row?.(key) || {}) }, values.map((item, index) =>
+        el("td", { "data-label": columns[index], class: numeric[index] ? "num" : null }, [item == null || item === "" ? dash : item]))))),
     ])]);
   }
 
@@ -556,7 +683,7 @@ window.SlurmUI = (() => {
     ].filter(Boolean))].sort((a, b) => a.localeCompare(b));
   }
 
-  function jobTable(cluster, rows, showIdle, empty) {
+  function jobTable(cluster, rows, showIdle, empty, idleDoc) {
     const columns = [t("作业", "Job"), t("用户", "User"), t("分区", "Partition"),
       t("状态", "State"), t("类型", "Type"), t("卡分配 / 申请", "Cards allocated / requested"),
       t("CPU 分配 / 申请", "CPUs allocated / requested"), t("排队原因", "Queue reason")];
@@ -565,7 +692,7 @@ window.SlurmUI = (() => {
       chip(job.state, job.reason), jobKindName(jobKind(job)), resourcePair(job.allocated_gpus, job.requested_gpus),
       resourcePair(job.allocated_cpus, job.requested_cpus), isPending(job) ? queueReason(job.reason) : dash,
       ...(showIdle ? [job.idle ? chip(job.idle.state) : dash] : []),
-    ]]), empty);
+    ]]), empty, { head: showIdle && idleDoc ? { [columns.length - 1]: idleDoc } : null });
   }
 
   function jobsPanel(cluster, raw, ui) {
@@ -631,19 +758,44 @@ window.SlurmUI = (() => {
     ]]))]);
   }
 
-  function cardTable(cluster, cards, includeNode, owners) {
+  // 逐卡曲线：两张图（计算、显存）是一组，悬停某条线、图例或上面表格里的某一行时，两张图里这张卡的线一起高亮。
+  const CARD_CHARTS = "slurm-cards";
+  const cardSeries = index => `#${index}`;
+  const cardLine = type => event => {
+    const name = event.currentTarget.dataset.series;
+    if (name) UI.chartGroupAction(CARD_CHARTS, { type, seriesName: name });
+  };
+  // 每张卡一种颜色：按这一组卡（一个节点的全部卡，或作业在曲线节点上的卡）排好的编号分配，
+  // 下拉里只选一张卡时也沿用它在"全部卡"时的颜色；表格行前的小短线用同一种颜色。
+  function cardPalette(indices) {
+    const order = [...new Set(indices.filter(index => number(index) != null))].sort((a, b) => a - b);
+    const colors = UI.Palette.seriesColors(Math.max(order.length, 1));
+    return new Map(order.map((index, at) => [index, colors[at]]));
+  }
+  // colorOf(node, index)：这张卡在下面的曲线里时返回它的线色，表格行才挂上联动并画色标
+  function cardTable(cluster, cards, includeNode, owners, colorOf) {
     const fields = [t("卡", "Card"), t("型号", "Model"), t("计算", "Compute"), t("显存 GiB", "Memory GiB")];
     if (includeNode) fields.unshift(t("节点", "Node"));
     if (owners) fields.push(t("作业", "Job"));
-    return table(fields, cards.map(({ node, card }) => {
+    const tint = ({ node, card }) => card.index != null ? colorOf?.(node, card.index) || null : null;
+    const series = new Map(cards.map(entry => [`${entry.node}/${entry.card.index}`, tint(entry) ? cardSeries(entry.card.index) : null]));
+    return table(fields, cards.map(entry => {
+      const { node, card } = entry;
       const key = `${node}/${card.index}`;
       const owner = owners?.get(key);
+      const color = tint(entry);
       return [key, [
-        ...(includeNode ? [nodeLink(cluster, node)] : []), `#${card.index}`, card.model,
+        ...(includeNode ? [nodeLink(cluster, node)] : []),
+        color ? el("span", { class: "slurm-card-id" }, [el("i", { class: "slurm-card-swatch", style: `--c:${color}`, "aria-hidden": "true" }), `#${card.index}`]) : `#${card.index}`,
+        card.model,
         fmtPct(computePct(card)), card.fresh === false ? dash : `${gib(card.memory_used_mib)} / ${gib(card.memory_total_mib)}`,
         ...(owners ? [owner ? jobLink(cluster, owner) : dash] : []),
       ]];
-    }), unknown());
+    }), unknown(), { row: key => series.get(key) ? {
+      class: "slurm-card-row", tabindex: "0", "data-series": series.get(key),
+      onmouseenter: cardLine("highlight"), onmouseleave: cardLine("downplay"),
+      onfocus: cardLine("highlight"), onblur: cardLine("downplay"),
+    } : null });
   }
 
   function sourcesPanel(sources) {
@@ -669,11 +821,13 @@ window.SlurmUI = (() => {
     return result;
   }
 
-  async function seriesPanel(root, cluster, filter, controls) {
+  // palette：逐卡曲线的颜色表（卡号 → 颜色），和上面表格的色标一致
+  async function seriesPanel(root, cluster, filter, controls, palette) {
     const cardView = filter.node != null || filter.job != null;
     const title = cardView ? t("逐卡曲线", "Per-card history") : t("加速卡分配趋势", "Accelerator allocation trend");
     const plot = el("div", { class: "slurm-history-plot" });
     const section = panel(title, [plot], controls);
+    if (!cardView) section.classList.add("slurm-trend");
     let data;
     root.appendChild(section);
     try {
@@ -688,7 +842,7 @@ window.SlurmUI = (() => {
     if (cardView) {
       for (const point of points) {
         if (number(point.index) == null || number(point.ts) == null) continue;
-        if (!curves.has(point.index)) curves.set(point.index, { name: `#${point.index}`, compute: [], memory: [] });
+        if (!curves.has(point.index)) curves.set(point.index, { index: point.index, name: `#${point.index}`, compute: [], memory: [] });
         const line = curves.get(point.index);
         line.compute.push([point.ts, computePct(point)]);
         line.memory.push([point.ts, memoryPct(point)]);
@@ -697,18 +851,37 @@ window.SlurmUI = (() => {
       curves.set("total", { name: t("总卡数", "Total cards"), cards: points.map(p => [p.ts, number(p.total_gpus)]) });
       curves.set("allocated", { name: t("已分配", "Allocated"), cards: points.map(p => [p.ts, number(p.allocated_gpus)]) });
     }
-    const colors = UI.Palette.seriesColors(curves.size);
+    // 卡按编号排，图例从 #0 读起
+    const lines = cardView ? [...curves.entries()].sort((a, b) => a[0] - b[0]).map(([, line]) => line) : [...curves.values()];
+    const fallback = UI.Palette.seriesColors(lines.length);
+    // 分配趋势：总卡数是灰色虚线（容量），已分配用墨色实线（蓝色在本站只给 PAI）；图例样本跟着线色走
+    const ink = getComputedStyle(document.body).getPropertyValue("--ink").trim() || fallback[0];
+    const colors = lines.map((line, at) => cardView ? palette?.get(line.index) || fallback[at]
+      : line === curves.get("allocated") ? ink : fallback[0]);
     const charts = cardView ? [["compute", t("计算 %", "Compute %")], ["memory", t("显存 %", "Memory %")]] : [["cards", t("卡数", "Cards")]];
+    // 先把每张图的格子都放进版面，再逐个初始化：第一张图在第二个格子加进来之前初始化，会按整行宽度画，压到第二张上。
+    const drawn = [];
     for (const [field, label] of charts) {
-      const series = [...curves.values()].map((line, index) => ({
+      // 总卡数是容量线：画成虚线；已分配是主角：实线加一层很淡的平涂
+      const series = lines.map((line, index) => ({
         name: line.name, color: colors[index], points: withGaps(line[field], data.interval_s),
+        dashed: !cardView && line === curves.get("total"), area: !cardView && line === curves.get("allocated"),
       }))
         .filter(line => line.points.some(p => p[1] != null));
       if (!series.length) continue;
       // The store returns bounded downsampled or raw time buckets. Keep gaps visible.
       const chart = el("div", { class: "slurm-plot", role: "img", "aria-label": label, "data-refresh-key": field });
       plot.appendChild(chart);
-      GM.onResize(UI.lineChart(chart, series, { max: cardView ? 100 : undefined, yName: label }));
+      drawn.push([chart, series, label]);
+    }
+    for (const [chart, series, label] of drawn) {
+      // 卡数趋势的纵轴上限就是总卡数（四等分），不再留一截空
+      const capacity = cardView ? 100 : Math.max(0, ...series.flatMap(line => line.points.map(p => p[1] ?? 0)));
+      GM.onResize(UI.lineChart(chart, series, cardView ? {
+        // 逐卡：0–100 纵轴、各卡不同色的细线；悬停时该线加粗、其余退到很淡；提示取整、从高到低排；计算与显存两张图同步
+        max: 100, yName: label, focus: true, blur: 0.1, emphasisWidth: 2.25, sortTooltip: true, group: CARD_CHARTS,
+        format: reading => `${Math.round(reading)}%`,
+      } : { max: capacity || undefined, interval: capacity ? capacity / 4 : undefined, yName: label }));
     }
     if (!plot.childNodes.length) plot.appendChild(note(unknown()));
     if (data.truncated) plot.appendChild(note(t("点数已达上限，请缩小范围。", "Point limit reached. Select a smaller range.")));
@@ -728,9 +901,10 @@ window.SlurmUI = (() => {
       ...(node.reason ? [[t("节点原因", "Node reason"), node.reason]] : []),
     ])], tools));
     const jobs = (raw.jobs || []).filter(job => job.nodes?.includes(node.name));
+    const palette = cardPalette(cards.map(card => card.index));
     if (node.total_gpus > 0 || cards.length) {
       root.appendChild(panel(t("逐卡读数", "Per-card readings"), [
-        cardTable(cluster, cards.map(card => ({ node: node.name, card })), false, cardOwners(jobs)),
+        cardTable(cluster, cards.map(card => ({ node: node.name, card })), false, cardOwners(jobs), (_, index) => palette.get(index)),
       ]));
     }
     root.appendChild(panel(t("节点作业", "Node jobs"), [jobTable(cluster, jobs, raw.features?.idle)]));
@@ -741,7 +915,7 @@ window.SlurmUI = (() => {
       ui.cardIndex = next || null;
       GM.render({ soft: true });
     }) : null;
-    await seriesPanel(root, cluster, { node: node.name, hours: 1, ...(ui.cardIndex == null ? {} : { index: Number(ui.cardIndex) }) }, picker);
+    await seriesPanel(root, cluster, { node: node.name, hours: 1, ...(ui.cardIndex == null ? {} : { index: Number(ui.cardIndex) }) }, picker, palette);
   }
 
   async function jobDetail(root, cluster, job, raw, ui) {
@@ -763,49 +937,599 @@ window.SlurmUI = (() => {
     if (jobKind(job) !== "accelerator" || isPending(job)) return;
     const inventory = new Map((raw.nodes || []).map(node => [node.name, new Map((node.cards || []).map(card => [card.index, card]))]));
     const assigned = (job.assigned_cards || []).map(({ node, index }) => ({ node, card: inventory.get(node)?.get(index) || { index } }));
-    root.appendChild(panel(t("已关联加速卡", "Mapped accelerators"), [assigned.length ? cardTable(cluster, assigned, true)
-      : note(t("暂无可确认的逐卡归属", "No confirmed card mappings"))]));
     const options = [...new Set(assigned.map(entry => entry.node))].sort();
+    if (options.length && (ui.chartJob !== job.id || !options.includes(ui.chartNode))) { ui.chartJob = job.id; ui.chartNode = options[0]; }
+    // 下面的曲线只画一个节点：这个节点的卡对应的行才和曲线联动
+    const palette = cardPalette(assigned.filter(entry => entry.node === ui.chartNode).map(entry => entry.card.index));
+    root.appendChild(panel(t("已关联加速卡", "Mapped accelerators"), [assigned.length ? cardTable(cluster, assigned, true, null, (name, index) => name === ui.chartNode ? palette.get(index) : null)
+      : note(t("暂无可确认的逐卡归属", "No confirmed card mappings"))]));
     if (!options.length) return;
-    if (ui.chartJob !== job.id || !options.includes(ui.chartNode)) { ui.chartJob = job.id; ui.chartNode = options[0]; }
     const picker = options.length > 1 ? select(t("曲线节点", "Series node"), options.map(name => [name, name]), ui.chartNode, next => {
       ui.chartNode = next;
       GM.render({ soft: true });
     }) : null;
-    await seriesPanel(root, cluster, { job: job.id, node: ui.chartNode, hours: 1 }, picker);
+    await seriesPanel(root, cluster, { job: job.id, node: ui.chartNode, hours: 1 }, picker, palette);
   }
 
-  async function historyPanel(root, cluster) {
+  // ── 已完成作业 ─────────────────────────────────────────────────────
+  // 接口只给最近 N 条（默认 200，按结束时间倒序，带 truncated）。汇总、时间线、明细都在前端按这 N 条算，
+  // 页面上写明"最近 N 条"，不说成全部。筛选（搜索、分区、结束状态）对三部分同时生效。
+  const END_STATES = {
+    COMPLETED: ["正常结束", "Completed"], FAILED: ["失败", "Failed"], TIMEOUT: ["超时", "Timed out"],
+    CANCELLED: ["取消", "Cancelled"], OUT_OF_MEMORY: ["内存不足", "Out of memory"], NODE_FAIL: ["节点故障", "Node failure"],
+    PREEMPTED: ["被抢占", "Preempted"], BOOT_FAIL: ["启动失败", "Boot failure"], DEADLINE: ["超过截止时间", "Deadline"],
+  };
+  const END_ORDER = Object.keys(END_STATES);
+  // sacct 的状态可能带尾巴（"CANCELLED by 1234"），只取第一个词。
+  const endState = job => String(job?.state || "UNKNOWN").trim().split(/[\s+]/)[0].toUpperCase() || "UNKNOWN";
+  const endLabel = state => Object.hasOwn(END_STATES, state) ? t(...END_STATES[state]) : state;
+  // 颜色：正常结束是安静的中性墨色，其余沿用 stateTone 的色调（失败红、取消灰、抢占琥珀）；超时是浅一档的红，和失败分得开。
+  const endSwatch = state => state === "COMPLETED" ? "done" : state === "TIMEOUT" ? "timeout" : stateTone(state)[2];
+  const endRank = state => { const at = END_ORDER.indexOf(state); return at < 0 ? END_ORDER.length : at; };
+  const SWATCH_ORDER = ["done", "bad", "timeout", "warn", "muted", "ok"];
+  const stateMatch = (filter, state) => !filter || state === filter;
+  const elapsedOf = job => {
+    const seconds = number(job.elapsed_s);
+    if (seconds != null) return Math.max(0, seconds);
+    return number(job.started_at) != null && number(job.ended_at) != null ? Math.max(0, job.ended_at - job.started_at) : 0;
+  };
+  // 卡时 = 卡数 × 运行时长
+  const cardHours = job => (number(job.allocated_gpus) ?? 0) * elapsedOf(job) / 3600;
+  const sumHours = jobs => jobs.reduce((sum, job) => sum + cardHours(job), 0);
+  const hoursText = hours => number(hours) == null ? dash
+    : hours.toLocaleString(I18n.getLocale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const pad = n => String(n).padStart(2, "0");
+  const spanText = seconds => {
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) return `${minutes}m`;
+    const hours = Math.floor(minutes / 60);
+    return hours < 24 ? `${hours}h ${pad(minutes % 60)}m` : `${Math.floor(hours / 24)}d ${pad(hours % 24)}h`;
+  };
+  // 报表时区：按天分组、时间线刻度和"时:分"都按接口给的 timezone（与排行同一个设置），
+  // 这样分组日期和排行的周界一致；接口没给或浏览器不认识时用浏览器本地时区。每次画已完成作业页时设置。
+  let reportZone = null;
+  const knownZone = zone => {
+    if (typeof zone !== "string" || !zone) return null;
+    try { new Intl.DateTimeFormat("en-US", { timeZone: zone }); return zone; } catch { return null; }
+  };
+  const localZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch { return null; } };
+  const zoneFormats = new Map();
+  function zoneParts(ts) {
+    const at = instant(ts);
+    if (!at) return null;
+    const key = reportZone || "";
+    if (!zoneFormats.has(key)) zoneFormats.set(key, new Intl.DateTimeFormat("en-US", { timeZone: reportZone || undefined, hourCycle: "h23",
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short" }));
+    return Object.fromEntries(zoneFormats.get(key).formatToParts(at).map(part => [part.type, part.value]));
+  }
+  // 报表时区比 UTC 快多少秒；用来找某一天在报表时区里的零点
+  const zoneOffset = ts => {
+    const p = zoneParts(ts);
+    return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute) / 1000 - Math.floor(ts / 60) * 60;
+  };
+  const zoneMidnight = ts => {
+    const day = Math.floor((ts + zoneOffset(ts)) / 86400) * 86400;
+    return day - zoneOffset(day - zoneOffset(ts));
+  };
+  const hhmm = ts => { const p = zoneParts(ts); return p ? `${p.hour}:${p.minute}`.replace(/^24/, "00") : dash; };
+  const mmdd = ts => { const p = zoneParts(ts); return p ? `${p.month}-${p.day}` : dash; };
+  const dayKey = ts => { const p = zoneParts(ts); return p ? `${p.year}-${p.month}-${p.day}` : "?"; };
+  const zoneClock = ts => {
+    const at = instant(ts);
+    if (!at) return dash;
+    try { return at.toLocaleString(I18n.getLocale(), reportZone ? { timeZone: reportZone } : undefined); } catch { return clock(ts); }
+  };
+  const WEEKDAYS = { Sun: ["周日", "Sun"], Mon: ["周一", "Mon"], Tue: ["周二", "Tue"], Wed: ["周三", "Wed"], Thu: ["周四", "Thu"], Fri: ["周五", "Fri"], Sat: ["周六", "Sat"] };
+  const weekday = ts => { const p = zoneParts(ts); return p && Object.hasOwn(WEEKDAYS, p.weekday) ? t(...WEEKDAYS[p.weekday]) : ""; };
+  // 一批作业：名字只差末尾编号（"扫描 #01"、"扫描 #02"），去掉编号后相同
+  const batchBase = name => String(name ?? "").replace(/[\s_.#-]+\d+$/, "").trim();
+  const H_PAGE = 20;
+  const H_LANES = 8;
+  const H_SUBROWS = 4;
+
+  // 时间线细条与明细行互相高亮：做法和总览页的 spotlight 一样，规则放在页面之外的样式表里。
+  // 其余细条只退到一半（浅色下仍看得出形状）；一批作业时不给每根细条描边，改成整簇一块淡底。
+  function sheetSpot(build) {
+    let sheet, current = null;
+    return ids => {
+      const key = ids?.length ? ids.join("|") : null;
+      if (key === current || !window.CSSStyleSheet || !document.adoptedStyleSheets) return false;
+      current = key;
+      if (!sheet) { sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]; }
+      sheet.replaceSync(key == null ? "" : build(ids));
+      return true;
+    };
+  }
+  const historySpot = (() => {
+    const rules = sheetSpot(ids => {
+      const bars = ids.map(id => `[data-hjob="${CSS.escape(id)}"]`).join(",");
+      const rows = ids.map(id => `[data-hjobs*="|${CSS.escape(id)}|"]`).join(",");
+      return [
+        `.slurm-h-lanes .slurm-h-bar:not(:is(${bars})) { opacity: .5; --hs: var(--slurm-h-dim) !important; }`,
+        ids.length === 1 ? `.slurm-h-lanes .slurm-h-bar:is(${bars}) { z-index: 2; box-shadow: 0 0 0 1px var(--panel), 0 0 0 2px var(--slurm-h-mark); }`
+          : `.slurm-h-lanes .slurm-h-bar:is(${bars}) { z-index: 2; }`,
+        `.slurm-h-table tbody tr:is(${rows}) > td { background-color: var(--surface-low); color: var(--ink); }`,
+      ].join("\n");
+    });
+    return ids => {
+      if (!rules(ids)) return;
+      for (const box of document.querySelectorAll(".slurm-h-cluster")) box.remove();
+      if (!ids || ids.length < 2) return;
+      // 一批作业：每条泳道里这一批的细条外面画一块淡底，整簇读成一个东西
+      const want = new Set(ids);
+      const tracks = new Map();
+      for (const bar of document.querySelectorAll(".slurm-h-lanes .slurm-h-bar[data-hjob]")) {
+        if (!want.has(bar.dataset.hjob)) continue;
+        if (!tracks.has(bar.parentElement)) tracks.set(bar.parentElement, []);
+        tracks.get(bar.parentElement).push(bar);
+      }
+      for (const [track, bars] of tracks) {
+        const left = Math.min(...bars.map(bar => bar.offsetLeft)), right = Math.max(...bars.map(bar => bar.offsetLeft + bar.offsetWidth));
+        const top = Math.min(...bars.map(bar => bar.offsetTop)), bottom = Math.max(...bars.map(bar => bar.offsetTop + bar.offsetHeight));
+        track.prepend(el("i", { class: "slurm-h-cluster", "aria-hidden": "true",
+          style: `left:${left - 4}px;top:${top - 4}px;width:${right - left + 8}px;height:${bottom - top + 8}px` }));
+      }
+    };
+  })();
+  // 一行、一根细条对应一次分配：同一个作业 ID 重新排队后会有几次分配，用 allocation_id 区分（显示的仍是作业 ID）
+  const hid = job => String(job.allocation_id ?? job.id);
+  const spotIds = node => node?.dataset?.hjobs ? node.dataset.hjobs.split("|").filter(Boolean) : node?.dataset?.hjob ? [node.dataset.hjob] : null;
+
+  // 结束状态：列表、分段条、时间线、图例用同一套颜色（s-done / s-bad / s-timeout / s-muted / s-warn）
+  const endChip = (state, text) => el("span", { class: `pai-chip slurm-h-state s-${endSwatch(state)}` }, [text ?? endLabel(state)]);
+  const cardsText = n => t(`${count(n)} 卡`, `${count(n)} ${n === 1 ? "card" : "cards"}`);
+
+  // 细条的提示框：和折线图提示框同一套样子；鼠标悬停和键盘聚焦都出现，不用原生 title（免得两个提示叠在一起）。
+  function barTip(job) {
+    const state = endState(job);
+    const row = (label, ...value) => [el("span", { class: "k" }, [label]), el("span", { class: "v" }, value)];
+    return [
+      el("b", {}, [job.name || job.id]),
+      el("div", { class: "slurm-h-tip-grid" }, [
+        ...row(t("用户", "User"), value(job.user)),
+        ...row(t("卡数", "Cards"), count(number(job.allocated_gpus) ?? 0)),
+        ...row(t("时长", "Run time"), spanText(elapsedOf(job))),
+        ...row(t("结束状态", "End state"), endChip(state)),
+        ...row(t("结束时间", "Ended"), `${mmdd(job.ended_at)} ${hhmm(job.ended_at)}`),
+      ]),
+    ];
+  }
+  function showTip(bar, jobs, clientX) {
+    const chart = bar.closest(".slurm-h-chart");
+    const tip = chart?.querySelector(".slurm-h-tip");
+    const job = jobs.get(bar.dataset.hjob);
+    if (!tip || !job) return;
+    tip.replaceChildren(...barTip(job));
+    tip.hidden = false;
+    const box = chart.getBoundingClientRect(), at = bar.getBoundingClientRect();
+    const x = clientX != null ? Math.min(Math.max(clientX, at.left), at.right) : at.left + at.width / 2;
+    const width = tip.offsetWidth, height = tip.offsetHeight;
+    const left = Math.max(0, Math.min(box.width - width, x - box.left - width / 2));
+    const above = at.top - box.top - height - 10;
+    tip.style.left = `${left}px`;
+    tip.style.top = `${above >= 0 ? above : at.bottom - box.top + 10}px`;
+  }
+  const hideTip = node => { const tip = node?.closest?.(".slurm-h-chart")?.querySelector(".slurm-h-tip"); if (tip) tip.hidden = true; };
+
+  // 时间线：每个用户一条泳道（按卡时取前 8 位），作业从开始画到结束。其余用户并成"其他 N 人"一条，
+  // 不再画单个作业，画按时段分桶的卡时密度柱（中性色，不参与悬停联动）。
+  // 时间窗按全部记录定（筛选时不跳）：最近 7 天，数据跨度不足就按实际跨度，至少 24 小时。
+  const H_BUCKETS = 84;
+  function historyTimeline(jobs, all) {
+    const ends = all.map(job => number(job.ended_at)).filter(ts => ts != null);
+    const begins = all.map(job => number(job.started_at) ?? number(job.ended_at)).filter(ts => ts != null);
+    if (!ends.length) return { body: note(t("暂无记录", "No records")), legend: null };
+    const end = Math.ceil(Math.max(...ends) / 3600) * 3600;
+    const span = Math.min(7 * 86400, Math.max(86400, end - Math.min(...begins)));
+    const start = end - span;
+    const x = ts => Math.max(0, Math.min(100, (ts - start) / span * 100));
+    const inside = jobs.filter(job => number(job.ended_at) != null && job.ended_at > start);
+    const byId = new Map(inside.map(job => [hid(job), job]));
+    const byUser = new Map();
+    for (const job of inside) {
+      const user = job.user || dash;
+      if (!byUser.has(user)) byUser.set(user, []);
+      byUser.get(user).push(job);
+    }
+    const ranked = [...byUser].map(([user, list]) => ({ user, jobs: list, hours: sumHours(list) }))
+      .sort((a, b) => b.hours - a.hours || b.jobs.length - a.jobs.length || a.user.localeCompare(b.user));
+    const lanes = ranked.slice(0, H_LANES);
+    const rest = ranked.slice(H_LANES);
+    if (rest.length) lanes.push({ user: null, others: rest.map(entry => entry.user), jobs: rest.flatMap(entry => entry.jobs), hours: rest.reduce((sum, entry) => sum + entry.hours, 0) });
+    const swatches = new Map();
+    // 同一泳道里时间重叠的作业往下排子行（最多 4 行，再多就叠在最后一行）；按 0.4% 宽度留缝，最窄 2px 的条也不会撞上。
+    const gap = span * 0.004;
+    const barsOf = lane => {
+      const rows = [];
+      const bars = [...lane.jobs].sort((a, b) => (number(a.started_at) ?? a.ended_at) - (number(b.started_at) ?? b.ended_at)).map((job, at) => {
+        const from = Math.max(start, number(job.started_at) ?? job.ended_at);
+        let row = rows.findIndex(last => last + gap <= from);
+        if (row < 0) { row = rows.length < H_SUBROWS ? rows.length : H_SUBROWS - 1; rows[row] ??= -Infinity; }
+        rows[row] = Math.max(rows[row], job.ended_at, from + gap);
+        const state = endState(job);
+        const swatch = endSwatch(state);
+        if (!swatches.has(swatch)) swatches.set(swatch, new Set());
+        swatches.get(swatch).add(state);
+        const facts = [job.name || job.id, job.user, cardsText(number(job.allocated_gpus) ?? 0), spanText(elapsedOf(job)), endLabel(state),
+          t(`结束于 ${mmdd(job.ended_at)} ${hhmm(job.ended_at)}`, `ended ${mmdd(job.ended_at)} ${hhmm(job.ended_at)}`)].join(" · ");
+        // 每条泳道只有第一根细条进 Tab 顺序，泳道内用左右方向键、泳道之间用上下方向键移动（roving tabindex）
+        return el("i", {
+          class: `slurm-h-bar s-${swatch}${number(job.started_at) != null && job.started_at < start ? " cut" : ""}`, "data-hjob": hid(job),
+          role: "img", "aria-label": facts, tabindex: at === 0 ? "0" : "-1",
+          style: `left:${x(from).toFixed(3)}%;width:${Math.max(0, x(job.ended_at) - x(from)).toFixed(3)}%;--row:${row}`,
+        });
+      });
+      return { bars, rows: Math.max(1, rows.length) };
+    };
+    const density = lane => {
+      const size = span / H_BUCKETS;
+      const load = new Array(H_BUCKETS).fill(0);
+      for (const job of lane.jobs) {
+        const from = Math.max(start, number(job.started_at) ?? job.ended_at), to = job.ended_at;
+        const gpus = number(job.allocated_gpus) ?? 0;
+        for (let b = Math.max(0, Math.floor((from - start) / size)); b < H_BUCKETS && start + b * size < to; b++) {
+          const overlap = Math.min(to, start + (b + 1) * size) - Math.max(from, start + b * size);
+          if (overlap > 0) load[b] += gpus * overlap / 3600;
+        }
+      }
+      const peak = Math.max(...load);
+      return load.map((hours, b) => hours > 0 ? el("i", { class: "slurm-h-dens",
+        style: `left:${(b / H_BUCKETS * 100).toFixed(3)}%;width:calc(${(100 / H_BUCKETS).toFixed(3)}% - 1px);height:${Math.max(2, hours / peak * 24).toFixed(1)}px` }) : null).filter(Boolean);
+    };
+    const laneNode = lane => {
+      const others = lane.user == null;
+      const drawn = others ? null : barsOf(lane);
+      const label = others ? t(`其他 ${lane.others.length} 人`, `${lane.others.length} ${lane.others.length === 1 ? "other" : "others"}`) : lane.user;
+      return el("div", { class: `slurm-h-lane${others ? " others" : ""}`, style: `--rows:${drawn ? drawn.rows : 1}`, "data-refresh-key": `lane:${lane.user ?? "*"}` }, [
+        el("div", { class: "slurm-h-who", title: others ? `${lane.others.join(", ")} · ${t("按时段的卡时密度", "card-hours per period")}` : null }, [
+          el("span", {}, [label]), el("b", {}, [hoursText(lane.hours)]),
+        ]),
+        el("div", { class: "slurm-h-track", "aria-hidden": others ? "true" : null }, others ? density(lane) : drawn.bars),
+      ]);
+    };
+    // 报表时区里每天零点一道细刻度，刻度右边是等宽日期
+    const ticks = [];
+    for (let midnight = zoneMidnight(start + 86400); midnight < end; midnight = zoneMidnight(midnight + 86400 + 7200)) ticks.push(midnight);
+    const scale = el("div", { class: "slurm-h-scale", "aria-hidden": "true" }, [
+      el("span", { class: "slurm-h-who" }, [t("用户 · 卡时", "User · card-h")]),
+      el("div", { class: "slurm-h-ticks" }, ticks.map(ts => el("span", { style: `left:${x(ts).toFixed(3)}%` }, [mmdd(ts)]))),
+    ]);
+    const grid = el("div", { class: "slurm-h-grid", "aria-hidden": "true" }, ticks.map(ts => el("i", { style: `left:${x(ts).toFixed(3)}%` })));
+    const move = event => {
+      const bar = event.target.closest?.(".slurm-h-bar");
+      if (!bar) return;
+      const tracks = [...event.currentTarget.querySelectorAll(".slurm-h-track")].filter(track => track.querySelector(".slurm-h-bar"));
+      const bars = [...bar.parentElement.querySelectorAll(".slurm-h-bar")];
+      const at = bars.indexOf(bar), lane = tracks.indexOf(bar.parentElement);
+      const first = track => track?.querySelector(".slurm-h-bar");
+      const next = { ArrowRight: bars[at + 1], ArrowLeft: bars[at - 1], Home: bars[0], End: bars.at(-1),
+        ArrowDown: first(tracks[lane + 1]), ArrowUp: first(tracks[lane - 1]) }[event.key];
+      if (!next) return;
+      event.preventDefault();
+      bar.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+    };
+    const body = lanes.length ? el("div", { class: "slurm-h-chart" }, [
+      scale,
+      el("div", {
+        class: "slurm-h-lanes", role: "group", "aria-label": t("时间线：方向键在作业之间移动", "Timeline: use arrow keys to move between jobs"),
+        onmouseover: event => {
+          const bar = event.target.closest?.(".slurm-h-bar");
+          historySpot(spotIds(bar));
+          if (bar) showTip(bar, byId, event.clientX); else hideTip(event.currentTarget);
+        },
+        onmouseleave: event => { historySpot(null); hideTip(event.currentTarget); },
+        onfocusin: event => { const bar = event.target.closest?.(".slurm-h-bar"); if (bar) { historySpot(spotIds(bar)); showTip(bar, byId); } },
+        onfocusout: event => { historySpot(null); hideTip(event.currentTarget); },
+        onkeydown: move,
+      }, [grid, ...lanes.map(laneNode)]),
+      el("div", { class: "slurm-h-tip", role: "tooltip", hidden: "" }),
+    ]) : note(t("这段时间内没有符合条件的作业", "No matching jobs in this window"));
+    // 图例只列画出来的颜色；两个状态共用一种颜色时写在同一项里；画了"其他"泳道的密度柱时补一项
+    const items = SWATCH_ORDER.filter(key => swatches.has(key)).map(key =>
+      el("span", {}, [el("i", { class: `slurm-h-key s-${key}`, "aria-hidden": "true" }),
+        [...swatches.get(key)].sort((a, b) => endRank(a) - endRank(b)).map(endLabel).join(t("、", ", "))]));
+    if (rest.length) items.push(el("span", { title: t("其他用户的作业不单独画，按时段汇总卡时", "Other users' jobs are summed per period, not drawn one by one") }, [
+      el("i", { class: "slurm-h-dens-key", "aria-hidden": "true" }, [el("b"), el("b"), el("b")]), t("其他用户 · 卡时密度", "Others · card-hour density")]));
+    const legend = items.length ? el("div", { class: "pai-legend slurm-h-legend" }, items) : null;
+    return { body, legend, start, end };
+  }
+
+  // 明细：按结束日期分组；同一天里同一用户接连跑的同名作业（或只差末尾编号的一批）折成一行"名称 ×N"。
+  function historyRows(jobs) {
+    const days = [];
+    for (const job of jobs) {
+      const key = dayKey(job.ended_at);
+      if (days.at(-1)?.key !== key) days.push({ key, ts: job.ended_at, jobs: [] });
+      days.at(-1).jobs.push(job);
+    }
+    for (const day of days) {
+      day.items = [];
+      // 每个用户最近的一项：下一条同一用户的作业和它同一批，就并进去；中间夹着这个用户的别的作业就断开
+      const open = new Map();
+      for (const job of day.jobs) {
+        const user = job.user || dash;
+        const key = batchBase(job.name || job.id);
+        const last = open.get(user);
+        if (last && last.base === key) { last.jobs.push(job); continue; }
+        const item = { base: key, jobs: [job] };
+        day.items.push(item);
+        open.set(user, item);
+      }
+      for (const item of day.items) item.key = item.jobs.length > 1 ? `batch:${day.key}:${item.jobs[0].user}:${item.base}:${hid(item.jobs.at(-1))}` : `job:${hid(item.jobs[0])}`;
+    }
+    return days;
+  }
+
+  // 列宽固定（table-layout: fixed），筛选前后不跳
+  const H_COLS = ["27%", "16%", "6%", "19%", "6%", "9%", "8%", "9%"];
+  function historyTable(days, ui, redraw) {
+    const cols = [[t("作业", "Job")], [t("用户", "User")], [t("分区", "Partition")], [t("结束状态", "End state")],
+      [t("卡数", "Cards"), "num"], [t("运行时长", "Run time"), "num"], [t("卡时", "Card-h"), "num"], [t("结束", "Ended"), "num"]];
+    const td = (index, children, extra = {}) => el("td", { "data-label": cols[index][0], class: [cols[index][1], extra.class].filter(Boolean).join(" ") || null, title: extra.title || null }, children);
+    // 一格里两样东西（名称 + 调暗的 ID，用户 + 调暗的 Account）包成一段，窄屏卡片化时仍是一格
+    const who = (user, account) => [el("span", { class: "slurm-h-cell" }, [value(user), account ? el("small", { class: "slurm-h-sub" }, [account]) : null])];
+    const jobRow = (job, child) => el("tr", { class: child ? "slurm-h-child" : null, "data-refresh-key": `job:${hid(job)}`, "data-hjobs": `|${hid(job)}|` }, [
+      td(0, [el("span", { class: "slurm-h-cell" }, [el("span", { class: "slurm-h-name" }, [job.name || job.id]), el("small", { class: "slurm-h-sub mono" }, [job.id])])]),
+      td(1, who(job.user, job.account)),
+      td(2, [value(job.partition)]),
+      td(3, [endChip(endState(job))]),
+      td(4, [count(number(job.allocated_gpus))]),
+      td(5, [spanText(elapsedOf(job))]),
+      td(6, [hoursText(cardHours(job))]),
+      td(7, [hhmm(job.ended_at)], { title: zoneClock(job.ended_at) }),
+    ]);
+    const batchRows = item => {
+      const list = item.jobs;
+      const open = ui.hOpen.has(item.key);
+      const ids = list.map(hid);
+      const names = new Set(list.map(job => job.name || job.id));
+      const gpus = [...new Set(list.map(job => number(job.allocated_gpus) ?? 0))].sort((a, b) => a - b);
+      const parts = [...new Set(list.map(job => job.partition).filter(Boolean))];
+      const states = new Map();
+      for (const job of list) states.set(endState(job), (states.get(endState(job)) || 0) + 1);
+      const endsAt = list.map(job => job.ended_at).filter(ts => number(ts) != null);
+      const first = Math.min(...endsAt), last = Math.max(...endsAt);
+      const title = names.size === 1 ? [...names][0] : item.base;
+      return [el("tr", { class: "slurm-h-batch", "data-refresh-key": item.key, "data-hjobs": `|${ids.join("|")}|` }, [
+        // ID 不连续，不写区间；展开后每一行带自己的 ID
+        td(0, [el("span", { class: "slurm-h-cell" }, [
+          el("button", {
+            type: "button", class: "slurm-h-toggle", "aria-expanded": String(open), "data-focus": item.key,
+            title: open ? t("收起这一批", "Collapse this batch") : t("展开这一批", "Expand this batch"),
+            onclick: () => { open ? ui.hOpen.delete(item.key) : ui.hOpen.add(item.key); redraw(item.key); },
+          }, [el("span", { class: "slurm-h-name" }, [title]), el("span", { class: "slurm-h-times" }, [` ×${list.length}`])]),
+        ])]),
+        td(1, who(list[0].user, list[0].account)),
+        td(2, [parts.join(", ") || dash]),
+        td(3, [el("span", { class: "slurm-h-mix" }, [...states].sort((a, b) => endRank(a[0]) - endRank(b[0])).map(([state, n]) =>
+          endChip(state, `${endLabel(state)} ${n}`)))]),
+        td(4, [gpus.length > 1 ? `${gpus[0]}–${gpus.at(-1)}` : count(gpus[0])]),
+        td(5, [spanText(list.reduce((sum, job) => sum + elapsedOf(job), 0))], { title: t("合计", "Total") }),
+        td(6, [hoursText(sumHours(list))], { title: t("合计", "Total") }),
+        td(7, [first === last ? hhmm(last) : `${hhmm(first)}–${hhmm(last)}`]),
+      ]), ...(open ? list.map(job => jobRow(job, true)) : [])];
+    };
+    const colgroup = el("colgroup", {}, H_COLS.map(width => el("col", { style: `width:${width}` })));
+    const head = el("thead", {}, [el("tr", {}, cols.map(([label, cls]) => el("th", { scope: "col", class: cls || null }, [label])))]);
+    const bodies = days.map(day => el("tbody", { "data-refresh-key": `day:${day.key}` }, [
+      el("tr", { class: "slurm-h-day" }, [el("th", { colspan: String(cols.length), scope: "rowgroup" }, [
+        el("span", { class: "slurm-h-date" }, [mmdd(day.ts)]), el("span", { class: "slurm-h-wd" }, [weekday(day.ts)]),
+        el("span", { class: "slurm-h-daymeta" }, [`${plural(day.all.length, "个", "job", "jobs")} · ${hoursText(sumHours(day.all))} ${t("卡时", "card-h")}`]),
+      ])]),
+      ...day.items.flatMap(item => item.jobs.length > 1 ? batchRows(item) : [jobRow(item.jobs[0])]),
+    ]));
+    const spot = event => historySpot(spotIds(event.target.closest?.("tr[data-hjobs]")));
+    return el("div", { class: "pai-table-scroll", onmouseover: spot, onfocusin: spot, onmouseleave: () => historySpot(null), onfocusout: () => historySpot(null) }, [
+      el("table", { class: "pai-table compact slurm-table slurm-h-table" }, [colgroup, head, ...bodies]),
+    ]);
+  }
+
+  async function historyPanel(root, cluster, ui) {
     const data = await API.slurmHistory(cluster);
     if (!root.isConnected) return;
-    const columns = [t("作业", "Job"), t("用户", "User"), "Account", t("分区", "Partition"),
-      t("状态", "State"), t("已分配卡", "Allocated cards"), t("结束时间", "Ended")];
-    root.appendChild(panel(t("已完成作业", "Finished jobs"), [table(columns, (data.jobs || []).map(job => [
-      job.allocation_id || `${job.id}/${job.started_at}`,
-      [job.name || job.id, job.user, job.account, job.partition, chip(job.state), count(job.allocated_gpus), clock(job.ended_at)],
-    ])), data.truncated ? note(t("仅显示最新记录。", "Showing the latest records.")) : null],
-    data.state && data.state !== "ok" ? chip(data.state) : null));
+    reportZone = knownZone(data.timezone);
+    const all = (data.jobs || []).filter(job => job && job.id != null)
+      .sort((a, b) => (number(b.ended_at) ?? 0) - (number(a.ended_at) ?? 0));
+    const headState = data.state && data.state !== "ok" ? chip(data.state) : null;
+    if (!all.length) {
+      root.appendChild(panel(t("已完成作业", "Finished jobs"), [note(t("暂无已结束的作业", "No finished jobs yet"))], headState));
+      return;
+    }
+    const partitions = [...new Set(all.flatMap(job => String(job.partition || "").split(",")).filter(Boolean))].sort();
+    if (ui.hPartition && !partitions.includes(ui.hPartition)) ui.hPartition = "";
+    // 页头一行：接口截断时写"仅显示最新 N 条"（总数只在"结束作业"读数里出现一次），再写一次时区（写法同排行页）
+    const zone = zoneName(reportZone || localZone());
+    const scope = el("div", { class: "pai-rank-range slurm-h-scope" }, [
+      data.truncated ? el("span", {}, [t(`仅显示最新 ${count(all.length)} 条`, `Showing the latest ${count(all.length)} only`)]) : null,
+      el("span", { title: reportZone ? null : t("接口没有给出时区，按浏览器本地时区显示", "No timezone from the server; using this browser's") },
+        [t(`按${/^[\u4e00-\u9fff]/.test(zone) ? zone : ` ${zone} `}显示`, `Times in ${zone}`)]),
+    ]);
+    const summaryHost = el("div", { class: "slurm-h-summary" });
+    const timeHost = el("div", { class: "slurm-h-time" });
+    const legendHost = el("div", { class: "slurm-h-legend-host" });
+    const listHost = el("div", { class: "slurm-h-list" });
+    const searchLabel = t("搜索作业、用户或 Account", "Search job, user or account");
+    const update = (key, next, focus) => { ui[key] = next; ui.hPage = 0; redraw(focus); };
+    const filters = el("div", { class: "slurm-toolbar slurm-filters slurm-h-filters" }, [
+      el("input", { class: "pai-search", type: "search", value: ui.hQuery, placeholder: searchLabel, "aria-label": searchLabel,
+        oninput: event => update("hQuery", event.currentTarget.value) }),
+      partitions.length > 1 ? select(t("分区", "Partition"), [["", t("全部分区", "All partitions")], ...partitions.map(p => [p, p])],
+        ui.hPartition, next => update("hPartition", next)) : null,
+    ]);
+
+    function redraw(focus) {
+      const q = ui.hQuery.trim().toLocaleLowerCase();
+      const pool = all.filter(job => (!ui.hPartition || String(job.partition || "").split(",").includes(ui.hPartition))
+        && (!q || [job.id, job.name, job.user, job.account].some(text => String(text ?? "").toLocaleLowerCase().includes(q))));
+      const visible = pool.filter(job => stateMatch(ui.hState, endState(job)));
+      const narrowed = visible.length !== all.length;
+
+      // 汇总：结束作业数、卡时合计；结束状态占比按搜索和分区筛过、但没按状态筛的那一批算，点一段就按该状态筛
+      const counts = new Map();
+      for (const job of pool) counts.set(endState(job), (counts.get(endState(job)) || 0) + 1);
+      const states = [...counts.keys()].sort((a, b) => endRank(a) - endRank(b) || a.localeCompare(b));
+      const share = n => { const p = n / Math.max(1, pool.length) * 100; return p > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`; };
+      const pick = state => update("hState", ui.hState === state ? "" : state, `state:${ui.hState === state ? "" : state}`);
+      const segButton = (key, label, n, swatch) => el("button", {
+        type: "button", class: ui.hState === key ? "active" : null, "aria-pressed": String(ui.hState === key), "data-focus": `state:${key}`,
+        title: key ? `${label} ${count(n)} · ${share(n)}` : null,
+        onclick: () => key ? pick(key) : update("hState", "", "state:"),
+      }, [swatch ? el("i", { class: `slurm-h-key s-${swatch}`, "aria-hidden": "true" }) : null, label,
+        key ? el("span", { class: "count" }, [count(n)]) : null]);
+      const figure = (label, amount, hint) => el("div", { class: "kpi", title: hint || null }, [el("div", { class: "v" }, UI.figure(amount)), el("div", { class: "k" }, [label])]);
+      UI.live(summaryHost).replaceChildren(
+        el("div", { class: "slurm-h-figs" }, [
+          figure(t("结束作业", "Finished jobs"), narrowed ? `${count(visible.length)} / ${count(all.length)}` : count(all.length),
+            narrowed ? t("筛选后 / 最近记录", "Filtered / latest records") : null),
+          figure(t("卡时合计", "Card-hours"), hoursText(sumHours(visible)), t("卡数 × 运行时长", "Cards × run time")),
+        ]),
+        el("div", { class: "slurm-h-mixbox" }, [
+          el("div", { class: "slurm-h-mixlabel" }, [t("结束状态", "End state")]),
+          el("div", { class: "slurm-h-mixbar", "aria-hidden": "true" }, states.map(state => el("i", {
+            class: `s-${endSwatch(state)}${stateMatch(ui.hState, state) ? "" : " off"}`, style: `flex-grow:${counts.get(state)}`,
+            title: `${endLabel(state)} ${counts.get(state)} · ${share(counts.get(state))}`, onclick: () => pick(state),
+          }))),
+          el("div", { class: "pai-seg slurm-h-seg", role: "group", "aria-label": t("按结束状态筛选", "Filter by end state") }, [
+            segButton("", t("全部", "All"), pool.length),
+            ...states.map(state => segButton(state, endLabel(state), counts.get(state), endSwatch(state))),
+          ]),
+        ]),
+      );
+
+      const line = historyTimeline(visible, all);
+      UI.live(timeHost).replaceChildren(line.body);
+      UI.live(legendHost).replaceChildren(...(line.legend ? [line.legend] : []));
+
+      const days = historyRows(visible);
+      const flat = days.flatMap(day => day.items.map(item => ({ day, item })));
+      const last = Math.max(0, Math.ceil(flat.length / H_PAGE) - 1);
+      ui.hPage = Math.min(ui.hPage, last);
+      const from = ui.hPage * H_PAGE;
+      const shown = [];
+      for (const { day, item } of flat.slice(from, from + H_PAGE)) {
+        if (shown.at(-1)?.key !== day.key) shown.push({ key: day.key, ts: day.ts, all: day.jobs, items: [] });
+        shown.at(-1).items.push(item);
+      }
+      const page = (label, offset, disabled) => el("button", {
+        type: "button", "data-offset": offset, disabled: disabled ? "" : null, onclick: () => {
+          ui.hPage += offset;
+          redraw();
+          const pagination = UI.live(listHost).querySelector(".slurm-pagination");
+          (pagination?.querySelector(`[data-offset="${offset}"]:enabled`) || pagination?.querySelector("button:enabled"))?.focus();
+        },
+      }, [label]);
+      UI.live(listHost).replaceChildren(
+        visible.length ? historyTable(shown, ui, redraw) : note(t("没有符合条件的作业", "No matching jobs")),
+        last ? el("div", { class: "slurm-pagination" }, [
+          page(t("上一页", "Previous"), -1, ui.hPage === 0),
+          el("span", { "aria-live": "polite" }, [`${from + 1}–${Math.min(from + H_PAGE, flat.length)} / ${flat.length}`]),
+          page(t("下一页", "Next"), 1, ui.hPage === last),
+        ]) : el("span", { hidden: "" }),
+      );
+      if (focus != null) document.querySelector(`.slurm-scope [data-focus="${CSS.escape(focus)}"]`)?.focus();
+    }
+    redraw();
+
+    const summary = el("section", { class: "panel slurm-panel slurm-h-head" }, [
+      el("div", { class: "pai-panel-head pai-rank-head" }, [
+        el("div", { class: "pai-rank-heading" }, [el("div", { class: "pai-rank-title" }, [el("h3", {}, [t("已完成作业", "Finished jobs")]), headState]), scope]),
+        filters,
+      ]),
+      summaryHost,
+    ]);
+    const timeline = panel(t("时间线", "Timeline"), [timeHost], legendHost);
+    timeline.classList.add("slurm-h-timeline");
+    const list = panel(t("明细", "Details"), [listHost]);
+    list.classList.add("slurm-h-listpanel");
+    root.append(summary, timeline, list);
+  }
+
+  // ── 卡时排行 ───────────────────────────────────────────────────────
+  // 和 PAI 排行同一家族：页头读数、时间范围、本周 / 上周分段按钮；用户、Account 两个榜，每行一根按本榜最大值归一的横条
+  // （颜色同 PAI 排行条的默认色）。
+  const RANK_TOP = 10;
+  const reportClock = (ts, zone) => {
+    if (number(ts) == null) return dash;
+    try { return new Date(ts * 1000).toLocaleString("sv-SE", { timeZone: zone || "Asia/Shanghai" }).slice(0, 16); } catch { return clock(ts); }
+  };
+  const zoneName = zone => !zone || zone === "Asia/Shanghai" ? t("北京时间", "Asia/Shanghai") : zone;
+  const rankShare = (part, total) => { if (!(total > 0) || number(part) == null) return dash; const p = part / total * 100; return p > 0 && p < 0.1 ? "<0.1%" : `${p.toFixed(1)}%`; };
+
+  function rankBoard(key, title, unitText, items, expanded, toggle) {
+    const rows = (items || []).filter(item => item && item.name != null)
+      .map(item => ({ name: String(item.name), hours: number(item.gpu_hours) }))
+      .sort((a, b) => (b.hours ?? -1) - (a.hours ?? -1) || a.name.localeCompare(b.name));
+    const total = rows.reduce((sum, row) => sum + (row.hours ?? 0), 0);
+    const max = Math.max(0, ...rows.map(row => row.hours ?? 0)) || 1;
+    const shown = expanded || rows.length <= RANK_TOP ? rows : rows.slice(0, RANK_TOP);
+    return el("section", { class: `slurm-rank-board ${key}`, "data-refresh-key": `board:${key}` }, [
+      el("div", { class: "slurm-rank-board-head" }, [
+        el("h4", {}, [title]), el("span", { class: "slurm-muted" }, [unitText(rows.length)]),
+        rows.length ? el("span", { class: "slurm-rank-cols", "aria-hidden": "true" }, [el("span", {}, [t("卡时", "Card-h")]), el("span", {}, [t("占比", "Share")])]) : null,
+      ]),
+      rows.length ? el("ol", { class: "slurm-rank-list" }, shown.map((row, index) => el("li", { class: "slurm-rank-row", "data-refresh-key": `${index}:${row.name}` }, [
+        el("span", { class: `pai-rank-no${index < 3 && row.hours > 0 ? " top" : ""}` }, [String(index + 1)]),
+        el("span", { class: "slurm-rank-name", title: row.name }, [row.name]),
+        el("span", { class: "slurm-rank-bar", "aria-hidden": "true" }, [el("i", { style: `width:${row.hours > 0 ? Math.max(0.8, row.hours / max * 100).toFixed(2) : 0}%` })]),
+        el("span", { class: "slurm-rank-hours", title: t(`${hoursText(row.hours)} 卡时`, `${hoursText(row.hours)} card-hours`) }, [hoursText(row.hours)]),
+        el("span", { class: "slurm-rank-share", title: t("占本榜合计", "Share of this board's total") }, [rankShare(row.hours, total)]),
+      ]))) : note(t("这段时间内还没有记录。", "No records in this window yet.")),
+      toggle && rows.length > RANK_TOP ? el("button", { type: "button", class: "pai-rank-more", "data-focus": `more:${key}`, "aria-expanded": String(!!expanded), onclick: toggle },
+        [expanded ? t(`只看前 ${RANK_TOP} 位`, `Show top ${RANK_TOP} only`) : t(`显示全部 ${rows.length} 位用户`, `Show all ${rows.length} users`)]) : null,
+    ]);
   }
 
   async function rankingPanel(root, cluster, ui) {
-    const data = await API.slurmRanking(cluster, ui.lastWeek ? "last_week" : "week");
+    const win = ui.lastWeek ? "last_week" : "week";
+    const data = await API.slurmRanking(cluster, win);
     if (!root.isConnected) return;
-    const controls = el("div", { class: "slurm-toolbar" }, [
+    const segButton = (key, label) => el("button", {
+      type: "button", class: win === key ? "active" : null, "aria-pressed": String(win === key), "data-refresh-key": `win:${key}`,
+      onclick: () => { if (win === key) return; ui.lastWeek = key === "last_week"; ui.rankAll = false; GM.render({ soft: true }); },
+    }, [label]);
+    const controls = el("div", { class: "pai-tools pai-rank-controls" }, [
       data.state && data.state !== "ok" ? chip(data.state) : null,
-      select(t("统计周", "Reporting week"), [["week", t("本周", "This week")], ["last_week", t("上周", "Last week")]],
-        ui.lastWeek ? "last_week" : "week", next => { ui.lastWeek = next === "last_week"; GM.render({ soft: true }); }),
+      el("div", { class: "pai-seg period", role: "group", "aria-label": t("统计周", "Reporting week") }, [
+        segButton("week", t("本周", "This week")), segButton("last_week", t("上周", "Last week"))]),
     ]);
-    const hours = t("加速卡时", "Accelerator hours");
-    const rows = items => (items || []).map((item, index) => [
-      `${index}:${item.name}`, [item.name, number(item.gpu_hours) == null ? dash : item.gpu_hours.toFixed(2)],
+    const range = el("div", { class: "pai-rank-range" }, [
+      el("span", { class: "mono" }, [`${reportClock(data.since, data.timezone)} → ${reportClock(data.until, data.timezone)}`]),
+      el("span", {}, [zoneName(data.timezone) + (win === "week" ? t(" · 进行中", " · in progress") : "")]),
     ]);
+    const users = (data.users || []).filter(item => number(item?.gpu_hours) != null);
+    const total = users.reduce((sum, item) => sum + item.gpu_hours, 0);
     const excluded = (number(data.omitted) ?? 0) + (number(data.conflicts) ?? 0);
-    root.appendChild(panel(t("已结束分配卡时排行", "Closed allocation accelerator-hour ranking"), [
-      el("div", { class: "slurm-ranking" }, [
-        table([t("用户", "User"), hours], rows(data.users)), table(["Account", hours], rows(data.accounts)),
+    // 口径收进提示：配置了文档时是"卡时口径 ↗"链接，没配置时是一个低调的"口径"提示，悬停 / 聚焦时都能看到那句话
+    const basis = data.completed_only === false ? t("卡时 = 卡数 × 运行时长。", "Card-hours = cards × run time.")
+      : t("只计已结束的分配，卡时 = 卡数 × 运行时长。", "Closed allocations only; card-hours = cards × run time.");
+    const basisNode = doc("accounting", null, basis) || el("span", { class: "slurm-basis-hint slurm-tip", tabindex: "0", "data-tip": basis },
+      [t("口径", "Basis"), el("span", { class: "slurm-sr" }, [`（${basis}）`])]);
+    const boards = el("div", { class: "slurm-rank-boards" });
+    const drawBoards = focus => {
+      UI.live(boards).replaceChildren(
+        rankBoard("users", t("用户", "Users"), n => t(`${count(n)} 位`, `${count(n)}`), data.users, ui.rankAll,
+          () => { ui.rankAll = !ui.rankAll; drawBoards("more:users"); }),
+        rankBoard("accounts", "Account", n => t(`${count(n)} 个`, `${count(n)}`), data.accounts, true, null),
+      );
+      if (focus) UI.live(boards).querySelector(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
+    };
+    drawBoards();
+    root.appendChild(el("section", { class: "panel slurm-panel slurm-rank" }, [
+      el("div", { class: "pai-panel-head pai-rank-head" }, [
+        el("div", { class: "pai-rank-heading" }, [el("h3", {}, [t("已结束分配卡时排行", "Closed-allocation card-hour ranking")]), range]),
+        controls,
       ]),
-      excluded > 0 ? note(t(`${count(excluded)} 条分配记录未计入。`, `${count(excluded)} allocation records omitted.`)) : null,
-    ], controls));
+      el("div", { class: "slurm-rank-summary" }, [
+        el("div", { class: "pai-rank-stat total" }, [el("span", {}, [t("卡时合计", "Total card-hours")]), el("b", {}, [hoursText(total)])]),
+        el("div", { class: "slurm-rank-notes" }, [
+          excluded > 0 ? el("span", {}, [t(`${count(excluded)} 条分配记录未计入`, `${count(excluded)} allocation ${excluded === 1 ? "record" : "records"} omitted`)]) : null,
+          basisNode,
+        ]),
+      ]),
+      boards,
+    ]));
   }
 
   async function render(root, { cluster, tab = "overview", id } = {}) {
@@ -817,7 +1541,8 @@ window.SlurmUI = (() => {
     if (!root.isConnected) return;
     const ui = uiFor(cluster);
     const features = raw.features || {};
-    if (!window.LiveDOM?.draft(root)) spotlight(null);
+    clusterDocs = raw.docs ?? null;
+    if (!window.LiveDOM?.draft(root)) { spotlight(null); historySpot(null); }
     if (!["overview", "nodes", "node", "jobs", "job"].includes(tab)
       && !(["history", "ranking"].includes(tab) && features[tab] === true)) tab = "overview";
     GM.crumb(info.name || "Slurm", root);
@@ -838,22 +1563,44 @@ window.SlurmUI = (() => {
       else if (tab === "node") await nodeDetail(root, cluster, nodes.find(node => node.name === id), raw, ui);
       else if (tab === "jobs") root.appendChild(jobsPanel(cluster, raw, ui));
       else if (tab === "job") await jobDetail(root, cluster, jobs.find(job => job.id === id), raw, ui);
-      else if (tab === "history" && features.history) await historyPanel(root, cluster);
+      else if (tab === "history" && features.history) await historyPanel(root, cluster, ui);
       else if (tab === "ranking" && features.ranking) await rankingPanel(root, cluster, ui);
       else {
         root.appendChild(kpis(raw.summary || {}));
         // 热力图和作业面板放在一起：指到一个作业或一张卡，两边同时标出来。
-        root.appendChild(el("div", {
-          class: "slurm-stage", onmouseover: spotlightOn, onfocusin: spotlightOn,
+        // 宽屏上两者左右并排；分配趋势也放进这一组：节点多（作业也多）时排在热力图下方，否则整宽排在下面。
+        // 两者包在 .slurm-pair 里：吸附时它自成一行，热力图只在这一行里上下移动，不会压到下面的趋势图。
+        const drawn = {};
+        const map = heatmap(cluster, raw, drawn);
+        const stage = el("div", {
+          class: `slurm-stage${map.classList.contains("compact") ? " compact" : ""}${ui.pin.on ? " pinned" : ""}`,
+          style: ui.pin.on ? `--slurm-pin-top:${ui.pin.top}px` : null,
+          onmouseover: spotlightOn, onfocusin: spotlightOn,
           onmouseleave: () => spotlight(null), onfocusout: () => spotlight(null),
-        }, (drawn => [heatmap(cluster, raw, drawn), board(cluster, raw, ui, drawn)])({})));
-        requestAnimationFrame(() => { const live = document.getElementById("slurmJobs"); if (live) motion(live); });
-        if (raw.collected_at != null) await seriesPanel(root, cluster, { hours: 6 });
+        }, [el("div", { class: "slurm-pair" }, [map, board(cluster, raw, ui, drawn)])]);
+        root.appendChild(stage);
+        if (!window.LiveDOM?.draft(root)) pinMap(stage, ui, true);
+        requestAnimationFrame(() => {
+          const live = document.getElementById("slurmJobs");
+          if (live) motion(live);
+          pinMap(live?.closest(".slurm-stage"), ui);
+        });
+        if (raw.collected_at != null) await seriesPanel(stage, cluster, { hours: 6 });
       }
     }
+    // 每个页签底部一条"集群文档"（照 PAI 页底部那条），没有配置就不画
+    const docsLine = docsRow();
+    if (docsLine) root.appendChild(docsLine);
     if (Object.keys(raw.sources || {}).length) root.appendChild(sourcesPanel(raw.sources));
   }
 
+  // 一个读数排出来大约多宽（em）：等宽数字每个 0.6em；UI.figure 把" / 总数"和"%"排成 0.56 倍的小字。
+  const figureEm = text => {
+    const value = String(text);
+    const slash = value.indexOf(" / ");
+    const [main, rest] = slash > 0 ? [value.slice(0, slash), value.slice(slash)] : /%$/.test(value) ? [value.slice(0, -1), "%"] : [value, ""];
+    return 0.6 * [...main].length + 0.6 * 0.56 * [...rest].length;
+  };
   // 首页色带：卡数不多时每格一张卡，否则每格一个节点（节点内各卡的均值）。
   const HOME_STRIP_CARDS = 96;
   const SEVERITY = { ok: 0, waiting: 1, partial: 2, stale: 2, error: 3 };
@@ -898,7 +1645,10 @@ window.SlurmUI = (() => {
         ]);
       });
       if (!many) home.status.replaceChildren(...status(snapshots[0]).filter(Boolean));
-      home.body.replaceChildren(el("div", { class: "slurm-home-clusters" }, blocks), many ? legend : null);
+      // 读数字号按各栏里最宽的读数定（所有栏同一个字号，数字仍在一条线上）：真实数据里"1,024 / 2,048"这类长数字也不越出格子
+      const widest = Math.max(3, ...snapshots.flatMap(raw => raw.summary ? [resourcePair(raw.summary.allocated_gpus, raw.summary.total_gpus),
+        fmtPct(number(raw.summary.compute_pct)), count(raw.summary.running), count(raw.summary.pending)] : []).map(figureEm));
+      home.body.replaceChildren(el("div", { class: "slurm-home-clusters", style: `--slurm-home-em:${widest.toFixed(2)}` }, blocks), many ? legend : null);
       // 顶栏状态灯取各集群里最差的一个。
       const worst = snapshots.reduce((a, b) => ((SEVERITY[b.state] ?? 2) > (SEVERITY[a.state] ?? 2) ? b : a));
       GM.setSourceHealth("slurm", worst.state || "waiting", worst.collected_at ?? null, root);
@@ -918,7 +1668,7 @@ window.Modules?.register({
   enabled: false,
   order: 20,
   homeOrder: 30,
-  interactive: ".slurm-sources summary, .slurm-pagination button",
+  interactive: ".slurm-sources summary, .slurm-pagination button, .slurm-h-toggle, .slurm-h-seg button, .slurm-h-mixbar i, .slurm-rank .pai-rank-more",
   label: () => "Slurm",
   path: () => SlurmUI.href(SlurmUI.site.selected || SlurmUI.site.clusters[0].id).slice(1),
   // 接口明确返回 enabled=true 且至少配置了一个集群时才显示 Slurm。

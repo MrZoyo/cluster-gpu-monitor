@@ -10,7 +10,8 @@ const web = path.resolve(__dirname, '../web');
   });
   try {
     for (const [locale, width, theme] of [['zh', 390, 'light'], ['en', 1440, 'dark']]) {
-      const page = await browser.newPage({ viewport: { width, height: 900 } });
+      // A fixed browser timezone, so that the finished-jobs page can be checked against the server's reporting timezone.
+      const page = await browser.newPage({ viewport: { width, height: 900 }, timezoneId: 'Europe/Berlin' });
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       await page.setContent('<main id="view" style="max-width:1280px;margin:18px auto;padding:0 12px"></main>');
@@ -51,7 +52,19 @@ const web = path.resolve(__dirname, '../web');
           summary: { nodes: 65, total_gpus: 512, allocated_gpus: 192, compute_pct: 64, compute_sampled: 448, running: 2, pending: 2,
             total_memory_mib: 64 * 2097152, allocated_memory_mib: 64 * 524288 },
           nodes: [...gpuNodes, cpu], jobs, partitions: [{ name: 'training' }, { name: 'cpu' }],
+          docs: { guide: './help/cluster.html#guide', queue: './help/cluster.html#queue', idle: './help/cluster.html#idle', accounting: './help/cluster.html#accounting' },
         };
+        // 2026-12-08 15:30 UTC is already 12-09 00:30 in Tokyo but still 12-08 16:30 in Berlin.
+        const ended = Date.UTC(2026, 11, 8, 15, 30) / 1000;
+        const finished = (id, allocation, name, user, minutes, state, gpus, partition = 'training') => ({ id, allocation_id: allocation, name, user,
+          account: 'acct-' + user, partition, qos: 'normal', state, started_at: ended - minutes * 60 - 3600, ended_at: ended - minutes * 60,
+          elapsed_s: 3600, allocated_gpus: gpus });
+        window.finished = { state: 'partial', truncated: true, timezone: 'Asia/Tokyo', jobs: [
+          finished('801', 'a801', 'Sweep #02', 'user1', 0, 'COMPLETED', 2), finished('800', 'a800', 'Sweep #01', 'user1', 10, 'FAILED', 2),
+          finished('790', 'a790', '<img src=x onerror=alert(1)>', 'user2', 30, 'TIMEOUT', 4),
+          // A requeued job: the same job ID with two allocations stays two rows.
+          finished('700', 'a700-1', 'Requeued run', 'user3', 60, 'COMPLETED', 1, 'cpu'), finished('700', 'a700-0', 'Requeued run', 'user3', 2 * 1440, 'CANCELLED', 1, 'cpu'),
+        ] };
         window.calls = [];
         window.API = {
           slurmOverview: async id => { window.calls.push(['overview', id]); return structuredClone(window.sample); },
@@ -62,11 +75,11 @@ const web = path.resolve(__dirname, '../web');
               allocated_gpus: 192, total_gpus: 512,
             })) };
           },
-          slurmHistory: async () => ({ state: 'partial', truncated: true, jobs: [{ id: 'old', name: 'Finished fixture', state: 'COMPLETED', allocated_gpus: 0 }] }),
+          slurmHistory: async () => structuredClone(window.finished),
           slurmRanking: async (id, window) => {
             globalThis.calls.push(['ranking', id, window]);
             return { state: 'ok', users: [{ name: 'user1', gpu_hours: 5.4 }, { name: 'user1', gpu_hours: 1.5 }],
-              accounts: [], omitted: 2, conflicts: 1 };
+              accounts: [{ name: 'acct-user1', gpu_hours: 6.9 }], omitted: 2, conflicts: 1, timezone: 'Asia/Shanghai', since: now - 86400, until: now };
           },
         };
       }, { locale, theme });
@@ -125,7 +138,7 @@ const web = path.resolve(__dirname, '../web');
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       // Running and queued jobs share one panel under the heatmap: one block per job, one square per card.
       assert(await page.evaluate(() => {
-        const [map, jobs] = document.querySelector('.slurm-stage').children;
+        const [map, jobs] = document.querySelector('.slurm-stage > .slurm-pair').children;
         return !!map.querySelector('.pai-node-grid') && jobs.id === 'slurmJobs';
       }));
       assert.equal(await page.locator('#slurmQueue').count(), 0);
@@ -153,8 +166,10 @@ const web = path.resolve(__dirname, '../web');
       assert.equal(await queued.locator('[data-job="job-wait"] .slurm-squares i.wait').count(), 4);
       assert.match(await queued.locator('[data-job="job-wait"]').getAttribute('title'), locale === 'zh' ? /等待资源/ : /Waiting for resources/);
       // How long a job has waited is shown only when its submit time is known.
-      assert.match(await queued.locator('[data-job="job-wait"] .slurm-job-wait').textContent(), locale === 'zh' ? /^等待资源$/ : /^Waiting for resources$/);
-      assert.match(await queued.locator('[data-job="job-queued"] .slurm-job-wait').textContent(), locale === 'zh' ? /^等待资源\s·\s3 小时$/ : /^Waiting for resources\s·\s3h$/);
+      // The queue reason and the time waited sit on separate lines, so a wrapped line never starts with "·".
+      assert.deepEqual(await queued.locator('[data-job="job-wait"] .slurm-job-wait').allTextContents(), [locale === 'zh' ? '等待资源' : 'Waiting for resources']);
+      assert.deepEqual(await queued.locator('[data-job="job-queued"] .slurm-job-wait').allTextContents(),
+        locale === 'zh' ? ['等待资源', '已等 3 小时'] : ['Waiting for resources', 'waited 3h']);
       // Each node block carries its CPU and memory allocation.
       const meters = page.locator('.pai-node-tile').first().locator('.slurm-meter');
       assert.equal(await meters.count(), 2);
@@ -234,7 +249,8 @@ const web = path.resolve(__dirname, '../web');
       assert.match(await tiles.nth(3).locator('.slurm-cell').first().getAttribute('title'), /0\.0\s?%|0%/);
       assert.equal(await tiles.nth(3).locator('.slurm-cell').nth(2).textContent(), '87');
       assert.equal(await page.locator('.slurm-kpis').evaluate(node => new Set([...node.querySelectorAll('.v')].map(v => parseFloat(getComputedStyle(v).fontSize).toFixed(1))).size), 1);
-      assert.equal(await page.locator('.slurm-kpis .v').evaluateAll(nodes => nodes.filter(v => v.getClientRects().length && v.scrollHeight > 32).length), 0);
+      // Every figure stays on one 32px line, including the ones with a smaller "/ total" or unit.
+      assert.equal(await page.locator('.slurm-kpis .v').evaluateAll(nodes => nodes.filter(v => v.getClientRects().length && v.getBoundingClientRect().height > 32.5).length), 0);
       await page.evaluate(() => {
         Object.assign(window.sample.nodes[3], { allocated_gpus: 3, allocated_cpus: 30, allocated_memory_mib: 524288 });
         window.sample.nodes[2].state = 'MIXED';
@@ -272,20 +288,205 @@ const web = path.resolve(__dirname, '../web');
       assert.equal(await page.locator('.slurm-plot').count(), 2);
       assert.match(await page.locator('.slurm-history-plot').textContent(), locale === 'zh' ? /点数已达上限/ : /Point limit reached/);
       assert.deepEqual(await page.locator('.slurm-plot').first().evaluate(node => echarts.getInstanceByDom(node).getOption().series[0].data.map(point => point[1])), [65, null, 65]);
+      // The two per-card charts form one group; each canvas is exactly as wide as its own cell, also after resizes and a background refresh.
+      assert.deepEqual(await page.locator('.slurm-plot').evaluateAll(plots => plots.map(plot => plot.dataset.chartGroup)), ['slurm-cards', 'slurm-cards']);
+      const settle = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 60)))));
+      const plotFit = async () => {
+        await settle();
+        return page.locator('.slurm-plot').evaluateAll(plots => plots.map(plot => {
+          const canvas = plot.querySelector('canvas');
+          return [Math.round(plot.getBoundingClientRect().width), canvas ? Math.round(canvas.getBoundingClientRect().width) : -1];
+        }));
+      };
+      const fits = async label => {
+        const sizes = await plotFit();
+        assert(sizes.length === 2 && sizes.every(([box, canvas]) => box > 0 && box === canvas), `${label}: ${JSON.stringify(sizes)}`);
+        return sizes;
+      };
+      await page.evaluate(() => window.draw('node', 'accelerator-execution-node-0'));
+      assert.equal(await page.locator('.slurm-plot').count(), 2);
+      const sideBySide = await fits('node detail');
+      if (width >= 1440) assert(sideBySide[0][0] < 700, 'the two charts share one row');
+      // Rows of the per-card table carry the curve they light up, with a swatch in the curve's colour.
+      assert.equal(await page.locator('tr.slurm-card-row[data-series="#0"][tabindex="0"] .slurm-card-swatch').count(), 1);
+      if (width >= 1440) {
+        for (const size of [2000, 1000, 1700, 700, 1440]) {
+          await page.setViewportSize({ width: size, height: 900 });
+          await fits(`node detail at ${size}px`);
+        }
+        await page.evaluate(() => window.draw('node', 'accelerator-execution-node-0', true));
+        await fits('node detail after a background refresh');
+        await page.evaluate(() => window.draw('job', 'job-ppu'));
+        await fits('job detail');
+      }
+      await page.evaluate(() => window.draw('job', 'job-ppu'));
       await page.locator('.slurm-panel select').selectOption('accelerator-execution-node-1');
       await page.waitForFunction(() => window.calls.at(-1)?.[2]?.node === 'accelerator-execution-node-1');
       await page.evaluate(() => { window.sample.features.history = true; window.sample.features.ranking = true; });
+
+      // Finished jobs: summary, timeline and a list grouped by day in the server's reporting timezone.
       await page.evaluate(() => window.draw('history'));
-      assert.match(await page.locator('tbody').textContent(), /Finished fixture/);
-      assert.equal(await page.locator('.slurm-panel .pai-chip.warn[title="partial"]').count(), 1);
+      const list = page.locator('.slurm-h-table');
+      assert.equal(await list.locator('thead th').count(), 8);
+      assert.match(await page.locator('.slurm-h-scope').textContent(), locale === 'zh' ? /仅显示最新 5 条.*Asia\/Tokyo/ : /Showing the latest 5 only.*Asia\/Tokyo/);
+      assert.equal(await page.locator('.slurm-h-head .pai-chip.warn[title="partial"]').count(), 1);
+      assert.deepEqual(await list.locator('.slurm-h-date').allTextContents(), ['12-09', '12-08', '12-07']);
+      assert.equal(await list.locator('tbody tr[data-hjobs]').first().locator('td').last().textContent(), '00:20–00:30');
+      // Two runs of one sweep fold into a batch row that opens in place; the requeued job keeps one row per allocation.
+      const batch = list.locator('tr.slurm-h-batch');
+      assert.equal(await batch.count(), 1);
+      assert.match(await batch.textContent(), /Sweep\s*×2/);
+      await batch.locator('button.slurm-h-toggle').click();
+      assert.equal(await list.locator('tr.slurm-h-child').count(), 2);
+      assert.equal(await list.locator('button.slurm-h-toggle').getAttribute('aria-expanded'), 'true');
+      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('slurm-h-toggle')), true);
+      const keys = await page.locator('.slurm-h-table tbody tr[data-refresh-key]').evaluateAll(rows => rows.map(row => row.dataset.refreshKey));
+      assert.equal(new Set(keys).size, keys.length);
+      assert.equal(await list.locator('tr[data-hjobs="|a700-1|"]').count(), 1);
+      assert.match(await list.textContent(), /<img src=x onerror=alert\(1\)>/);
+      assert.equal(await page.locator('.slurm-h-list img, .slurm-h-time img').count(), 0);
+      if (width >= 760) {
+        // Timeline: one bar per allocation; hovering a bar shows its tooltip and lights its row.
+        assert.equal(await page.locator('.slurm-h-bar').count(), 5);
+        await page.locator('.slurm-h-bar[data-hjob="a790"]').hover();
+        await page.waitForTimeout(250);
+        assert.equal(await page.locator('.slurm-h-tip').isVisible(), true);
+        assert.notEqual(await list.locator('tr[data-hjobs="|a790|"] td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgba(0, 0, 0, 0)');
+        await page.mouse.move(0, 0);
+      } else assert.equal(await page.locator('.slurm-h-timeline').isVisible(), false);
+      // Filtering by end state keeps the full total next to the filtered count.
+      await page.locator('.slurm-h-seg button[data-focus="state:FAILED"]').click();
+      assert.match(await page.locator('.slurm-h-figs .kpi').first().locator('.v').textContent(), /^1 \/ 5$/);
+      await page.locator('.slurm-h-seg button[data-focus="state:"]').click();
+      // Without a timezone from the server the page uses the browser's own and says so.
+      await page.evaluate(() => { delete window.finished.timezone; return window.draw('history'); });
+      assert.match(await page.locator('.slurm-h-scope').textContent(), /Europe\/Berlin/);
+      assert.deepEqual(await page.locator('.slurm-h-date').allTextContents(), ['12-08', '12-06']);
+      assert.equal(await page.locator('.slurm-h-table tbody tr[data-hjobs]').first().locator('td').last().textContent(), '16:20–16:30');
+
+      // Ranking: a bar per user, one decimal, distinct rows even for repeated names, the basis behind the accounting link.
       await page.evaluate(() => window.draw('ranking'));
-      assert.match(await page.locator('tbody').textContent(), /5\.40/);
-      assert.equal(await page.locator('tbody tr[data-refresh-key]').count(), 2);
-      assert.notEqual(await page.locator('tbody tr[data-refresh-key]').nth(0).getAttribute('data-refresh-key'),
-        await page.locator('tbody tr[data-refresh-key]').nth(1).getAttribute('data-refresh-key'));
-      assert.match(await page.locator('.slurm-ranking + .slurm-note').textContent(), locale === 'zh' ? /3 条分配记录未计入/ : /3 allocation records omitted/);
-      await page.locator('.slurm-panel select').selectOption('last_week');
+      const users = page.locator('.slurm-rank-board.users .slurm-rank-row');
+      assert.equal(await users.count(), 2);
+      assert.deepEqual(await users.locator('.slurm-rank-hours').allTextContents(), ['5.4', '1.5']);
+      const rankKeys = await users.evaluateAll(rows => rows.map(row => row.dataset.refreshKey));
+      assert.notEqual(rankKeys[0], rankKeys[1]);
+      assert.match(await page.locator('.slurm-rank .pai-rank-range').textContent(), locale === 'zh' ? /北京时间/ : /Asia\/Shanghai/);
+      assert.match(await page.locator('.slurm-rank-notes').textContent(), locale === 'zh' ? /3 条分配记录未计入/ : /3 allocation records omitted/);
+      assert.equal(await page.locator('.slurm-rank-notes a.slurm-doc[href="./help/cluster.html#accounting"]').count(), 1);
+      assert.equal(await page.locator('.slurm-rank .pai-seg.period button[aria-pressed="true"]').getAttribute('data-refresh-key'), 'win:week');
+      await page.locator('.slurm-rank .pai-seg.period button[data-refresh-key="win:last_week"]').click();
       await page.waitForFunction(() => window.calls.at(-1)?.[2] === 'last_week');
+      await page.waitForFunction(() => document.querySelector('.slurm-rank .pai-seg.period button[aria-pressed="true"]')?.dataset.refreshKey === 'win:last_week');
+
+      // Documentation links: only https:// or same-site paths are drawn; anything else, or no docs at all, draws nothing.
+      const docLinks = () => page.locator('.slurm-scope .slurm-doc').evaluateAll(links => links.map(link => [link.dataset.refreshKey, link.getAttribute('href'), link.target, link.rel]));
+      await page.evaluate(() => window.draw('overview'));
+      assert.deepEqual((await docLinks()).filter(([key]) => key === 'doc:queue').length, 2, 'queue link next to the queued lane and in the footer');
+      assert.equal(await page.locator('.slurm-lane[data-refresh-key="pending"] .slurm-doc').getAttribute('href'), './help/cluster.html#queue');
+      assert.deepEqual((await page.locator('.slurm-docs .slurm-doc').evaluateAll(links => links.map(link => link.dataset.refreshKey))), ['doc:guide', 'doc:queue', 'doc:idle', 'doc:accounting']);
+      assert(((await docLinks())).every(([, , target, rel]) => target === '_blank' && rel === 'noopener noreferrer'));
+      const good = ['./help/cluster.html#guide', '/docs/slurm', 'https://docs.example.org/slurm#queue'];
+      const bad = ['//evil.example/x', '/\\evil.example', 'http://docs.example.org/', 'javascript:alert(1)', 'data:text/html,x', 'https://',
+        ' ./help/cluster.html', './help/cluster.html ', './a b', './a\tb', './a\u0007', 'help/cluster.html', '#guide', 'HTTPS:/x'];
+      const drawn = await page.evaluate(async ([good, bad]) => {
+        const result = {};
+        for (const url of [...good, ...bad]) {
+          window.sample.docs = { guide: url };
+          await window.draw('jobs');
+          result[url] = [...document.querySelectorAll('.slurm-scope .slurm-doc')].map(link => link.getAttribute('href'));
+        }
+        return result;
+      }, [good, bad]);
+      for (const url of good) assert.equal(drawn[url].length, 1, `drawn: ${url}`);
+      for (const url of bad) assert.deepEqual(drawn[url], [], `not drawn: ${JSON.stringify(url)}`);
+      for (const docs of [undefined, null, 'https://docs.example.org/', ['https://docs.example.org/'], { guide: 42, queue: '' }]) {
+        await page.evaluate(docs => { if (docs === undefined) delete window.sample.docs; else window.sample.docs = docs; return window.draw('overview'); }, docs);
+        assert.equal(await page.locator('.slurm-scope .slurm-doc, .slurm-docs').count(), 0, `no links for docs=${JSON.stringify(docs)}`);
+      }
+      // Without an accounting link the basis is a quiet hint you can still focus.
+      await page.evaluate(() => window.draw('ranking'));
+      assert.equal(await page.locator('.slurm-rank-notes .slurm-basis-hint[tabindex="0"]').count(), 1);
+      await page.evaluate(() => { window.sample.docs = { guide: './help/cluster.html#guide', queue: './help/cluster.html#queue', idle: './help/cluster.html#idle', accounting: './help/cluster.html#accounting' }; });
+
+      // No Slurm page scrolls sideways on a phone.
+      if (width < 760) {
+        for (const [tab, id] of [['overview'], ['nodes'], ['jobs'], ['node', 'accelerator-execution-node-0'], ['job', 'job-ppu'], ['history'], ['ranking']]) {
+          await page.evaluate(([tab, id]) => window.draw(tab, id), [tab, id]);
+          await settle();
+          assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${tab} overflows at ${width}px`);
+        }
+      }
+
+      // Wide screens: while the job column is longer than the heatmap, the heatmap stays pinned under the top while scrolling,
+      // so a hovered job and its cards are on screen together. Only when the heatmap itself fits the viewport; never in the stacked layout.
+      if (width >= 1180) {
+        const pinned = () => page.locator('.slurm-stage').evaluate(stage => stage.classList.contains('pinned'));
+        // This fixture's heatmap is about 1,280px tall (long group names), so the window is made tall enough to hold it.
+        const tall = 1400;
+        await page.setViewportSize({ width, height: tall });
+        await page.evaluate(() => window.draw('overview'));
+        await settle();
+        assert.equal(await pinned(), false, 'a heatmap taller than the job column is not pinned');
+        await page.evaluate(() => {
+          window.few = window.sample.jobs;
+          const extra = window.sample.nodes.slice(8, 64).map((node, n) => ({ id: `job-x${n}`, name: `Extra job ${n}`, state: 'RUNNING', user: `user${n}`,
+            partition: 'training', requested_gpus: 1, allocated_gpus: 1, nodes: [node.name], assigned_cards: [{ node: node.name, index: 3 }] }));
+          const queued = Array.from({ length: 24 }, (_, n) => ({ id: `job-q${n}`, name: `Queued job ${n}`, state: 'PENDING', user: `user${n}`,
+            partition: 'training', reason: 'Priority', requested_gpus: 2, nodes: [] }));
+          window.sample.jobs = [...window.few, ...extra, ...queued];
+          return window.draw('overview');
+        });
+        await settle();
+        assert.equal(await pinned(), true);
+        assert.equal(await page.locator('.slurm-map').evaluate(map => getComputedStyle(map).position), 'sticky');
+        // The trend moves below both columns so the heatmap can follow the job column to its end.
+        const [mapBox, boardBox] = await page.locator('.slurm-pair > .slurm-map, .slurm-pair > .slurm-board').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
+        assert(mapBox < boardBox);
+        const last = page.locator('#slurmJobs .slurm-lane[data-refresh-key="running"] .slurm-job').last();
+        const lastId = await last.getAttribute('data-job');
+        await last.evaluate(tile => tile.scrollIntoView({ block: 'end', behavior: 'instant' }));
+        await last.hover();
+        await page.waitForTimeout(250);
+        const view = await page.evaluate(id => ({ scroll: scrollY, cells: [...document.querySelectorAll(`.slurm-cell[data-job="${CSS.escape(id)}"]`)].map(cell => cell.getBoundingClientRect().toJSON()),
+          map: document.querySelector('.slurm-map').getBoundingClientRect().toJSON() }), lastId);
+        assert(view.cells.length === 1 && view.cells.every(cell => cell.top >= 0 && cell.bottom <= tall && cell.left >= 0 && cell.right <= width), JSON.stringify(view));
+        await page.mouse.move(0, 0);
+        // Down at the end of the job column the heatmap is still whole on screen.
+        const end = await page.evaluate(() => {
+          const board = document.getElementById('slurmJobs');
+          scrollBy({ top: board.getBoundingClientRect().bottom - innerHeight, behavior: 'instant' });
+          const map = document.querySelector('.slurm-map').getBoundingClientRect();
+          return { scroll: scrollY, board: board.getBoundingClientRect().bottom, top: map.top, bottom: map.bottom };
+        });
+        assert(end.scroll > 200 && Math.abs(end.board - tall) < 2 && end.top >= 0 && end.bottom <= tall, JSON.stringify(end));
+        // Past the job column the heatmap leaves with it and never slides over the trend below.
+        for (const step of [200, 400, 800]) {
+          const past = await page.evaluate(step => {
+            scrollBy({ top: step, behavior: 'instant' });
+            const map = document.querySelector('.slurm-map').getBoundingClientRect(), board = document.getElementById('slurmJobs').getBoundingClientRect();
+            const trend = document.querySelector('.slurm-trend')?.getBoundingClientRect();
+            return { map: map.bottom, board: board.bottom, trend: trend?.top ?? Infinity };
+          }, step);
+          assert(past.map <= past.board + 0.5 && past.map <= past.trend, JSON.stringify(past));
+        }
+        await page.evaluate(() => scrollTo({ top: 0, behavior: 'instant' }));
+        // A background refresh keeps it pinned; a low window or the stacked layout does not pin.
+        await page.evaluate(() => window.draw('overview', null, true));
+        await settle();
+        assert.equal(await pinned(), true);
+        await page.setViewportSize({ width, height: 700 });
+        await settle();
+        assert.equal(await pinned(), false, 'a heatmap taller than the viewport scrolls normally');
+        await page.setViewportSize({ width: 1100, height: tall });
+        await settle();
+        assert.equal(await pinned(), false, 'no pinning in the stacked layout');
+        await page.setViewportSize({ width, height: tall });
+        await settle();
+        assert.equal(await pinned(), true);
+        await page.setViewportSize({ width, height: 900 });
+        await page.evaluate(() => { scrollTo({ top: 0, behavior: 'instant' }); window.sample.jobs = window.few; return window.draw('overview'); });
+      }
       // Home card: the shared card layout, one block per cluster, squares per node once there are many cards.
       const home = async () => {
         await page.evaluate(async () => {
@@ -304,6 +505,16 @@ const web = path.resolve(__dirname, '../web');
       assert.equal(await card.locator('.slurm-home-cluster').first().locator('.home-strip i').count(), 64);
       assert.match(await card.locator('.home-body > .note').textContent(), locale === 'zh' ? /每格一个节点/ : /One square per node/);
       assert.equal(await card.locator('.home-status').textContent(), '');
+      // Long real-world figures shrink together (one size for every column) and stay inside their cells.
+      await page.evaluate(() => Object.assign(window.sample.summary, { allocated_gpus: 1024, total_gpus: 2048, running: 12345, pending: 6789 }));
+      card = await home();
+      const figures = await card.locator('.home-stats .mini-metric').evaluateAll(cells => cells.map(cell => {
+        const figure = cell.querySelector('b'), box = cell.getBoundingClientRect();
+        return { over: figure.getBoundingClientRect().left + figure.scrollWidth - box.right, size: getComputedStyle(figure).fontSize };
+      }));
+      assert(figures.every(item => item.over <= 0), JSON.stringify(figures));
+      assert.equal(new Set(figures.map(item => item.size)).size, 1);
+      await page.evaluate(() => Object.assign(window.sample.summary, { allocated_gpus: 192, total_gpus: 512, running: 2, pending: 2 }));
       await page.evaluate(() => {
         SlurmUI.site.clusters = window.clusters.slice(0, 1);
         window.sample.nodes = window.sample.nodes.slice(0, 4);
@@ -325,8 +536,37 @@ const web = path.resolve(__dirname, '../web');
       assert.equal(await card.locator('.home-status .pai-chip.bad').count(), 1);
       assert.equal(await card.locator('.home-strip').count(), 0);
       assert.deepEqual(errors, []);
-      console.log(`PASS ${locale} ${theme} ${width}px: topology, job board, job filters, safe text, per-card history, optional tabs and selected cluster`);
+      console.log(`PASS ${locale} ${theme} ${width}px: topology, job board, job filters, safe text, per-card history, finished jobs, ranking, doc links, pinned heatmap, optional tabs and selected cluster`);
       await page.close();
     }
+    // The placeholder page the default doc links point at: four anchored sections, only same-site relative resources,
+    // and it follows the site's theme (the saved choice, else the site default; the system preference when storage is blocked).
+    for (const [stored, scheme, blocked, expected] of [['light', 'dark', false, 'light'], ['dark', 'light', false, 'dark'], [null, 'light', false, 'dark'],
+      [null, 'light', true, 'light'], [null, 'dark', true, 'dark']]) {
+      const help = await browser.newPage({ colorScheme: scheme });
+      const errors = [];
+      help.on('pageerror', error => errors.push(error.message));
+      help.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+      const requested = [];
+      await help.route('**/*', route => {
+        const url = new URL(route.request().url());
+        requested.push(url.href);
+        if (url.origin !== 'http://site.test') return route.abort();
+        const file = path.join(web, decodeURIComponent(url.pathname));
+        return file.startsWith(web + path.sep) && require('node:fs').existsSync(file) ? route.fulfill({ path: file }) : route.fulfill({ status: 404, body: '' });
+      });
+      await help.addInitScript(([stored, blocked]) => {
+        if (blocked) Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('blocked', 'SecurityError'); } });
+        else if (stored) localStorage.setItem('gpumon.theme', stored); else localStorage.removeItem('gpumon.theme');
+      }, [stored, blocked]);
+      await help.goto('http://site.test/help/cluster.html#idle');
+      assert.equal(await help.evaluate(() => document.body.dataset.theme), expected, `stored=${stored} scheme=${scheme} blocked=${blocked}`);
+      assert.deepEqual(await help.locator('section[id]').evaluateAll(nodes => nodes.map(node => node.id)), ['guide', 'queue', 'idle', 'accounting']);
+      assert(requested.every(url => url.startsWith('http://site.test/')), requested.join(' '));
+      assert(requested.some(url => url.endsWith('/help/theme.js')) && requested.some(url => url.endsWith('/css/slurm.css')));
+      assert.deepEqual(errors, []);
+      await help.close();
+    }
+    console.log('PASS placeholder doc page: anchors, same-site resources, follows the site theme');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
