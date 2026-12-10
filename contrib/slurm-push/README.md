@@ -52,7 +52,12 @@ run, also when that run failed. A failed `sacct` makes `collect` exit non-zero i
 `--telemetry FILE` adds per-card readings that the site already has. `index` must be the Slurm
 GRES device index of the GRES named in `gres`, so GPU Monitor attributes cards to jobs directly.
 Unknown readings are `null`; keys other than these are dropped. An unreadable digest is sent as
-failed and the rest still goes out. So is a digest of more than 16,384 cards, GPU Monitor's limit.
+failed and the rest still goes out. So is any digest GPU Monitor's model would refuse; the rules are
+listed once, above `GRES_NAME` in the script: `at` and `sampled_at` are integer Unix times or `null`,
+`gres` is a lowercase GRES name (required when `ok` is true), `index` is an integer from 0 to 255,
+readings are finite numbers or `null`, `uuid` and `model` are text of at most 160 and 512 characters,
+and there are at most 1,024 nodes with names of at most 128 characters, 256 cards per node and 16,384
+cards in all. JSON `NaN` and `Infinity` are refused wherever the script reads JSON.
 
 Take the digest BEFORE the queue query of each cycle, that is before `collect` starts (for example
 from a unit ordered `Before=gpumon-slurm-collect.service`). A card read after the queue was read

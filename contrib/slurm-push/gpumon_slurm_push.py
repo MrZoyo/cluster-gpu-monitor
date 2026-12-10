@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import select
@@ -66,6 +67,17 @@ ALLOWLIST = {
 # The one warning GPU Monitor tells apart; any other is sent without its text.
 EMPTY_QUEUE_WARNING = "Zero jobs to dump"
 CARD_KEYS = ("index", "uuid", "model", "compute_pct", "memory_used_mib", "memory_total_mib", "sampled_at")
+# A digest GPU Monitor accepts, and so the only kind sent as is; any other is sent as failed:
+#   at: null or a time (an integer from 1 to 2**53 - 1); gres: null or a GRES name, required when ok;
+#   nodes: at most 1024 names of at most 128 characters, each with at most 256 cards, 16384 in all;
+#   a card: index an integer from 0 to 255; uuid null or text of at most 160 characters; model null or
+#   text of at most 512; compute_pct, memory_used_mib, memory_total_mib null or a finite number;
+#   sampled_at null or a time. Keys other than CARD_KEYS are dropped.
+GRES_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+MAX_TIME = 2 ** 53 - 1
+MAX_DIGEST_NODES = 1024
+MAX_NODE_NAME = 128
+MAX_CARDS_PER_NODE = 256
 OUTPUT_LIMIT = 16 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_WIRE_BYTES = 2 * 1024 * 1024
@@ -149,9 +161,18 @@ def keep(value, tree):
     return kept
 
 
+def _no_constant(name):
+    raise ValueError("JSON {} is not a number GPU Monitor accepts".format(name))
+
+
+def loads(text):
+    """Parse JSON as GPU Monitor does: NaN and Infinity are refused."""
+    return json.loads(text, parse_constant=_no_constant)
+
+
 def load_config(path):
     with open(path, "rb") as file:
-        data = json.loads(file.read(1024 * 1024).decode("utf-8"))
+        data = loads(file.read(1024 * 1024).decode("utf-8"))
     if not isinstance(data, dict):
         raise PushError("the configuration must be a JSON object")
     unknown = sorted(set(data) - set(DEFAULTS))
@@ -161,6 +182,11 @@ def load_config(path):
     config.update(data)
     if not isinstance(config["cluster_id"], str) or not CLUSTER_ID.match(config["cluster_id"]):
         raise PushError("cluster_id is missing or invalid")
+    for key in ("url", "secret_file", "ca_file"):
+        if config[key] is not None and not isinstance(config[key], str):
+            raise PushError("{} must be a string".format(key))
+    if config["ca_file"] is not None and not os.path.isabs(config["ca_file"]):
+        raise PushError("ca_file must be an absolute path")
     for key, (low, high) in LIMITS.items():
         value = config[key]
         if type(value) is not int or not low <= value <= high:
@@ -237,7 +263,7 @@ def _warning(description):
 
 def slurm_section(field, output, now):
     """Keep a result's metadata, its warnings (only the empty-queue one with its text) and allowlisted records."""
-    result = json.loads(output)
+    result = loads(output)
     if not isinstance(result, dict):
         raise PushError("{} output is not a JSON object".format(field))
     # GPU Monitor rejects a result with errors, so it counts as a failed query, even after exit status 0.
@@ -281,7 +307,7 @@ def read_limited(path, limit):
 
 def read_json(path, limit):
     try:
-        return json.loads(read_limited(path, limit).decode("utf-8"))
+        return loads(read_limited(path, limit).decode("utf-8"))
     except (OSError, ValueError):
         raise PushError("{} is missing or not valid JSON".format(os.path.basename(path)))
 
@@ -310,7 +336,12 @@ def _accounting(config, previous, attempted, now, env, from_dir):
         path = os.path.join(from_dir, "sacct.txt")
         if not os.path.exists(path):
             return None, None, False
-        return {"at": now, "ok": True, "text": read_limited(path, OUTPUT_LIMIT).decode("utf-8")}, None, False
+        try:
+            return {"at": now, "ok": True, "text": read_limited(path, OUTPUT_LIMIT).decode("utf-8")}, None, False
+        except (OSError, UnicodeError, PushError) as error:
+            detail = str(error) if isinstance(error, PushError) else type(error).__name__
+            sys.stderr.write("gpumon-slurm-push: accounting collection failed: {}\n".format(detail))
+            return {"at": None, "ok": False}, None, True
     hours = config["accounting_lookback_hours"]
     if not hours:
         return None, None, False
@@ -379,28 +410,63 @@ def _expire(section, now, max_age):
     return section
 
 
+def _time(value):
+    return type(value) is int and 0 < value <= MAX_TIME
+
+
+def _text_or_none(value, limit):
+    return value is None or (isinstance(value, str) and len(value) <= limit)
+
+
+def _reading(value):
+    return value is None or (type(value) in (int, float) and math.isfinite(value))
+
+
+def _check_card(card):
+    """Raise PushError unless the kept card is one GPU Monitor accepts."""
+    index = card.get("index")
+    if type(index) is not int or not 0 <= index < MAX_CARDS_PER_NODE:
+        raise PushError("telemetry card index must be an integer from 0 to {}".format(MAX_CARDS_PER_NODE - 1))
+    if not (_text_or_none(card.get("uuid"), 160) and _text_or_none(card.get("model"), 512)):
+        raise PushError("telemetry uuid and model must be short text or null")
+    if not all(_reading(card.get(key)) for key in ("compute_pct", "memory_used_mib", "memory_total_mib")):
+        raise PushError("telemetry readings must be finite numbers or null")
+    if card.get("sampled_at") is not None and not _time(card["sampled_at"]):
+        raise PushError("telemetry sampled_at must be an integer time or null")
+
+
 def load_telemetry(path, now, max_age):
-    """Keep the documented keys of a per-card digest; an unreadable digest is sent as failed."""
+    """Keep the documented keys of a per-card digest; a digest GPU Monitor would refuse is sent as failed."""
     try:
         data = read_json(path, MAX_JSON_BYTES)
         if not isinstance(data, dict) or not isinstance(data.get("nodes"), dict):
             raise PushError("telemetry is not an object with nodes")
+        if len(data["nodes"]) > MAX_DIGEST_NODES:
+            raise PushError("telemetry has more than {} nodes".format(MAX_DIGEST_NODES))
         nodes = {}
         for name, cards in data["nodes"].items():
+            if len(name) > MAX_NODE_NAME:
+                raise PushError("telemetry node names must have at most {} characters".format(MAX_NODE_NAME))
             if not isinstance(cards, list) or any(not isinstance(card, dict) for card in cards):
                 raise PushError("telemetry cards must be lists of objects")
+            if len(cards) > MAX_CARDS_PER_NODE:
+                raise PushError("telemetry has more than {} cards on one node".format(MAX_CARDS_PER_NODE))
             nodes[name] = [dict((key, card[key]) for key in CARD_KEYS if key in card) for card in cards]
-            if any(isinstance(item, (dict, list)) for card in nodes[name] for item in card.values()):
-                raise PushError("telemetry card readings must be plain values")
+            for card in nodes[name]:
+                _check_card(card)
         if sum(len(cards) for cards in nodes.values()) > MAX_TELEMETRY_CARDS:
             raise PushError("telemetry has more than {} cards".format(MAX_TELEMETRY_CARDS))
-        if data.get("gres") is not None and not isinstance(data["gres"], str):
-            raise PushError("telemetry gres must be a name")
+        gres = data.get("gres")
+        if gres is not None and not (isinstance(gres, str) and GRES_NAME.match(gres)):
+            raise PushError("telemetry gres must be a GRES name")
+        if data.get("ok") is True and gres is None:
+            raise PushError("successful telemetry names its GRES")
+        if data.get("at") is not None and not _time(data["at"]):
+            raise PushError("telemetry at must be an integer time or null")
     except PushError as error:
         sys.stderr.write("gpumon-slurm-push: telemetry not used: {}\n".format(error))
         return {"at": None, "ok": False, "nodes": {}}
-    at = data.get("at") if type(data.get("at")) is int else None
-    telemetry = {"at": at, "ok": data.get("ok") is True, "gres": data.get("gres"), "nodes": nodes}
+    telemetry = {"at": data.get("at"), "ok": data.get("ok") is True, "gres": gres, "nodes": nodes}
     return _expire(telemetry, now, max_age)
 
 
@@ -558,7 +624,7 @@ def main(argv=None):
         if args.command == "collect":
             return collect(config, args.output, args.from_dir)
         return send(config, args.sections, args.telemetry, args.dry_run, args.output)
-    except (PushError, OSError) as error:
+    except (PushError, OSError, ValueError) as error:
         detail = str(error) if isinstance(error, PushError) else type(error).__name__
         sys.stderr.write("gpumon-slurm-push: {} failed: {}\n".format(args.command, detail))
         return 1

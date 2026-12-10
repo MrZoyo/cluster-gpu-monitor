@@ -315,12 +315,85 @@ def test_unreadable_telemetry_is_sent_as_failed(sender, tmp_path):
     assert sender.build_envelope(config, {}, str(tmp_path / "telemetry.json"), now)["telemetry"]["ok"] is False
 
 
+NOW = 1_796_000_000
+
+
+def _digest(**card):
+    return {"at": NOW, "ok": True, "gres": "ppu", "nodes": {"node001": [{"index": 0, "compute_pct": 5, **card}]}}
+
+
+BAD_DIGESTS = {
+    "float sampled_at": _digest(sampled_at=1_796_000_000.5), "zero sampled_at": _digest(sampled_at=0),
+    "sampled_at past 2**53": _digest(sampled_at=2**53), "text index": _digest(index="0"), "index 256": _digest(index=256),
+    "negative index": _digest(index=-1), "boolean reading": _digest(compute_pct=True), "text reading": _digest(compute_pct="5"),
+    "long uuid": _digest(uuid="u" * 161), "long model": _digest(model="m" * 513), "model not text": _digest(model=1),
+    "uppercase gres": {**_digest(), "gres": "PPU"}, "ok without gres": {**_digest(), "gres": None},
+    "float at": {**_digest(), "at": NOW + 0.5}, "zero at": {**_digest(), "at": 0},
+    "long node name": {**_digest(), "nodes": {"n" * 129: [{"index": 0}]}},
+    "257 cards on a node": {**_digest(), "nodes": {"node001": [{"index": i % 256} for i in range(257)]}},
+    "1025 nodes": {**_digest(), "nodes": {f"node{i:04d}": [] for i in range(1025)}},
+    "16385 cards": {**_digest(), "nodes": {f"node{i:04d}": [{"index": c} for c in range(256)] for i in range(64)}
+                    | {"node9999": [{"index": 0}]}},
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD_DIGESTS))
+def test_sender_and_receiver_refuse_the_same_digests(sender, tmp_path, name):
+    from gpumon.slurm.envelope import Telemetry
+
+    digest = BAD_DIGESTS[name]
+    with pytest.raises(ValueError):
+        Telemetry.model_validate_json(json.dumps(digest))
+    path = tmp_path / "telemetry.json"
+    path.write_text(json.dumps(digest))
+    assert sender.load_telemetry(str(path), NOW, 3600) == {"at": None, "ok": False, "nodes": {}}
+
+
+def test_a_digest_the_receiver_accepts_goes_out_as_is(sender, tmp_path):
+    from gpumon.slurm.envelope import Telemetry
+
+    digest = _digest(uuid="u" * 160, model="m" * 512, memory_used_mib=1.5, memory_total_mib=None, sampled_at=NOW)
+    digest["nodes"]["n" * 128] = [{"index": 255, "private": "dropped"}]
+    path = tmp_path / "telemetry.json"
+    path.write_text(json.dumps(digest))
+    sent = sender.load_telemetry(str(path), NOW, 3600)
+    assert sent["ok"] is True and sent["nodes"]["n" * 128] == [{"index": 255}]
+    Telemetry.model_validate_json(json.dumps(sent))
+
+
+def test_not_a_number_is_refused_wherever_json_is_read(sender, tmp_path, capsys):
+    path = tmp_path / "telemetry.json"
+    path.write_text('{"at": %d, "ok": true, "gres": "ppu", "nodes": {"node001": [{"index": 0, "compute_pct": NaN}]}}' % NOW)
+    assert sender.load_telemetry(str(path), NOW, 3600)["ok"] is False
+    outputs = _outputs(tmp_path / "saved")
+    (outputs / "jobs.json").write_text((outputs / "jobs.json").read_text().replace('"errors": []', '"errors": [], "x": Infinity'))
+    config = _config(tmp_path)
+    sections = tmp_path / "sections.json"
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)]) == 1
+    assert json.loads(sections.read_text())["jobs"]["ok"] is False
+    sections.write_text(sections.read_text().replace('"errors":0', '"errors":NaN', 1))
+    assert sender.main(["send", "--config", str(config), "--sections", str(sections), "--dry-run"]) == 1
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_unreadable_saved_accounting_fails_collect_cleanly(sender, tmp_path, capsys):
+    outputs = _outputs(tmp_path / "saved")
+    (outputs / "sacct.txt").write_bytes(b"41|\xff\xfe|broken\n")
+    sections = tmp_path / "sections.json"
+    assert sender.main(["collect", "--config", str(_config(tmp_path)), "--output", str(sections),
+                        "--from-dir", str(outputs)]) == 1
+    assert json.loads(sections.read_text())["accounting"] == {"at": None, "ok": False}
+    assert "Traceback" not in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(("override", "message"), [
     ({"cluster_id": "bad id"}, "cluster_id"),
     ({"command_timeout_seconds": 0}, "command_timeout_seconds"),
     ({"accounting_lookback_hours": True}, "accounting_lookback_hours"),
     ({"slurm_bin_dir": "bin"}, "slurm_bin_dir"),
     ({"unknown_key": 1}, "unknown configuration keys"),
+    ({"ca_file": 5}, "ca_file"), ({"ca_file": "bundle.pem"}, "ca_file"), ({"url": ["x"]}, "url"),
+    ({"secret_file": {}}, "secret_file"),
 ])
 def test_configuration_is_validated(sender, tmp_path, capsys, override, message):
     config = _config(tmp_path, **override)
