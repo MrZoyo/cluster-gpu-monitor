@@ -71,6 +71,8 @@ MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_WIRE_BYTES = 2 * 1024 * 1024
 MAX_WARNINGS = 64
 MIN_SECRET_LENGTH = 32
+# Kept in the sections file beside the sections, so a failed sacct also waits its interval; never sent.
+ACCOUNTING_ATTEMPT = "accounting_attempted_at"
 CLUSTER_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 DEFAULTS = {
     "cluster_id": None,
@@ -296,18 +298,21 @@ def write_atomic(path, data, mode=0o640):
         raise
 
 
-def _accounting(config, previous, now, env, from_dir):
+def _accounting(config, previous, attempted, now, env, from_dir):
+    """Return the accounting section, when sacct last ran, and whether it failed in this round."""
     if from_dir is not None:
         path = os.path.join(from_dir, "sacct.txt")
         if not os.path.exists(path):
-            return None
-        return {"at": now, "ok": True, "text": read_limited(path, OUTPUT_LIMIT).decode("utf-8")}
+            return None, None, False
+        return {"at": now, "ok": True, "text": read_limited(path, OUTPUT_LIMIT).decode("utf-8")}, None, False
     hours = config["accounting_lookback_hours"]
     if not hours:
-        return None
-    if (isinstance(previous, dict) and previous.get("ok") is True and type(previous.get("at")) is int
-            and 0 <= now - previous["at"] < config["accounting_interval_seconds"]):
-        return previous  # sacct is heavier than the queue queries; reuse it until the interval passes.
+        return None, None, False
+    if type(attempted) is not int and isinstance(previous, dict) and previous.get("ok") is True:
+        attempted = previous.get("at")  # A sections file from before attempts were recorded.
+    if (isinstance(previous, dict) and type(attempted) is int
+            and 0 <= now - attempted < config["accounting_interval_seconds"]):
+        return previous, attempted, False  # sacct is heavier than the queue queries, even when it failed.
     end = datetime.fromtimestamp(now, timezone.utc).replace(tzinfo=None)
     start = end - timedelta(hours=hours)
     argv = (
@@ -320,8 +325,8 @@ def _accounting(config, previous, now, env, from_dir):
     except PushError as error:
         sys.stderr.write("gpumon-slurm-push: accounting collection failed: {}\n".format(error))
         at = previous.get("at") if isinstance(previous, dict) else None
-        return {"at": at if type(at) is int else None, "ok": False}
-    return {"at": now, "ok": True, "text": text}
+        return {"at": at if type(at) is int else None, "ok": False}, now, True
+    return {"at": now, "ok": True, "text": text}, now, False
 
 
 def collect(config, output, from_dir=None):
@@ -348,9 +353,13 @@ def collect(config, output, from_dir=None):
             sys.stderr.write("gpumon-slurm-push: {} collection failed: {}\n".format(field, detail))
             sections[field] = _failed(previous.get(field))
             failures += 1
-    accounting = _accounting(config, previous.get("accounting"), now, env, from_dir)
+    accounting, attempted, failed = _accounting(
+        config, previous.get("accounting"), previous.get(ACCOUNTING_ATTEMPT), now, env, from_dir)
     if accounting is not None:
         sections["accounting"] = accounting
+    if attempted is not None:
+        sections[ACCOUNTING_ATTEMPT] = attempted
+    failures += failed
     write_atomic(output, json.dumps(sections, separators=(",", ":"), allow_nan=False).encode("utf-8"))
     return 1 if failures else 0
 
