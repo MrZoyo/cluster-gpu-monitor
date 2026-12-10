@@ -264,7 +264,10 @@ def _hostlist(value: object, budget: NameBudget | None = None) -> list[str]:
 
 
 def _device_indices(value: str) -> list[str]:
-    """Expand a GRES device list such as `0-1,3`; past one node's worth it can only repeat an index."""
+    """Expand a GRES device list such as `0-1,3`; more than MAX_CARDS_PER_NODE devices are refused.
+
+    Callers also refuse repeated indices, and attribution refuses indices from MAX_CARDS_PER_NODE up.
+    """
     devices = []
     for part in value.split(","):
         devices.extend(_index_range(part, MAX_CARDS_PER_NODE))
