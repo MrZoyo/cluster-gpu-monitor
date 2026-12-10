@@ -328,6 +328,34 @@ body[data-theme="light"] .slurm-meter-bar { --slurm-track: color-mix(in srgb, va
   :lang(en) .slurm-home-card .slurm-home-cluster .home-stats > :nth-child(even) { padding-left: 16px; }
   :lang(en) .slurm-home-card .slurm-home-cluster .home-stats .mini-metric > span { font-size: 11.5px; }
 }
+/* 只有一个集群（没有栏头）：整张纸只有一组读数，排法与上排 PAI / 裸金属纸页一致——一排四个、32px、
+   读数区同样的最小高度、与色带同样的间距。字号仍按格宽（栏宽的四分之一）和最宽的读数收缩；
+   栏窄到放不下一排四个时改成 2×2，阈值与上排纸页相同（中文 600px，英文 680px）；窄屏与上排一样 2×2、26px（:root 压过英文那条）。 */
+.slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) { gap: 30px; }
+.slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 22px; min-height: 88px; }
+.slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats > :nth-child(3) { padding-left: 20px; box-shadow: inset 1px 0 0 var(--line); }
+.slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats .mini-metric b {
+  font-size: clamp(14px, calc((25cqi - 48px) / var(--slurm-home-em, 4.2)), 32px); line-height: 36px; letter-spacing: -.6px;
+}
+@container slurm-home-col (max-width: 599.98px) {
+  .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats > :nth-child(odd) { padding-left: 0; box-shadow: none; }
+  .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats > :nth-child(even) { padding-right: 0; }
+  .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats .mini-metric b { font-size: clamp(14px, calc((50cqi - 28px) / var(--slurm-home-em, 4.2)), 32px); }
+}
+@container slurm-home-col (max-width: 679.98px) {
+  :lang(en) .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  :lang(en) .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats > :nth-child(odd) { padding-left: 0; box-shadow: none; }
+  :lang(en) .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats > :nth-child(even) { padding-right: 0; }
+  :lang(en) .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats .mini-metric b { font-size: clamp(14px, calc((50cqi - 28px) / var(--slurm-home-em, 4.2)), 32px); }
+}
+@media (max-width: 760px) {
+  .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) { gap: 18px; }
+  .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); min-height: 0; }
+  .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats > :nth-child(odd) { padding-left: 0; box-shadow: none; }
+  .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats > :nth-child(even) { padding-right: 0; }
+  :root .slurm-home-card .slurm-home-cluster:not(:has(.slurm-home-cluster-head)) .home-stats .mini-metric b { font-size: clamp(14px, calc((50cqi - 28px) / var(--slurm-home-em, 4.2)), 26px); line-height: 30px; }
+}
 
 /* ── Slurm 读数、热力图、作业块：方角细框，节点多时去掉节点块边框，把宽度留给卡格 ── */
 /* 读数字号按格宽和最长数值收缩；分母只占半个字宽，所以系数可以放大 */

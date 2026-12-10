@@ -681,6 +681,21 @@ const web = path.resolve(__dirname, '../web');
       assert.equal(await card.locator('.home-strip i.none').count(), 5);
       assert.match(await card.locator('.slurm-home-strip > .note').textContent(), locale === 'zh' ? /每格一张卡/ : /One square per card/);
       assert.equal(await card.locator('.home-body > .note').count(), 0);
+      // One cluster reads like the PAI and bare-metal cards: four figures in a row (2×2 on a phone), at their size,
+      // with the same space down to the strip; long figures shrink instead of leaving their cells.
+      const single = () => card.locator('.slurm-home-cluster').evaluate(cluster => {
+        const cells = [...cluster.querySelectorAll('.home-stats .mini-metric')], stats = cluster.querySelector('.home-stats');
+        const figure = getComputedStyle(cells[0].querySelector('b'));
+        return { rows: new Set(cells.map(cell => Math.round(cell.getBoundingClientRect().top))).size, size: figure.fontSize, line: figure.lineHeight,
+          gap: Math.round(cluster.querySelector('.slurm-home-strip').getBoundingClientRect().top - stats.getBoundingClientRect().bottom),
+          over: Math.max(0, ...cells.map(cell => cell.querySelector('b').getBoundingClientRect().left + cell.querySelector('b').scrollWidth - cell.getBoundingClientRect().right)) };
+      });
+      assert.deepEqual(await single(), width > 760 ? { rows: 1, size: '32px', line: '36px', gap: 30, over: 0 } : { rows: 2, size: '26px', line: '30px', gap: 18, over: 0 });
+      await page.evaluate(() => Object.assign(window.sample.summary, { allocated_gpus: 1024, total_gpus: 2048, running: 12345, pending: 6789 }));
+      card = await home();
+      assert.equal((await single()).over, 0);
+      await page.evaluate(() => Object.assign(window.sample.summary, { allocated_gpus: 192, total_gpus: 512, running: 2, pending: 2 }));
+      card = await home();
       // Nothing stray under the strip (an empty slot once came out as the word "null").
       assert.doesNotMatch(await card.textContent(), /null|undefined/);
       assert.deepEqual(await card.locator('.home-body').evaluate(body => [...body.childNodes].filter(node => node.nodeType !== 1).map(node => node.textContent)), []);
