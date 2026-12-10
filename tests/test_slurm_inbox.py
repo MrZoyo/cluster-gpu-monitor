@@ -1,0 +1,207 @@
+"""Push mode: the collector's signed loopback receiver and its watchdog."""
+import gzip
+import hashlib
+import hmac
+import http.client
+import json
+import time
+import zlib
+
+import pytest
+
+from gpumon.slurm import collector
+from gpumon.slurm import source as source_module
+from gpumon.slurm.collector import Inbox, main
+from gpumon.slurm.config import ClusterSettings, SlurmSettings
+from gpumon.slurm.store import SlurmStore
+from test_slurm_envelope import CLUSTER, SHARED_KEY, _assigned, _cards, _inbox_cluster, _raw, _telemetry
+from test_slurm_monitor import example_snapshot
+
+
+# ── Receiver ────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def inbox(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPUMON_TEST_PUSH_SECRET", SHARED_KEY)
+    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[
+        _inbox_cluster(card_memory=False),
+        ClusterSettings(id="pulled", name="Pulled", replay_file=tmp_path / "pulled.json"),
+    ])
+    store = SlurmStore(settings.db_path)
+    store.init()
+    receiver = Inbox(store, settings, port=0)
+    port = receiver.start()
+    yield receiver, store, port
+    receiver.close()
+
+
+def _post(port, body, *, cluster=CLUSTER, timestamp=None, key=SHARED_KEY, gzip_body=True, headers=None,
+          path=None, method="POST", sign_cluster=None):
+    payload = gzip.compress(body) if gzip_body else body
+    timestamp = str(int(time.time()) if timestamp is None else timestamp)
+    message = f"{timestamp}\n{sign_cluster or cluster}\n{hashlib.sha256(payload).hexdigest()}".encode()
+    sent = {"X-Gpumon-Timestamp": timestamp,
+            "X-Gpumon-Signature": hmac.new(key.encode(), message, hashlib.sha256).hexdigest(),
+            "Content-Type": "application/json", **({"Content-Encoding": "gzip"} if gzip_body else {})}
+    sent.update(headers or {})
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request(method, path or f"/ingest/slurm/{cluster}", body=payload, headers=sent)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+def _live(**kwargs):
+    now = int(time.time())
+    raw = _raw(collected_at=now, telemetry=_telemetry({"node001": _cards(4, memory=False, sampled_at=now)}, at=now),
+               **kwargs)
+    for section in raw["sections"].values():
+        section["at"] = now
+    return raw
+
+
+def test_receiver_accepts_a_signed_envelope_and_rejects_its_replay(inbox):
+    receiver, store, port = inbox
+    raw = _live()
+    body = json.dumps(raw).encode()
+    assert _post(port, body) == (204, b"")
+    snapshot, failed, _ = store.latest(CLUSTER)
+    assert snapshot.collected_at == raw["collected_at"] and not failed
+    assert snapshot.sources["telemetry"].state == "ok" and _assigned(snapshot) == {"41": [("node001", 0), ("node001", 3)]}
+    assert _post(port, body) == (409, b"")
+    older = dict(raw, collected_at=raw["collected_at"] - 5)
+    assert _post(port, json.dumps(older).encode())[0] == 409
+    assert _post(port, json.dumps(dict(raw, collected_at=raw["collected_at"] + 1)).encode(), gzip_body=False)[0] == 204
+
+
+@pytest.mark.parametrize(("kwargs", "status"), [
+    ({"key": "another-shared-key-of-enough-length-0000000"}, 401),
+    ({"timestamp": int(time.time()) - 121}, 401),
+    ({"timestamp": int(time.time()) + 600}, 401),
+    ({"headers": {"X-Gpumon-Signature": "abc"}}, 401),
+    ({"headers": {"X-Gpumon-Timestamp": "soon"}}, 401),
+    ({"cluster": "pulled"}, 404),
+    ({"cluster": "unknown"}, 404),
+    ({"path": f"/ingest/slurm/{CLUSTER}?x=1"}, 404),
+    ({"path": "/v1/snapshot"}, 404),
+    ({"method": "GET"}, 405),
+    ({"method": "PUT"}, 405),
+    ({"headers": {"Content-Encoding": "br"}}, 415),
+])
+def test_receiver_rejects_bad_requests(inbox, kwargs, status):
+    receiver, store, port = inbox
+    assert _post(port, json.dumps(_live()).encode(), **kwargs) == (status, b"")
+    assert store.latest(CLUSTER)[0] is None
+
+
+def test_receiver_rejects_a_missing_secret(inbox, monkeypatch):
+    _, store, port = inbox
+    monkeypatch.setenv("GPUMON_TEST_PUSH_SECRET", "short")
+    assert _post(port, json.dumps(_live()).encode(), key="short")[0] == 401
+    monkeypatch.delenv("GPUMON_TEST_PUSH_SECRET")
+    assert _post(port, json.dumps(_live()).encode())[0] == 401
+
+
+def test_receiver_checks_the_envelope_cluster_and_content(inbox):
+    _, store, port = inbox
+    other = dict(_live(), cluster_id="pulled")
+    assert _post(port, json.dumps(other).encode())[0] == 422
+    assert _post(port, b"{not json")[0] == 422
+    assert _post(port, b"[" * 100_000 + b"]" * 100_000)[0] == 422
+    assert _post(port, json.dumps(dict(_live(), collected_at=int(time.time()) + 600)).encode())[0] == 422
+    broken = _live()
+    del broken["sections"]["jobs"]
+    assert _post(port, json.dumps(broken).encode())[0] == 422
+    # A truncated gzip stream, signed as sent, is still unreadable.
+    payload = gzip.compress(json.dumps(_live()).encode())[:-12]
+    assert _post(port, payload, gzip_body=False, headers={"Content-Encoding": "gzip"})[0] == 422
+    assert store.latest(CLUSTER)[0] is None
+
+
+def test_receiver_bounds_wire_and_decompressed_size(inbox, monkeypatch):
+    _, store, port = inbox
+    bomb = b'{"kind":"' + b" " * (64 * 1024 * 1024) + b'"}'
+    assert len(gzip.compress(bomb)) < collector.MAX_WIRE_BYTES
+    assert _post(port, bomb)[0] == 413
+    # The declared length is checked before the body is read, so an oversized body is never received.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    connection.putrequest("POST", f"/ingest/slurm/{CLUSTER}")
+    connection.putheader("Content-Length", str(collector.MAX_WIRE_BYTES + 1))
+    connection.endheaders()
+    assert connection.getresponse().status == 413
+    connection.close()
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    connection.putrequest("POST", f"/ingest/slurm/{CLUSTER}", skip_accept_encoding=True)
+    connection.putheader("Transfer-Encoding", "chunked")
+    connection.endheaders()
+    assert connection.getresponse().status == 411
+    connection.close()
+    monkeypatch.setattr(source_module, "MAX_SNAPSHOT_BYTES", 256)
+    assert _post(port, json.dumps(_live()).encode())[0] == 413
+    assert store.latest(CLUSTER)[0] is None
+
+
+def test_inflate_never_exceeds_the_limit():
+    data = gzip.compress(b"\0" * 10_000_000)
+    with pytest.raises(collector.Rejected) as rejected:
+        collector._inflate(data, 1000)
+    assert rejected.value.status == 413
+    assert collector._inflate(gzip.compress(b"x" * 1000), 1000) == b"x" * 1000
+    for broken in (b"not gzip", gzip.compress(b"x") + b"trailing", zlib.compress(b"x")):
+        with pytest.raises(collector.Rejected):
+            collector._inflate(broken, 1000)
+
+
+def test_stalled_client_does_not_hold_the_receiver(inbox, monkeypatch):
+    import socket
+
+    _, _, port = inbox
+    monkeypatch.setattr(collector.InboxHandler, "timeout", 0.5)
+    stalled = socket.create_connection(("127.0.0.1", port))
+    try:
+        stalled.sendall(b"POST /ingest/slurm/example-slurm HTTP/1.1\r\nContent-Length: 100\r\n")
+        time.sleep(1)
+        assert _post(port, json.dumps(_live()).encode())[0] == 204
+    finally:
+        stalled.close()
+
+
+def test_watchdog_marks_an_inbox_cluster_once_per_stale_period(tmp_path):
+    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_inbox_cluster()])
+    store = SlurmStore(settings.db_path)
+    store.init()
+    receiver = Inbox(store, settings, port=0)
+    start = receiver._accepted[CLUSTER]
+    assert receiver.check_stale(start + 10) == []
+    assert receiver.check_stale(start + settings.stale_after_s) == [CLUSTER]
+    assert receiver.check_stale(start + settings.stale_after_s + 10) == []
+    assert receiver.check_stale(start + 2 * settings.stale_after_s) == [CLUSTER]
+    assert store.latest(CLUSTER)[1] is True
+    receiver.accepted(CLUSTER)
+    assert receiver.check_stale(time.monotonic() + 10) == []
+
+
+def test_once_refuses_inbox_only_configuration(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "slurm.toml"
+    path.write_text(f'enabled = true\ndb_path = "{tmp_path / "slurm.db"}"\n[[clusters]]\nid = "pilot"\n'
+                    'name = "Pilot"\ninbox = true\nsecret_env = "SHARED_KEY"\n')
+    monkeypatch.setenv("GPUMON_SLURM_CONFIG", str(path))
+    assert main(["--once"]) == 2
+    assert "inbox clusters need the long-running collector" in caplog.text
+
+
+def test_pull_loop_skips_inbox_clusters(tmp_path):
+    from gpumon.slurm.collector import collect_once
+
+    ts = int(time.time())
+    replay = tmp_path / "pulled.json"
+    replay.write_text(json.dumps(example_snapshot(ts, "pulled")))
+    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[
+        _inbox_cluster(), ClusterSettings(id="pulled", name="Pulled", replay_file=replay)])
+    store = SlurmStore(settings.db_path)
+    store.init()
+    assert collect_once(store, settings)
+    assert store.latest("pulled")[0] is not None and store.latest(CLUSTER) == (None, False, {})

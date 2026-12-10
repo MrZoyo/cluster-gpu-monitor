@@ -1,19 +1,36 @@
-"""Pull controller snapshots into the monitoring host's independent local database."""
+"""Pull controller snapshots, or receive pushed raw envelopes, into the monitoring host's local database."""
 from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
+import hmac
+import ipaddress
 import logging
 import os
+import re
+import socket
+import threading
 import time
+import zlib
+from contextlib import nullcontext
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from .config import ClusterSettings, load_slurm_settings
+from .config import ClusterSettings, SlurmSettings, load_slurm_settings
+from .envelope import Envelope, normalize
 from .model import MAX_SNAPSHOT_BYTES, Snapshot
+from .source import SnapshotTooLarge
 from .store import SlurmStore
 
 log = logging.getLogger(__name__)
+
+MAX_WIRE_BYTES = 2 * 1024 * 1024
+MAX_CLOCK_SKEW_S = 120
+MIN_SECRET_LENGTH = 32
+REQUEST_DEADLINE_S = 30
+INGEST_PATH = re.compile(r"/ingest/slurm/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -50,23 +67,249 @@ def fetch(cluster: ClusterSettings, timeout: int, now: int) -> Snapshot:
     return snapshot
 
 
-def collect_once(store, settings) -> bool:
+def collect_once(store, settings, *, lock=None) -> bool:
+    """Pull every source_url and replay_file cluster once; inbox clusters are left to the receiver."""
+    lock = lock or nullcontext()
     success = True
     for cluster in settings.clusters:
+        if cluster.inbox:
+            continue
         try:
             snapshot = fetch(cluster, settings.request_timeout_s, int(time.time()))
         except (OSError, ValueError, URLError) as exc:
             log.warning("Slurm snapshot fetch failed for %s (%s)", cluster.id, type(exc).__name__)
-            store.mark_failure(cluster.id)
+            with lock:
+                store.mark_failure(cluster.id)
             success = False
         else:
-            store.ingest(snapshot, cluster, settings)
+            with lock:
+                store.ingest(snapshot, cluster, settings)
     return success
+
+
+class Rejected(Exception):
+    def __init__(self, status: int):
+        super().__init__(status)
+        self.status = status
+
+
+def signature(key: bytes, timestamp: str, cluster_id: str, body: bytes) -> str:
+    """HMAC-SHA256 over the timestamp, the cluster ID and the SHA-256 of the body exactly as sent."""
+    message = f"{timestamp}\n{cluster_id}\n{hashlib.sha256(body).hexdigest()}".encode()
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def _secret(cluster: ClusterSettings) -> bytes | None:
+    value = os.environ.get(cluster.secret_env or "", "")
+    return value.encode() if len(value) >= MIN_SECRET_LENGTH else None
+
+
+def _inflate(body: bytes, limit: int) -> bytes:
+    """Decompress one gzip member without ever holding more than `limit` + 1 bytes of output."""
+    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    output = bytearray()
+    pending = body
+    try:
+        while pending and not inflater.eof:
+            chunk = inflater.decompress(pending, limit + 1 - len(output))
+            output += chunk
+            if len(output) > limit:
+                raise Rejected(413)
+            if not chunk and inflater.unconsumed_tail == pending:
+                break  # No progress: the stream is malformed, and the checks below reject it.
+            pending = inflater.unconsumed_tail
+        output += inflater.flush(limit + 1 - len(output)) if not inflater.eof else b""
+    except zlib.error:
+        raise Rejected(422) from None
+    if len(output) > limit:
+        raise Rejected(413)
+    if not inflater.eof or inflater.unused_data:
+        raise Rejected(422)
+    return bytes(output)
+
+
+class Inbox:
+    """Receive signed raw envelopes for inbox clusters on a loopback port.
+
+    One thread handles one request at a time, and every database write, including those of the
+    pull loop, takes `lock`, so the store keeps a single writer.
+    """
+
+    def __init__(self, store: SlurmStore, settings: SlurmSettings, *, lock=None, port: int | None = None):
+        self.store = store
+        self.settings = settings
+        self.lock = lock or threading.Lock()
+        self.clusters = {cluster.id: cluster for cluster in settings.clusters if cluster.inbox}
+        self.port = settings.inbox_port if port is None else port
+        started = time.monotonic()
+        self._accepted = dict.fromkeys(self.clusters, started)
+        self._marked = dict.fromkeys(self.clusters, started)
+        self._state = threading.Lock()
+        self.server: HTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> int:
+        """Bind and serve in a background thread; return the bound port."""
+        for cluster in self.clusters.values():
+            if _secret(cluster) is None:
+                log.warning("Slurm inbox %s has no usable secret in %s", cluster.id, cluster.secret_env)
+        handler = type("Handler", (InboxHandler,), {"inbox": self})
+        family = socket.AF_INET6 if ipaddress.ip_address(self.settings.inbox_host).version == 6 else socket.AF_INET
+        self.server = InboxServer((self.settings.inbox_host, self.port), handler, family=family)
+        self._thread = threading.Thread(target=self.server.serve_forever, name="slurm-inbox", daemon=True)
+        self._thread.start()
+        return self.server.server_address[1]
+
+    def close(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self._thread.join(timeout=5)
+
+    def accepted(self, cluster_id: str) -> None:
+        with self._state:
+            self._accepted[cluster_id] = time.monotonic()
+
+    def check_stale(self, now: float | None = None) -> list[str]:
+        """Mark each inbox cluster without an accepted envelope for stale_after_s, once per period."""
+        now = time.monotonic() if now is None else now
+        period = self.settings.stale_after_s
+        with self._state:
+            due = [cluster_id for cluster_id, at in self._accepted.items()
+                   if now - at >= period and now - self._marked[cluster_id] >= period]
+            for cluster_id in due:
+                self._marked[cluster_id] = now
+        for cluster_id in due:
+            log.warning("No Slurm envelope accepted for %s in %s s", cluster_id, period)
+            with self.lock:
+                self.store.mark_failure(cluster_id)
+        return due
+
+    def receive(self, cluster_id: str, headers, read_body) -> int:
+        """Check, verify, normalize and store one request; return the HTTP status."""
+        cluster = self.clusters.get(cluster_id)
+        if cluster is None:
+            return 404
+        length = headers.get("Content-Length", "")
+        if headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,9}", length):
+            return 411
+        if int(length) > MAX_WIRE_BYTES:
+            return 413
+        timestamp = headers.get("X-Gpumon-Timestamp", "")
+        supplied = headers.get("X-Gpumon-Signature", "")
+        key = _secret(cluster)
+        if (key is None or not re.fullmatch(r"[0-9]{1,12}", timestamp)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", supplied)
+                or abs(time.time() - int(timestamp)) > MAX_CLOCK_SKEW_S):
+            return 401
+        body = read_body(int(length))
+        # Nothing in the body is decompressed or parsed before the signature holds.
+        if not hmac.compare_digest(signature(key, timestamp, cluster_id, body), supplied.lower()):
+            return 401
+        encoding = headers.get("Content-Encoding", "identity").strip().lower()
+        if encoding == "gzip":
+            body = _inflate(body, MAX_SNAPSHOT_BYTES)
+        elif encoding != "identity":
+            return 415
+        elif len(body) > MAX_SNAPSHOT_BYTES:
+            return 413
+        try:
+            envelope = Envelope.model_validate_json(body)
+            if envelope.cluster_id != cluster_id:
+                return 422
+            snapshot = normalize(envelope, cluster, int(time.time()))
+        except SnapshotTooLarge:
+            return 413
+        except (ValueError, RecursionError):
+            return 422
+        with self.lock:
+            stored = self.store.ingest(snapshot, cluster, self.settings)
+        if not stored:
+            return 409
+        self.accepted(cluster_id)
+        return 204
+
+
+class InboxServer(HTTPServer):
+    def __init__(self, address, handler, *, family: int):
+        self.address_family = family
+        super().__init__(address, handler)
+
+    def handle_error(self, request, client_address):
+        log.warning("Slurm inbox connection failed")
+
+
+class InboxHandler(BaseHTTPRequestHandler):
+    inbox: Inbox
+    timeout = 10  # Per socket operation; the deadline below bounds the whole connection.
+
+    def version_string(self) -> str:
+        return "gpumon"
+
+    def setup(self):
+        super().setup()
+        self._deadline = threading.Timer(REQUEST_DEADLINE_S, self._expire)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def finish(self):
+        self._deadline.cancel()
+        super().finish()
+
+    def _expire(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def log_message(self, format, *args):  # noqa: A002 - the base class names it so
+        pass  # Requests are logged below by cluster and outcome only.
+
+    def _reply(self, status: int) -> None:
+        self.close_connection = True
+        self.send_response(status)
+        if status == 401:
+            self.send_header("WWW-Authenticate", "HMAC-SHA256")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def _read_body(self, length: int) -> bytes:
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise Rejected(400)
+        return data
+
+    def do_POST(self):
+        match = INGEST_PATH.fullmatch(self.path)
+        if not match:
+            self._reply(404)
+            return
+        cluster_id = match[1]
+        try:
+            status = self.inbox.receive(cluster_id, self.headers, self._read_body)
+        except Rejected as rejected:
+            status = rejected.status
+        except (OSError, TimeoutError) as exc:
+            log.warning("Slurm envelope for %s not read (%s)", cluster_id, type(exc).__name__)
+            return
+        except Exception as exc:  # noqa: BLE001 - never echo request content, only the failure type
+            log.error("Slurm envelope for %s failed (%s)", cluster_id, type(exc).__name__)
+            status = 500
+        if status != 204:
+            log.warning("Slurm envelope for %s rejected with %s", cluster_id, status)
+        self._reply(status)
+
+    def _not_allowed(self):
+        self._reply(405 if INGEST_PATH.fullmatch(self.path) else 404)
+
+    do_GET = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _not_allowed
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--once", action="store_true", help="pull source_url and replay_file clusters once")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     settings = load_slurm_settings()
@@ -76,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     store = SlurmStore(settings.db_path)
     store.path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = store.path.with_name(store.path.name + ".lock")
+    pulled = [cluster for cluster in settings.clusters if not cluster.inbox]
     with lock_path.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -84,10 +328,27 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         store.init()
         if args.once:
+            if not pulled:
+                log.error("--once only pulls source_url and replay_file clusters; "
+                          "inbox clusters need the long-running collector to receive envelopes")
+                return 2
             return 0 if collect_once(store, settings) else 1
+        writes = threading.Lock()
+        inbox = None
+        if len(pulled) < len(settings.clusters):
+            inbox = Inbox(store, settings, lock=writes)
+            try:
+                port = inbox.start()
+            except OSError as exc:
+                log.error("Slurm inbox could not listen on %s (%s)", settings.inbox_host, type(exc).__name__)
+                return 2
+            log.info("Slurm inbox listening on %s port %s", settings.inbox_host, port)
         while True:
             started = time.monotonic()
-            collect_once(store, settings)
+            if pulled:
+                collect_once(store, settings, lock=writes)
+            if inbox is not None:
+                inbox.check_stale()
             time.sleep(max(1, settings.poll_interval_s - (time.monotonic() - started)))
 
 
