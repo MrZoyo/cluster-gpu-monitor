@@ -797,3 +797,57 @@ def test_the_source_service_keeps_accounting_within_its_row_limit(monkeypatch):
     assert source.sources["accounting"]["state"] == "ok" and source.sources["accounting"]["omitted"] == 1000
     finished = json.loads(source.body)["finished"]
     assert len(finished) == 5000 and sum(1 for row in finished if row["allocated_gpus"]) == 600
+
+
+def test_the_sender_mirrors_the_receivers_limits(sender):
+    from gpumon.slurm import envelope as receiver
+
+    for name in ("MAX_JSON_CONTAINERS", "MAX_JSON_SEPARATORS", "MAX_JOB_NODE_NAMES", "MAX_ROWS", "MAX_NODES"):
+        assert getattr(sender, name) == getattr(receiver, name), name
+    assert sender.MAX_SNAPSHOT_BYTES == source_module.MAX_SNAPSHOT_BYTES
+    assert sender.TERMINAL_STATES == accounting.TERMINAL_STATES
+
+
+def _receiver_structure(raw):
+    from gpumon.slurm.envelope import JSON_STRING
+
+    skeleton = JSON_STRING.sub(b"", json.dumps(raw, separators=(",", ":")).encode())
+    return skeleton.count(b"[") + skeleton.count(b"{"), skeleton.count(b",")
+
+
+def test_structure_and_snapshot_bounds_hold_for_real_envelopes(sender, tmp_path, monkeypatch):
+    from test_slurm_envelope import _largest
+
+    config, saved, telemetry = _busy(tmp_path, device=512, cpu=6000, pending=500)
+    _, busy = _collect_and_send(sender, tmp_path, monkeypatch, config, saved, telemetry)
+    spread = [_job(70 + i, nodes="node[01-64]", gres_detail=[], job_resources={"nodes": {"list": "node[01-64]"}, "cpus": 64})
+              for i in range(200)]
+    wide = dict(busy, sections=dict(busy["sections"], jobs=dict(busy["sections"]["jobs"], rows=spread)))
+    largest = _largest()
+    for raw in (busy, wide, largest):
+        assert sender._structure(raw) == _receiver_structure(raw)
+        snapshot = normalize(Envelope.model_validate(raw), _cluster(card_memory=False), raw["collected_at"])
+        assert sender.snapshot_bound(raw) >= len(snapshot.model_dump_json().encode())
+
+
+@pytest.mark.parametrize("names", ["long", "random"])
+def test_rows_are_left_out_until_the_receiver_accepts_the_envelope(sender, tmp_path, monkeypatch, names):
+    import gzip
+    import hashlib
+
+    from gpumon.slurm.envelope import parse_envelope
+
+    config, saved, telemetry = _busy(tmp_path, device=512, cpu=4488)
+    jobs = json.loads((saved / "jobs.json").read_text())
+    for job in jobs["jobs"]:
+        noise = "".join(hashlib.sha256(f"{job['job_id']}-{i}".encode()).hexdigest() for i in range(16))
+        job["name"] = "x" * 1800 if names == "long" else noise  # Long, or barely compressible.
+    (saved / "jobs.json").write_text(json.dumps(jobs))
+    _, raw = _collect_and_send(sender, tmp_path, monkeypatch, config, saved, telemetry)
+    body = json.dumps(raw, separators=(",", ":")).encode()
+    rows = raw["sections"]["jobs"]["rows"]
+    assert len(body) <= sender.MAX_JSON_BYTES and len(gzip.compress(body)) <= sender.MAX_WIRE_BYTES
+    assert 512 < len(rows) < 5000 and raw["sections"]["jobs"]["omitted"] == 5000 - len(rows)
+    assert {row["job_id"] for row in rows} >= set(range(100000, 100512))
+    snapshot = normalize(parse_envelope(body), _cluster(card_memory=False), NOW)
+    assert sum(len(job.assigned_cards) for job in snapshot.jobs) == 512

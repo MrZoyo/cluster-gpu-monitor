@@ -100,6 +100,16 @@ MAX_WARNINGS = 64
 # GPU Monitor's limits: the cards of one digest, and the longest raw string it reads.
 MAX_TELEMETRY_CARDS = 16384
 MAX_FIELD_CHARS = 16384
+# GPU Monitor's limits on one envelope and the snapshot it builds, mirrored here so that the sender
+# never sends what the Monitor refuses (see MAX_JSON_CONTAINERS in GPU Monitor for the derivation).
+MAX_ROWS = {"nodes": 1024, "jobs": 5000, "partitions": 128, "accounting": 5000}
+MAX_NODES = 1024
+MAX_JOB_NODE_NAMES = 64 * MAX_NODES
+MAX_JSON_CONTAINERS = (8 * MAX_ROWS["nodes"] + 18 * MAX_ROWS["jobs"] + 4 * MAX_ROWS["partitions"]
+                       + MAX_NODES + MAX_TELEMETRY_CARDS + 64)
+MAX_JSON_SEPARATORS = (128 * MAX_ROWS["nodes"] + 96 * MAX_ROWS["jobs"] + MAX_JOB_NODE_NAMES
+                       + 16 * MAX_ROWS["partitions"] + 7 * MAX_TELEMETRY_CARDS + MAX_NODES + 512)
+MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 MIN_SECRET_LENGTH = 32
 # Kept in the sections file beside the sections, so a failed sacct also waits its interval; never sent.
 ACCOUNTING_ATTEMPT = "accounting_attempted_at"
@@ -766,6 +776,142 @@ def _clean(field, section):
     return clean
 
 
+def _structure(value):
+    """Containers and separators of `value` as compact JSON, outside strings, as GPU Monitor counts them."""
+    containers = separators = 0
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (dict, list)):
+            containers += 1
+            separators += max(len(item) - 1, 0)
+            pending.extend(item.values() if isinstance(item, dict) else item)
+    return containers, separators
+
+
+def _json_size(value):
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+
+def _names_bound(hostlist):
+    """Bytes the node names of a hostlist take as a JSON list once expanded, at most."""
+    if not isinstance(hostlist, str) or len(hostlist) > MAX_FIELD_CHARS:
+        return 0
+    tokens = []
+    depth = start = 0
+    for at, char in enumerate(hostlist):
+        depth += {"[": 1, "]": -1}.get(char, 0)
+        if char == "," and depth == 0:
+            tokens.append(hostlist[start:at])
+            start = at + 1
+    tokens.append(hostlist[start:])
+    total = 0
+    for token in tokens:
+        count, length = 1, len(re.sub(r"\[[^\[\]]*\]", "", token))
+        for group in re.findall(r"\[([^\[\]]*)\]", token):
+            size = width = 0
+            for item in group.split(","):
+                bounds = re.match(r"^([0-9]{1,8})-([0-9]{1,8})$", item)
+                size += max(int(bounds.group(2)) - int(bounds.group(1)) + 1, 1) if bounds else 1
+                width = max(width, len(bounds.group(1)), len(bounds.group(2))) if bounds else max(width, len(item))
+            count *= size
+            length += width
+        total += min(count, MAX_NODES) * (length + 3)
+    return total
+
+
+# Bytes of one snapshot record with every number at its widest and no text, measured on GPU Monitor's
+# models (job 436, node 243, card 175, partition 36, finished 213, placement 25, frame 567), rounded up.
+SNAPSHOT_FIXED = {"job": 448, "node": 256, "card": 184, "partition": 48, "finished": 224, "placement": 32, "frame": 1024}
+
+
+def _rows(sections, field):
+    section = sections.get(field)
+    rows = section.get("rows") if isinstance(section, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
+def _texts(row, *keys):
+    # A snapshot holds at most these values, each a cleaned prefix of the raw one, escaped the same way.
+    return sum(_json_size(row.get(key)) for key in keys if isinstance(row.get(key), (str, list)))
+
+
+def snapshot_bound(envelope):
+    """An upper bound, in bytes, of the snapshot GPU Monitor builds from this envelope.
+
+    Each record costs its fixed part plus the raw text it is built from plus its expanded node names;
+    each card its fixed part plus its uuid, model and one placement on its node.
+    """
+    sections = envelope["sections"]
+    total = SNAPSHOT_FIXED["frame"]
+    total += sum(SNAPSHOT_FIXED["node"] + _texts(row, "name", "features", "state", "reason", "partitions")
+                 for row in _rows(sections, "nodes"))
+    total += sum(SNAPSHOT_FIXED["partition"] + _texts(row, "name")
+                 + _texts(row.get("partition") if isinstance(row.get("partition"), dict) else {}, "state")
+                 + _names_bound(row["nodes"].get("configured") if isinstance(row.get("nodes"), dict) else None)
+                 for row in _rows(sections, "partitions"))
+    total += sum(SNAPSHOT_FIXED["job"] + _names_bound(row.get("nodes"))
+                 + _texts(row, "name", "user_name", "account", "partition", "qos", "state_reason", "job_state")
+                 for row in _rows(sections, "jobs"))
+    telemetry = envelope.get("telemetry") or {}
+    total += sum(len(cards) * (SNAPSHOT_FIXED["card"] + SNAPSHOT_FIXED["placement"] + 2 * _json_size(name))
+                 + sum(_texts(card, "uuid", "model") for card in cards)
+                 for name, cards in telemetry.get("nodes", {}).items())
+    accounting = sections.get("accounting") or {}
+    text = accounting.get("text") if isinstance(accounting.get("text"), str) else ""
+    total += sum(SNAPSHOT_FIXED["finished"] + _json_size(line) for line in text.split("\n") if line.strip())
+    return total
+
+
+def _limit_problem(envelope):
+    """Why GPU Monitor would refuse this envelope, cheapest check first, or None."""
+    body = json.dumps(envelope, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(body) > MAX_JSON_BYTES:
+        return "the envelope exceeds {} bytes".format(MAX_JSON_BYTES)
+    containers, separators = _structure(envelope)
+    if containers > MAX_JSON_CONTAINERS or separators > MAX_JSON_SEPARATORS:
+        return "the envelope holds more JSON values than GPU Monitor accepts"
+    if snapshot_bound(envelope) > MAX_SNAPSHOT_BYTES:
+        return "the snapshot could exceed {} bytes".format(MAX_SNAPSHOT_BYTES)
+    if len(gzip_bytes(body)) > MAX_WIRE_BYTES:
+        return "the compressed envelope exceeds {} bytes".format(MAX_WIRE_BYTES)
+    return None
+
+
+def fit(envelope):
+    """Leave out the lowest-ranked job records until GPU Monitor accepts the envelope.
+
+    Jobs holding devices are never left out; if the envelope does not fit even with only those,
+    sending fails with the reason.
+    """
+    problem = _limit_problem(envelope)
+    jobs = envelope["sections"].get("jobs")
+    rows = _rows(envelope["sections"], "jobs")
+    if problem is None:
+        return envelope
+    order = sorted(range(len(rows)), key=lambda i: (job_class(rows[i]), _job_number(rows[i]), i))
+    devices = sum(1 for row in rows if job_class(row) == 0)
+
+    def keep_first(count):
+        jobs["rows"] = [rows[i] for i in sorted(order[:count])]
+        return _limit_problem(envelope)
+
+    if not rows or keep_first(devices) is not None:
+        jobs["rows"] = rows
+        raise PushError(problem + ", even with only the jobs holding devices")
+    low, high = devices, len(rows) - 1  # `low` fits, `high + 1` does not.
+    while low < high:
+        middle = (low + high + 1) // 2
+        if keep_first(middle) is None:
+            low = middle
+        else:
+            high = middle - 1
+    keep_first(low)
+    jobs["omitted"] = jobs.get("omitted", 0) + len(rows) - low
+    sys.stderr.write("gpumon-slurm-push: left out {} more job records: {}\n".format(len(rows) - low, problem))
+    return envelope
+
+
 def build_envelope(config, sections, telemetry_path, now):
     if not isinstance(sections, dict):
         raise PushError("the sections file must be a JSON object")
@@ -781,7 +927,7 @@ def build_envelope(config, sections, telemetry_path, now):
                 "sections": kept}
     if telemetry_path is not None:
         envelope["telemetry"] = load_telemetry(telemetry_path, now, max_age)
-    return envelope
+    return fit(envelope)
 
 
 def read_secret(path):

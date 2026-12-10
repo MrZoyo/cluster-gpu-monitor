@@ -36,7 +36,10 @@ python3 gpumon_slurm_push.py collect --config push.json --output /var/lib/gpumon
 `send` builds the envelope, gzips it, signs it with the shared secret and posts it. TLS is
 verified, redirects and ambient proxies are not followed, and any failure exits non-zero. A
 section older than `max_section_age_seconds` (accounting: plus `accounting_interval_seconds`) is
-sent marked failed. Every section read from the sections file passes the allowlist and the warning
+sent marked failed. Before sending, `send` checks the envelope against GPU Monitor's limits, mirrored
+in the script: 8 MiB of JSON, 2 MiB compressed, the number of JSON values, and an upper bound of the
+snapshot the Monitor builds from it (8 MiB). If it is over, it leaves out more job records, lowest
+rank first and never one holding devices, adds them to `omitted` and says so on standard error. Every section read from the sections file passes the allowlist and the warning
 filter again first, so a file written by an older version or edited by hand sends nothing more.
 
 ```sh

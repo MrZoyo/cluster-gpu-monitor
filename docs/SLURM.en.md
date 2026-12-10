@@ -169,7 +169,10 @@ jobs asking for devices, other jobs that are not pending, other pending jobs. Th
 comes as `omitted` in the `jobs` section, reaches the snapshot and the overview API
 (`sources.jobs.omitted`), and the page says "N more jobs not shown" above the job list. Every job
 holding devices is present, so card attribution and idle tracking stay valid; only when those jobs
-alone exceed the limit is the `jobs` section sent as failed. A section with
+alone exceed the limit is the `jobs` section sent as failed. Before sending, the sender also checks
+the Monitor's limits (8 MiB of JSON, 2 MiB compressed, the number of JSON values, an upper bound of
+the 8 MiB snapshot) and leaves out more jobs in the same order rather than send an envelope the
+Monitor would refuse. A section with
 `ok = false` counts as a failed source; without records that part stays empty and failed; if it still carries the last good records the sender kept,
 they are used. Without node, job and partition records the whole push is rejected and the previous
 snapshot stays. In the digest, `index` is the Slurm device index of the
