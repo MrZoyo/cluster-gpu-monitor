@@ -21,7 +21,7 @@ from typing import Annotated, Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, field_validator, model_validator
 
 from .accounting import SACCT_FIELDS, TERMINAL_STATES, parse_sacct
-from .model import MAX_SNAPSHOT_BYTES, ClusterID, FinishedJob, Job, Node, Partition, Snapshot
+from .model import MAX_SNAPSHOT_BYTES, ClusterID, FinishedJob, GresName, Job, Node, Partition, Snapshot
 
 PARSER = "v0.0.45"
 SLURM_OUTPUT_LIMIT = 16 * 1024 * 1024
@@ -75,7 +75,6 @@ wait "$!"
 LOG = logging.getLogger(__name__)
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 SAFE_NODE = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
-GresName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
 Vendor = Literal["nvidia", "ppu"]
 PCI_BUS = re.compile(r"(?:[\da-f]{4}|[\da-f]{8}):[\da-f]{2}:[\da-f]{2}\.[0-7]", re.IGNORECASE)
 ROW_MODELS = {

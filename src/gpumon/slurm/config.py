@@ -12,8 +12,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictStr, fi
 
 from ..config import ROOT
 from ..models import LocalizedShortText
-from .model import ClusterID
-from .source import GresName
+from .model import ClusterID, GresName
 
 DOC_KEYS = ("guide", "queue", "idle", "accounting")
 MAX_DOC_URL_LENGTH = 2048

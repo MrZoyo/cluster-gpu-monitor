@@ -620,3 +620,14 @@ def test_long_raw_strings_are_never_split(monkeypatch, field):
     else:
         _normalize(_raw(jobs=[job]))
     assert all(length <= MAX_FIELD_CHARS for length in split)
+
+
+def test_the_web_process_config_does_not_load_the_source_service():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = "import sys, gpumon.slurm.config; assert 'gpumon.slurm.source' not in sys.modules, 'source loaded'"
+    src = str(Path(__file__).parents[1] / "src")
+    subprocess.run([sys.executable, "-c", code], check=True, env={**os.environ, "PYTHONPATH": src})

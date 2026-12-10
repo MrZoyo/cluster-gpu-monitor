@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 
+GresName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
 ClusterID = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")]
 Identifier = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[^/\x00-\x1f\x7f]+$")]
 Label = Annotated[str, Field(max_length=512)]

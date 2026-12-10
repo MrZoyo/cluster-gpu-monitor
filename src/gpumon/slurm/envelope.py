@@ -13,9 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .accounting import parse_sacct
 from .config import ClusterSettings
-from .model import ClusterID, Snapshot, Time
+from .model import ClusterID, GresName, Snapshot, Time
 from .source import (
-    MAX_CARDS_PER_NODE, MAX_JOB_NODE_NAMES, MAX_NODES, MAX_ROWS, SLURM_COMMANDS, SLURM_OUTPUT_LIMIT, GresName, SourceConfig,
+    MAX_CARDS_PER_NODE, MAX_JOB_NODE_NAMES, MAX_NODES, MAX_ROWS, SLURM_COMMANDS, SLURM_OUTPUT_LIMIT, SourceConfig,
     NameBudget, SnapshotTooLarge, SourceError, _cards, _metric, build_snapshot, normalize_section, slurm_section, telemetry_state,
     validate_rows,
 )
