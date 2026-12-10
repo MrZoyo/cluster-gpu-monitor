@@ -11,8 +11,9 @@ allowlist of raw fields and GPU Monitor normalizes them. See [push mode](../../d
 `scontrol show partitions`, `squeue --states=all`, all with `--json=v0.0.45`, and an optional
 bounded `sacct`), each with a timeout and an output cap and a scrubbed environment. It keeps only
 the fields GPU Monitor reads; command lines, working directories, scripts, environment and output
-paths are dropped. It writes the result atomically with mode 0640. A query that fails keeps its
-last good records, marked failed.
+paths are dropped. It writes the result atomically with mode 0640. A query that fails, including
+one that exits 0 but whose JSON lists errors, keeps its last good records and their time, marked
+failed, and `collect` exits non-zero.
 
 ```sh
 python3 gpumon_slurm_push.py collect --config push.json --output /var/lib/gpumon-slurm-push/sections.json
@@ -65,4 +66,5 @@ any job.
 [systemd/](systemd/) splits the work: `gpumon-slurm-collect.service` runs privileged with no route
 outside the cluster, and `gpumon-slurm-send.service` runs as an unprivileged `gpumon-push` user that
 can read the sections file and the secret but not Slurm. The timer starts the send unit every two
-minutes, which runs the collect unit first.
+minutes, which runs the collect unit first. The send unit only `Wants=` the collect unit, so a
+failed collect still lets it send the last good sections, marked failed.

@@ -215,6 +215,27 @@ def test_failed_and_old_sections_are_sent_as_failed(sender, tmp_path, monkeypatc
     assert not snapshot.jobs_complete
 
 
+def test_a_result_reporting_errors_keeps_the_last_good_records(sender, tmp_path, monkeypatch):
+    now = int(time.time())
+    clock = [now - 100]
+    monkeypatch.setattr(sender.time, "time", lambda: clock[0])
+    outputs = _outputs(tmp_path / "saved")
+    config = _config(tmp_path)
+    sections = tmp_path / "sections.json"
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)]) == 0
+    good = json.loads(sections.read_text())["jobs"]
+    # Slurm exits 0 but lists errors next to whatever records it still printed.
+    (outputs / "jobs.json").write_text(_envelope("jobs", [_job(99)], cluster=CLUSTER, errors=[{"error": "x"}]))
+    clock[0] = now
+    assert sender.main(["collect", "--config", str(config), "--output", str(sections), "--from-dir", str(outputs)]) == 1
+    collected = json.loads(sections.read_text())
+    assert collected["jobs"] == {**good, "ok": False}
+    envelope = sender.build_envelope(sender.load_config(str(config)), collected, None, now)
+    snapshot = normalize(Envelope.model_validate(envelope), _cluster(), now)
+    assert snapshot.sources["jobs"].model_dump() == {"state": "error", "at": now - 100}
+    assert "99" not in [job.id for job in snapshot.jobs]
+
+
 def test_unreadable_telemetry_is_sent_as_failed(sender, tmp_path):
     config = sender.load_config(str(_config(tmp_path)))
     now = int(time.time())

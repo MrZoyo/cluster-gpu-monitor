@@ -1,5 +1,6 @@
 # Signs the collected fields, adds the optional per-card digest and posts them to GPU Monitor.
-# Starting it first runs the collect step; a failed collect still sends, with its sections marked failed.
+# Starting it first runs the collect step. Wants= (not Requires=) lets it start when collect fails,
+# and After= still waits for the oneshot collect to finish, so the last good sections go out marked failed.
 [Unit]
 Description=Send Slurm state to GPU Monitor
 Wants=gpumon-slurm-collect.service

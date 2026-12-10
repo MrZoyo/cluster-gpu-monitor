@@ -197,10 +197,13 @@ def _text(value):
 
 
 def slurm_section(field, output, now):
-    """Keep a result's metadata, warning descriptions, error count and allowlisted records."""
+    """Keep a result's metadata, warning descriptions and allowlisted records."""
     result = json.loads(output)
     if not isinstance(result, dict):
         raise PushError("{} output is not a JSON object".format(field))
+    # GPU Monitor rejects a result with errors, so it counts as a failed query, even after exit status 0.
+    if result.get("errors"):
+        raise PushError("{} output reports errors".format(field))
     rows = result.get(field)
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise PushError("{} output has no records".format(field))
@@ -215,11 +218,9 @@ def slurm_section(field, output, now):
         ]
     else:
         descriptions = [None]
-    errors = result.get("errors")
     return {
         "at": now, "ok": True, "data_parser": _text(plugin.get("data_parser")), "cluster": _text(slurm.get("cluster")),
-        "warnings": descriptions, "errors": len(errors) if isinstance(errors, list) else int(bool(errors)),
-        "rows": [keep(row, TREES[field]) for row in rows],
+        "warnings": descriptions, "errors": 0, "rows": [keep(row, TREES[field]) for row in rows],
     }
 
 
