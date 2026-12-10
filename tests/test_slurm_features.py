@@ -147,3 +147,22 @@ def test_current_attempt_use_resets_idle_and_changes_both_thresholds():
     assert (state["state"], state["seconds"]) == ("in_use", 0)
     state = _idle(state, 11500, started_at=11450)
     assert (state["state"], state["seconds"]) == ("observing", 0)
+
+
+def test_the_first_valid_observation_decides_from_start_by_its_sample_time():
+    unknown = update_idle(None, started_at=100, ts=150, observed=None, max_gap_s=60)
+    assert unknown["state"] == "unknown" and unknown["_observed"] is False
+    # Observed at 300 from a sample taken at 140: within the gap of the start, so the short branch applies.
+    first = update_idle(unknown, started_at=100, ts=300, observed=False, max_gap_s=60, evidence_at=140)
+    assert first["_from_start"] is True and first["_observed"] is True
+    late = update_idle(unknown, started_at=100, ts=300, observed=False, max_gap_s=60, evidence_at=200)
+    assert late["_from_start"] is False
+    # Without a sample time the observation dates from the snapshot, as before.
+    assert update_idle(None, started_at=100, ts=150, observed=False, max_gap_s=60)["_from_start"] is True
+    assert update_idle(None, started_at=100, ts=170, observed=False, max_gap_s=60)["_from_start"] is False
+
+
+def test_state_stored_before_observations_were_recorded_is_not_decided_again():
+    legacy = {"state": "unknown", "seconds": None, "_started_at": 100, "_last_ts": 150, "_idle_since": None,
+              "_from_start": False, "_used_before": False}
+    assert update_idle(legacy, started_at=100, ts=200, observed=False, max_gap_s=60, evidence_at=140)["_from_start"] is False

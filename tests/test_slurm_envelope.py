@@ -423,6 +423,40 @@ def test_a_cluster_interval_sets_the_idle_gap(tmp_path):
         SlurmSettings(clusters=[_inbox_cluster(interval_s=300)])
 
 
+def _never_used(tmp_path, *, lag, phase, started_before=0, hours=2.5):
+    """Push every 120 s for a job that never uses its cards; return the idle states seen, in order."""
+    from test_slurm_source import _slurm_value
+
+    cluster = _inbox_cluster(idle_enabled=True, card_memory=False, idle_uses_memory=False, jobs_complete=True,
+                             interval_s=120)
+    cfg, store = _idle_store(tmp_path, cluster)
+    start = NOW - started_before
+    seen = []
+    ts = NOW + phase
+    while ts < NOW + hours * 3600:
+        raw = _raw(jobs=[_job(start_time=_slurm_value(start))], collected_at=ts,
+                   telemetry=_telemetry({"node001": _cards(4, compute=0.0, memory=False, sampled_at=ts - lag)}, at=ts - lag))
+        for section in raw["sections"].values():
+            section["at"] = ts - 2
+        store.ingest(_normalize(raw, cluster, ts), cluster, cfg)
+        state = store.latest("example-slurm")[2]["41"]["state"]
+        if not seen or seen[-1] != state:
+            seen.append(state)
+        ts += 120
+    return seen
+
+
+@pytest.mark.parametrize("lag", [0, 60, 90, 130, 150])
+def test_a_job_that_never_used_its_cards_reaches_would_cancel_in_push_mode(tmp_path, lag):
+    for phase in (10, 70, 110):
+        seen = _never_used(tmp_path / str(phase), lag=lag, phase=phase)
+        assert seen[-2:] == ["warning", "would_cancel"], (phase, seen)
+
+
+def test_a_job_first_observed_long_after_its_start_is_not_counted_from_start(tmp_path):
+    assert _never_used(tmp_path, lag=60, phase=10, started_before=3 * 3600)[-1] == "observing"
+
+
 def test_overview_reports_card_memory():
     from gpumon.slurm.view import overview
 

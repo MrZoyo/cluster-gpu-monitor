@@ -108,7 +108,9 @@ the idle timer: every card of the job needs a sample newer than the one last cou
 so the same sample repeated is no new observation. By default the module is conservative: any non-zero compute utilization or memory
 use on any card counts as use. With `idle_uses_memory = false` on a cluster, only compute
 utilization counts, and missing memory readings do not stop the timer. A job enters the never-used 30/60-minute branch only if its first valid
-zero-use sample arrives within two snapshot intervals of the job start. The snapshot interval is
+observation (rounds that stayed unknown before it do not count) shows zero use and was sampled within
+two snapshot intervals of the job start; a push cluster dates it by its oldest card sample, a pulled
+cluster by the snapshot time. The snapshot interval is
 `poll_interval_s` unless the cluster sets its own `interval_s`. A job that has been observed
 in use enters the 60/120-minute branch. A missing sample or an attribution conflict interrupts the
 continuous count. Both levels are shown on the page only.

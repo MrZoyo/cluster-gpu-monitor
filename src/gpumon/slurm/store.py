@@ -229,8 +229,10 @@ def _idle(snapshot, placements_now, cards, previous, prev_ts, settings, cluster)
                 for key, card in mapped):
             observed = any(card.compute_pct > 0 or (memory and card.memory_used_mib > 0) for _, card in mapped)
             used = {key: card.sampled_at for key, card in mapped}
-        result[job.id] = update_idle(previous.get(job.id), started_at=job.started_at,
-                                     ts=snapshot.collected_at, observed=observed, max_gap_s=2 * interval)
+        # A pushed observation dates from its oldest sample, which may be well before the envelope.
+        evidence_at = min(used.values()) if cluster.inbox and observed is not None and used else None
+        result[job.id] = update_idle(previous.get(job.id), started_at=job.started_at, ts=snapshot.collected_at,
+                                     observed=observed, max_gap_s=2 * interval, evidence_at=evidence_at)
         result[job.id]["_seen_at"] = snapshot.collected_at
         if observed is not None or not legacy:
             result[job.id]["_samples"] = used
