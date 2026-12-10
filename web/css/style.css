@@ -2641,19 +2641,28 @@ body[data-theme="light"] .cluster-block { background: #f9f6ee; }
   :lang(en) .command-figures .util-legend > .util-scale { width: 300px; }
 }
 
-/* 首页 ≤760：读数标签换行显示完整，不用省略号（中英文都适用；宽屏版面不变） */
+/* 首页与 PAI 页头 ≤760：读数标签换行显示完整，不用省略号（中英文都适用；宽屏版面不变） */
 @media (max-width: 760px) {
   .home-stats .mini-metric > span,
   .home-stats .pai-estimate-home .pai-estimate-heading,
-  .home-stats .pai-estimate-home .pai-estimate-heading > span { white-space: normal; overflow: visible; text-overflow: clip; word-break: keep-all; overflow-wrap: anywhere; }
-  .home-stats .pai-estimate-home .pai-estimate-heading { height: auto; align-items: flex-start; }
+  .home-stats .pai-estimate-home .pai-estimate-heading > span,
+  .pai-estimate-kpi .pai-estimate-heading,
+  .pai-estimate-kpi .pai-estimate-heading > span { white-space: normal; overflow: visible; text-overflow: clip; word-break: keep-all; overflow-wrap: anywhere; }
+  .home-stats .pai-estimate-home .pai-estimate-heading,
+  .pai-estimate-kpi .pai-estimate-heading { height: auto; align-items: flex-start; }
 }
-/* 单卡页"各窗平均利用率"：窄屏上七个时间窗平分整行，读数下的比例条随列宽收窄，不撑出横向滚动 */
+/* 单卡页"各窗平均利用率"：表头与下面的读数同样右对齐（所有宽度），读起来是同一列；
+   窄屏上七个时间窗平分整行，读数下的比例条随列宽收窄，不撑出横向滚动 */
+.gpu-windows th { text-align: right; }
 @media (max-width: 760px) {
   .gpu-windows { table-layout: fixed; }
   .panel > .gpu-windows th, .panel > .gpu-windows td { padding-right: 6px; }
-  .gpu-windows th { text-align: right; }
   .gpu-windows .cellbar { min-width: 0; width: 100%; }
+}
+/* 单卡页的指标页签：窄屏上整齐折行，每个页签整段不断行，不靠横向滚动（滚动会把最后一个裁掉一半） */
+@media (max-width: 760px) {
+  .metric-switch { flex-wrap: wrap; gap: 4px; overflow: visible; max-width: none; }
+  .metric-switch button { flex: 0 0 auto; white-space: nowrap; }
 }
 /* "（估算）""(est.)" 这类后缀整体换行，不拆成"（估" / "算）" */
 .pai-estimate-tag { white-space: nowrap; }

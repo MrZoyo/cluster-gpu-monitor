@@ -462,6 +462,7 @@ window.UI = (function () {
     }
     chart.setOption({
       backgroundColor: "transparent",
+      textStyle: { fontFamily: theme.mono },
       tooltip,
       // 图例画成与曲线同形的短线段；只有一条线时不画图例（标题已说明）
       legend: { show: series.length > 1, type: "plain", top: 0, right: 0, icon: LEGEND_LINE, itemWidth: 14, itemHeight: 2, itemGap: 20,
@@ -498,10 +499,12 @@ window.UI = (function () {
     const chart = window.LiveDOM ? LiveDOM.chart(dom) : echarts.init(dom);
     chart.setOption({
       backgroundColor: "transparent",
+      // 图里的字（类目轴的用户名、轴名、刻度）都走等宽栈；中文用户名按回退栈落到系统中文字体
+      textStyle: { fontFamily: theme.mono },
       tooltip: { trigger: "axis", axisPointer: { type: "shadow" }, backgroundColor: theme.tooltipBg, borderColor: theme.tooltipBorder, textStyle: { color: cssVar("--ink", "#f7f7f7") } },
       grid: { left: 150, right: 24, top: 10, bottom: 30 },
-      xAxis: { type: "value", name: opts.xName || "", nameTextStyle: { color: theme.text }, axisLabel: { color: theme.text, fontFamily: theme.mono, fontSize: 11 }, splitLine: { lineStyle: { color: theme.split, type: [2, 3] } } },
-      yAxis: { type: "category", data: labels, inverse: true, axisLabel: { color: theme.text }, axisLine: { lineStyle: { color: theme.axis } } },
+      xAxis: { type: "value", name: opts.xName || "", nameTextStyle: { color: theme.text, fontFamily: theme.mono }, axisLabel: { color: theme.text, fontFamily: theme.mono, fontSize: 11 }, splitLine: { lineStyle: { color: theme.split, type: [2, 3] } } },
+      yAxis: { type: "category", data: labels, inverse: true, axisLabel: { color: theme.text, fontFamily: theme.mono }, axisLine: { lineStyle: { color: theme.axis } } },
       series: [{ type: "bar", data: values, itemStyle: { color: opts.color || theme.bar }, barMaxWidth: 22 }],
     });
     return chart;

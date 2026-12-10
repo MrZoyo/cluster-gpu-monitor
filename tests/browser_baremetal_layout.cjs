@@ -39,6 +39,13 @@ const avgMulti = { windows: Object.fromEntries(windows.map((w) => [w, [
   ...hosts.map((h) => ({ host: h.key, avg: 40, coverage: 1 })),
   ...hosts.flatMap((h) => h.gpus.map((g) => ({ gpu_id: g.gpu_id, avg: 25, coverage: 1 }))),
 ]])) };
+const usersTop = { window: '24h', by: 'gpu_hours', cluster: 'demo', items: [
+  { username: 'demo-alice', gpu_hours: 71.9, distinct_gpus: 3, mem_gb_peak: 28.8 }, { username: '演示用户', gpu_hours: 24, distinct_gpus: 1, mem_gb_peak: 20 }] };
+const usersRanking = { window: '24h', total_users: 2, returned_users: 2, truncated: false, limit: 200,
+  machines: hosts.map((h) => ({ key: h.key, name: h.display_name, cluster_key: 'demo', capacity_group: 'demo' })),
+  users: [{ username: 'demo-alice', total: 96, by_machine: { 'demo-a': 48, 'demo-b': 48 } }, { username: '演示用户', total: 24, by_machine: { 'demo-a': 24 } }] };
+const topology = { clusters: [{ id: 1, key: 'demo', name: 'Demo cluster', capacity_group: 'demo', capacity_group_name: 'Demo', capacity_group_sort: 1, status: 'active',
+  hosts: hosts.map((h) => ({ key: h.key, display_name: h.display_name })) }] };
 const types = { '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.html': 'text/html' };
 
 (async () => {
@@ -59,7 +66,7 @@ const types = { '.js': 'application/javascript', '.css': 'text/css', '.svg': 'im
           '/api/overview': overview, '/api/collector/status': { hosts },
           '/api/health': { last_sample_age_s: 0, last_sample_ts: now },
           '/api/metrics/avg_multi': avgMulti,
-          '/api/metrics/series': series,
+          '/api/metrics/series': series, '/api/users/top': usersTop, '/api/users/ranking': usersRanking, '/api/topology': topology,
         }[p];
         if (!body && !p.startsWith('/api/slurm/')) unknown.add(p);
         return body ? route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) }) : route.fulfill({ status: 404, body: '' });
@@ -168,7 +175,70 @@ const types = { '.js': 'application/javascript', '.css': 'text/css', '.svg': 'im
       assert.equal(await page.locator('.gpu-windows th').count(), 7);
       assert.equal(await page.locator('.gpu-windows .cellbar').count(), 7);
       assert.equal(await overflow(page), 0, `gpu page 390 ${locale}`);
+      // Metric tabs wrap as whole buttons onto tidy rows: none cut off, none broken over two lines, no sideways scrolling.
+      const tabs = await page.evaluate(() => {
+        const sw = document.querySelector('.metric-switch'), box = sw.getBoundingClientRect();
+        const rects = [...sw.children].map((b) => b.getBoundingClientRect());
+        return { n: rects.length, inside: rects.every((r) => r.left >= box.left - 0.5 && r.right <= box.right + 0.5 && r.right <= innerWidth),
+          heights: [...new Set(rects.map((r) => Math.round(r.height)))].length, scroll: sw.scrollWidth - sw.clientWidth };
+      });
+      assert.deepEqual(tabs, { n: 5, inside: true, heights: 1, scroll: 0 }, `gpu tabs 390 ${locale}`);
       assert.deepEqual(page.errors, []);
+      await page.close();
+    }
+
+    // GPU page time-window table: headings line up with the readings under them at every width.
+    for (const width of [1440, 390]) {
+      const page = await open({ width, locale: 'en', hash: '#/baremetal/gpu/11' });
+      const offsets = await page.evaluate(() => {
+        const ths = [...document.querySelectorAll('.gpu-windows tr:first-child th')], tds = [...document.querySelectorAll('.gpu-windows tr:nth-child(2) td')];
+        return ths.map((th, i) => { const r = document.createRange(); r.selectNodeContents(th);
+          return Math.round(r.getBoundingClientRect().right - tds[i].querySelector('.cellbar').getBoundingClientRect().right); });
+      });
+      assert.deepEqual(offsets, [0, 0, 0, 0, 0, 0, 0], `gpu window headings ${width}`);
+      await page.close();
+    }
+
+    // PAI header on a phone: the estimate label wraps in full ("（估算）" whole), no ellipsis.
+    for (const locale of ['zh', 'en']) {
+      const page = await open({ width: 390, locale, hash: '#/pai' });
+      const label = await page.evaluate(() => {
+        const span = document.querySelector('.pai-head .pai-estimate-kpi .pai-estimate-heading > span');
+        const tag = document.createRange(); tag.selectNodeContents(span.querySelector('.pai-estimate-tag'));
+        return { fits: span.scrollWidth <= span.clientWidth, ellipsis: getComputedStyle(span).textOverflow === 'ellipsis',
+          tagLines: new Set([...tag.getClientRects()].map((r) => Math.round(r.top))).size };
+      });
+      assert.deepEqual(label, { fits: true, ellipsis: false, tagLines: 1 }, `pai estimate label 390 ${locale}`);
+      assert.equal(await overflow(page), 0);
+      assert.deepEqual(page.errors, []);
+      await page.close();
+    }
+
+    // Bar charts (cluster top users, user ranking): category axis (user names), axis name, ticks and legend use the web font too.
+    for (const [hash, selector] of [['#/baremetal/cluster/demo', '.panel .chart[style*="260px"]'], ['#/baremetal/ranking', '.panel .chart']]) {
+      const page = await open({ width: 1440, locale: 'zh', hash });
+      await page.waitForSelector(selector + '[_echarts_instance_]');
+      const fonts = await page.evaluate((sel) => {
+        const option = echarts.getInstanceByDom(document.querySelector(sel + '[_echarts_instance_]')).getOption();
+        return [option.textStyle?.fontFamily, option.yAxis[0].axisLabel.fontFamily, option.xAxis[0].axisLabel.fontFamily,
+          option.xAxis[0].nameTextStyle.fontFamily, ...(option.legend || []).map((l) => l.textStyle.fontFamily)];
+      }, selector);
+      assert(fonts.length >= 4, hash);
+      for (const family of fonts) assert.match(family, /^"?IBM Plex Mono"?,/, `${hash}: ${family}`);
+      assert.deepEqual(page.errors, []);
+      await page.close();
+    }
+
+    // English counts: singular for one ("1 cluster", "1/1 GPU"), plural otherwise; Chinese unchanged.
+    {
+      const page = await open({ width: 1440, locale: 'en', hash: '#/baremetal' });
+      assert.match(await page.locator('.capacity-tabs').innerText(), /1 cluster · 16 GPUs/);
+      assert.deepEqual(await page.evaluate(() => [I18n.t('cards_seen', { seen: 1, expected: 1 }), I18n.t('cards_seen', { seen: 7, expected: 8 }),
+        I18n.t('cluster_index_machines', { n: 2, m: 1 }), I18n.t('host_offline_n', { n: 1 })]),
+        ['1/1 GPU', '7/8 GPUs', '2 clusters · 1 GPU', 'Offline (1 fail)']);
+      await page.evaluate(() => I18n.setLocale('zh'));
+      assert.deepEqual(await page.evaluate(() => [I18n.t('cards_seen', { seen: 1, expected: 1 }), I18n.t('cluster_index_machines', { n: 1, m: 8 })]),
+        ['1/1 GPU', '1 集群 · 8 GPU']);
       await page.close();
     }
 
@@ -198,6 +268,6 @@ const types = { '.js': 'application/javascript', '.css': 'text/css', '.svg': 'im
       await page.close();
     }
     assert.deepEqual([...unknown], []);
-    console.log('PASS: html lang, web font in page and chart text, host readings and legend at 1024–1440, fixed host cards with hover/click, host page 390 without overflow, home reading layout and long-number fallback');
+    console.log('PASS: html lang, web font in page and chart text, host readings and legend at 1024–1440, fixed host cards with hover/click, host page 390 without overflow, home reading layout and long-number fallback, GPU page tabs and table, PAI label at 390, bar-chart fonts, English counts');
   } finally { await browser.close(); }
 })().catch((error) => { console.error(error); process.exit(1); });

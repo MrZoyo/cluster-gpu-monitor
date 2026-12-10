@@ -229,7 +229,7 @@ window.I18n = {
       'offline_duration': 'Offline for {duration}',
       'offline_duration_unknown': 'Offline · duration unknown',
       'offline_duration_hint': 'Duration estimated from the last successful response',
-      'offline_n_times': 'Offline ({n} fails)',
+      'offline_n_times': 'Offline ({n} {n:fail|fails})',
       'planned': 'Planned',
       'idle': 'Idle',
       'held': 'Held',
@@ -292,12 +292,12 @@ window.I18n = {
 
       // Host Row
       'host_system_info': 'CPU {cpu} · load {load} · Memory {mem_used}/{mem_total}',
-      'host_planned_info': '{gpu_model} · Planned {count} GPUs',
+      'host_planned_info': '{gpu_model} · Planned {count} {count:GPU|GPUs}',
       'no_system_data': 'No System Data',
-      'cards_seen': '{seen}/{expected} GPUs',
+      'cards_seen': '{seen}/{expected} {expected:GPU|GPUs}',
 
       // Cluster View
-      'cluster_index_machines': '{n} clusters · {m} GPUs',
+      'cluster_index_machines': '{n} {n:cluster|clusters} · {m} {m:GPU|GPUs}',
       'view_cluster_detail': 'View {name} details (host arrays · utilization trends · top users)',
 
       // Capacity Domain
@@ -322,7 +322,7 @@ window.I18n = {
       'health_data_age': 'Data {time}',
       'health_host_online': 'online',
       'health_host_offline': 'offline',
-      'health_cards': '{seen}/{expected} GPUs',
+      'health_cards': '{seen}/{expected} {expected:GPU|GPUs}',
 
       // Cluster View
       'cluster_not_found': 'Cluster Not Found',
@@ -339,7 +339,7 @@ window.I18n = {
       'host_load_cores': 'load1 / cores',
       'host_memory': 'Memory',
       'host_status': 'Status',
-      'host_offline_n': 'Offline ({n} fails)',
+      'host_offline_n': 'Offline ({n} {n:fail|fails})',
       'host_last_error': 'Last error: ',
       'host_gpu_title': 'GPUs (click for per-GPU trends)',
       'host_planned_note': 'This device is reserved. Data collection will start once SSH/root access is ready.',
@@ -375,15 +375,15 @@ window.I18n = {
       'ranking_note': 'Same username aggregated across machines. Colors by capacity group family, same cluster uses similar hues. Click legend to hide devices. Change time window in topbar to adjust range.',
       'ranking_gpu_hours': 'GPU·hours',
       'ranking_no_usage': 'No usage',
-      'ranking_others_sum': '{n} others total',
+      'ranking_others_sum': '{n} {n:other|others} total',
       'ranking_rank': '#',
       'ranking_user': 'User',
       'ranking_total': 'Total GPU·h',
-      'ranking_collapse': 'Collapse by cluster (currently {n} cols)',
-      'ranking_expand': 'Expand to per-host ({n} hosts)',
+      'ranking_collapse': 'Collapse by cluster (currently {n} {n:col|cols})',
+      'ranking_expand': 'Expand to per-host ({n} {n:host|hosts})',
       'ranking_detail_expanded': 'Detail · Grouped by Capacity / Cluster (GPU·hours, cross-device)',
       'ranking_detail_collapsed': 'Detail · Aggregated by Capacity / Cluster (GPU·hours)',
-      'ranking_collapsed_note': 'Many machines ({n} hosts), collapsed by cluster to avoid overflow. Click button above to expand to per-host.',
+      'ranking_collapsed_note': 'Many machines ({n} {n:host|hosts}), collapsed by cluster to avoid overflow. Click button above to expand to per-host.',
 
       // Demo Banner
       'demo_banner_title': 'Demo Site',
@@ -392,10 +392,13 @@ window.I18n = {
     }
   },
 
+  // 参数写成 {n}；英文计数名词写成 {n:cluster|clusters}，按 n 是否为 1 取单数或复数（中文文案不用）。
   t(key, params) {
     const text = this.dict[this.locale][key] || key;
     if (!params) return text;
-    return text.replace(/\{(\w+)\}/g, (_, k) => params[k] ?? '');
+    return text
+      .replace(/\{(\w+):([^|{}]*)\|([^{}]*)\}/g, (_, k, one, many) => (Number(params[k]) === 1 ? one : many))
+      .replace(/\{(\w+)\}/g, (_, k) => params[k] ?? '');
   },
 
   // inventory 自定义文案支持旧字符串和 {locale: text} 两种形状。

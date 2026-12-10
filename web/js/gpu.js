@@ -57,7 +57,7 @@ window.Views.gpu = (function () {
 
     // 指标切换 + 时序
     const chartPanel = el("div", { class: "panel" });
-    const switcher = el("div", { class: "win-switch", style: "margin-bottom:10px" });
+    const switcher = el("div", { class: "win-switch metric-switch", style: "margin-bottom:10px" });
     const dom = el("div", { class: "chart" });
     chartPanel.appendChild(el("h3", {}, [I18n.t('gpu_series_title', { window: w })]));
     chartPanel.appendChild(switcher);

@@ -37,6 +37,8 @@ window.PaiUI = (() => {
     ]);
   }
   const plural = (n, zh, en) => t(`${n} ${zh}`, `${n} ${en}${n === 1 ? "" : "s"}`);
+  // 英文计数："1 GPU" / "2 GPUs"；n 可以是已格式化的字符串（"—" 按复数）
+  const nouns = (n, one, many = one + "s") => `${n} ${Number(n) === 1 ? one : many}`;
   const dur = (sec) => {
     if (sec == null) return "—";
     const m = Math.floor(sec / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
@@ -201,16 +203,16 @@ window.PaiUI = (() => {
         // 配额总量：只有“不接受闲时资源”时才能确定当前配置放不下；策略未知时只是风险。
         if (req != null && cap != null && req > cap) w.blockers.push(forbidden
           ? { kind: "quota", level: "hard", text: t(`申请 ${gpus(req)} 卡 > 配额 ${w.quota} 容量 ${gpus(cap)} 卡，且提交时选了“不接受闲时资源”：当前配置放不下`,
-              `Requests ${gpus(req)} GPUs > quota ${w.quota} capacity ${gpus(cap)} and idle resources are forbidden: cannot fit the current configuration`) }
+              `Requests ${nouns(gpus(req), "GPU")} > quota ${w.quota} capacity ${gpus(cap)} and idle resources are forbidden: cannot fit the current configuration`) }
           : known ? { kind: "quota", level: "info", text: t(`申请 ${gpus(req)} 卡 > 配额 ${w.quota} 容量 ${gpus(cap)} 卡：只能等闲时资源（已选“${strategyText(w.strategy)}”）`,
-              `Requests ${gpus(req)} GPUs > quota ${w.quota} capacity ${gpus(cap)}: waits for idle resources (${strategyText(w.strategy)})`) }
+              `Requests ${nouns(gpus(req), "GPU")} > quota ${w.quota} capacity ${gpus(cap)}: waits for idle resources (${strategyText(w.strategy)})`) }
           : { kind: "quota", level: "risk", text: t(`申请 ${gpus(req)} 卡 > 配额 ${w.quota} 容量 ${gpus(cap)} 卡：配额内放不下，只能等闲时资源；提交策略未取得，若选了“不接受闲时资源”将一直排队`,
-              `Requests ${gpus(req)} GPUs > quota ${w.quota} capacity ${gpus(cap)}: needs idle resources; strategy unknown, stays queued if idle resources are forbidden`) });
+              `Requests ${nouns(gpus(req), "GPU")} > quota ${w.quota} capacity ${gpus(cap)}: needs idle resources; strategy unknown, stays queued if idle resources are forbidden`) });
         // 单 Pod 规格：DLC 用 worker 规格（总卡数可能是多 Pod 之和），DSW 是单实例。
         const pods = w.WorkloadType === "dsw" ? (req != null ? [{ type: "DSW", gpu: req }] : []) : w.specs;
         pods.filter((sp) => maxNodeGpu && num(sp.gpu) > maxNodeGpu).forEach((sp) => w.blockers.push({ kind: "node", level: forbidden ? "hard" : "risk",
           text: t(`${sp.type} 单个 Pod 申请 ${gpus(sp.gpu)} 卡 > 本配额节点单机 ${maxNodeGpu} 卡：这些节点都放不下` + (forbidden ? "，且不接受闲时资源" : "；闲时资源节点规格未核实"),
-            `${sp.type} pod requests ${gpus(sp.gpu)} GPUs > ${maxNodeGpu} per node in this quota` + (forbidden ? " and idle resources are forbidden" : "; idle-resource specs unverified")) }));
+            `${sp.type} pod requests ${nouns(gpus(sp.gpu), "GPU")} > ${maxNodeGpu} per node in this quota` + (forbidden ? " and idle resources are forbidden" : "; idle-resource specs unverified")) }));
         if (w.WorkloadType === "dlc" && !w.job) w.blockers.push({ kind: "platform", level: "info", text: t("任务详情尚未取得：单 Pod 规格与提交策略未知", "Job detail not fetched yet: pod spec and strategy unknown") });
       }
       w.blocked = w.blockers.some((b) => b.level === "hard");
@@ -629,7 +631,7 @@ window.PaiUI = (() => {
   }
 
   const taskMeanHint = (sum) => t(`运行任务中 ${sum.task_measured_gpus || 0} 张 GPU 的新鲜指标，每卡等权；含闲时任务，缺测不计零`,
-    `Fresh metrics from ${sum.task_measured_gpus || 0} GPUs in running tasks, weighted equally per GPU; includes idle-time tasks, excludes missing values`);
+    `Fresh metrics from ${nouns(sum.task_measured_gpus || 0, "GPU")} in running tasks, weighted equally per GPU; includes idle-time tasks, excludes missing values`);
   const clusterMeanHint = (sum) => t(`监控工作空间的任务 GPU 计算之和 ÷ 自有池 ${gpus(sum.physical_gpus)} 张物理卡；含池内借用，不增加容量。仅任务/指标完整且数量不超容量时折算；不是可逐卡核实的全池实测值。`,
     `Monitored workspace workload compute / ${gpus(sum.physical_gpus)} owned physical GPUs, including borrowing without adding capacity. Estimated only with complete workload metrics and consistent counts; not a fully mapped physical measurement.`);
 
@@ -645,20 +647,20 @@ window.PaiUI = (() => {
       if(r.code === "non_running_allocations" && r.tasks?.length && r.tasks.reduce((n,w)=>n+(num(w.gpus)||0),0) === r.gpus) {
         const byState = new Map();
         r.tasks.forEach(w=>{const state=w.scheduled === false ? t("未调度","unscheduled") : taskState(w.status);byState.set(state,(byState.get(state)||0)+(num(w.gpus)||0));});
-        return [...byState].map(([state,count])=>({code:r.code,text:t(`${gpus(count)} 张卡${state}`,`${gpus(count)} GPUs ${state}`)}));
+        return [...byState].map(([state,count])=>({code:r.code,text:t(`${gpus(count)} 张卡${state}`,`${nouns(gpus(count), "GPU")} ${state}`)}));
       }
       const count = gpus(r.gpus), compact = {
-        non_running_allocations:t(`${count} 张卡占用状态待确认`,`${count} GPUs with unconfirmed allocation state`),
-        missing_compute:t(`${count} 张卡缺指标`,`${count} GPUs missing metrics`),
+        non_running_allocations:t(`${count} 张卡占用状态待确认`,`${nouns(count, "GPU")} with unconfirmed allocation state`),
+        missing_compute:t(`${count} 张卡缺指标`,`${nouns(count, "GPU")} missing metrics`),
         extra_compute:t(`多出 ${count} 条 GPU 指标`,`${count} extra GPU metrics`),
-        retained_allocations:t(`${count} 张卡状态待确认`,`${count} GPUs awaiting confirmation`),
-        unlisted_allocations:t(`${count} 张卡的任务未列出`,`${count} GPUs with unlisted workloads`),
+        retained_allocations:t(`${count} 张卡状态待确认`,`${nouns(count, "GPU")} awaiting confirmation`),
+        unlisted_allocations:t(`${count} 张卡的任务未列出`,`${nouns(count, "GPU")} with unlisted workloads`),
         source_unavailable:t(`${r.sources?.length || "—"} 项关键来源未就绪`,`${r.sources?.length || "—"} required sources unavailable`),
         capacity_unknown:t("物理容量待确认","Physical capacity unconfirmed"),
-        unknown_gpu_count:t(`${r.tasks?.length || "—"} 个任务卡数未知`,`${r.tasks?.length || "—"} workloads with unknown GPU counts`),
-        over_capacity:t(`${count} 张卡超出物理容量`,`${count} GPUs over capacity`),
-        mapping_conflict:t(`${r.nodes?.length || "—"} 个节点映射冲突`,`${r.nodes?.length || "—"} nodes with mapping conflicts`),
-        shared_cards:t(`${count} 张卡映射重叠`,`${count} GPUs with overlapping mappings`),
+        unknown_gpu_count:t(`${r.tasks?.length || "—"} 个任务卡数未知`,`${nouns(r.tasks?.length || "—", "workload")} with unknown GPU counts`),
+        over_capacity:t(`${count} 张卡超出物理容量`,`${nouns(count, "GPU")} over capacity`),
+        mapping_conflict:t(`${r.nodes?.length || "—"} 个节点映射冲突`,`${nouns(r.nodes?.length || "—", "node")} with mapping conflicts`),
+        shared_cards:t(`${count} 张卡映射重叠`,`${nouns(count, "GPU")} with overlapping mappings`),
       };
       return [{code:r.code,text:compact[r.code] || reasonLabel(r)}];
     }).sort((a,b)=> {
@@ -698,7 +700,7 @@ window.PaiUI = (() => {
       ontoggle:e=>{const live=current();if(e.newState === "closed"){live.tip._pinned=false;live.button.setAttribute("aria-expanded","false");}} }, [
       el("strong", {}, [label]),
       reasons.length ? el("ul", {class:"pai-estimate-detail-reasons"}, reasons.map(r=>el("li", {}, [reasonLabel(r),
-        r.tasks?.length ? el("small", {}, [r.tasks.map(w=>(w.name || w.id) + (w.gpus != null ? t(`（${gpus(w.gpus)} 卡）`, ` (${gpus(w.gpus)} GPUs)`) : "")
+        r.tasks?.length ? el("small", {}, [r.tasks.map(w=>(w.name || w.id) + (w.gpus != null ? t(`（${gpus(w.gpus)} 卡）`, ` (${nouns(gpus(w.gpus), "GPU")})`) : "")
           + (w.status ? " · " + taskState(w.status) : "")).join(" · ")]) : null]))) : null,
       el("p", {}, [clusterMeanHint(sum)]),
     ]);
@@ -799,7 +801,7 @@ window.PaiUI = (() => {
         "Borrowing unconfirmed: some borrowers are still unmapped, so GPUs shown as ? cannot be treated as idle.")]) : null,
       s.oversoldGpu ? el("div", { class: "pai-note oversold" }, [t(
         `${s.oversoldJobs} 个运行任务借用共 ${gpus(s.oversoldGpu)} 卡，已确认物理映射 ${s.borrowedMapped} 卡。`,
-        `${s.oversoldJobs} running workloads borrow ${gpus(s.oversoldGpu)} GPUs; ${s.borrowedMapped} have confirmed physical mappings. `), doc("idle")]) : null,
+        `${nouns(s.oversoldJobs, "running workload borrows", "running workloads borrow")} ${nouns(gpus(s.oversoldGpu), "GPU")}; ${s.borrowedMapped} ${Number(s.borrowedMapped) === 1 ? "has" : "have"} confirmed physical mappings. `), doc("idle")]) : null,
       methodDetails([
         t("每格一张物理卡，数字为最新计算利用率；显存可通过悬停或进入节点、任务详情查看。只有节点、任务和两种 Pod 视图新鲜一致、且没有未定位的运行任务时，确认未分配的卡才显示 0。",
           "One square per physical GPU showing the latest compute; memory is available on hover and in node or workload details. A confirmed unallocated GPU shows 0 only when nodes, workloads and both Pod views are fresh and consistent, with no unlocated running workload."),
@@ -965,7 +967,7 @@ window.PaiUI = (() => {
     }, [label, k && sortable && ui.sort === k ? (ui.desc ? " ↓" : " ↑") : ""])));
     const body = rows.map((w) => {
       const scheduled = num(w.scheduled_gpu), requested = num(w.requested_gpu);
-      const tip = w.measured ? t(`最新计算值 ${w.measured} 卡；近 10 分钟均值 <${LOW}% 的 ${w.low} 卡`, `${w.measured} GPUs with recent compute; ${w.low} with 10-min mean under ${LOW}%`) : "";
+      const tip = w.measured ? t(`最新计算值 ${w.measured} 卡；近 10 分钟均值 <${LOW}% 的 ${w.low} 卡`, `${nouns(w.measured, "GPU")} with recent compute; ${w.low} with 10-min mean under ${LOW}%`) : "";
       return el("tr", { "data-refresh-key": w.WorkloadId, class: w.unschedulable ? "pai-row-bad" : w.queued ? "pai-row-queued" : null }, [
         el("td", { "data-label": label("name") }, [el("div", { class: "pai-wl" }, [
           link(w.WorkloadName, href("workload", w.WorkloadId), "pai-wl-name"),
@@ -1083,11 +1085,11 @@ window.PaiUI = (() => {
       anyBreakdown ? quotaLegend() : null,
       el("div", { class: "pai-quotas" }, list.map((q) => {
         const cap = num(q.gpu_capacity), used = num(q.gpu_used), shown = quotaShown(q), root = q.isRoot;
-        const who = fold(q.direct.slice(0, MAX_CHIPS).map((u) => userChip(u, "", t(`${u.jobs} 个配额内任务直接提交到 ${q.quota_name}，共申请 ${gpus(u.gpus)} 卡`, `${u.jobs} in-quota workloads, ${gpus(u.gpus)} GPUs requested`))), q.direct.slice(MAX_CHIPS));
+        const who = fold(q.direct.slice(0, MAX_CHIPS).map((u) => userChip(u, "", t(`${u.jobs} 个配额内任务直接提交到 ${q.quota_name}，共申请 ${gpus(u.gpus)} 卡`, `${nouns(u.jobs, "in-quota workload")}, ${nouns(gpus(u.gpus), "GPU")} requested`))), q.direct.slice(MAX_CHIPS));
         if (num(q.childUsed) > 0) who.push(el("span", { class: "pai-user-chip child", title: t("子配额的用量合计，已包含在本配额中", "Subquota usage, included in this quota") },
           [t("子配额", "Subquotas"), el("b", {}, [gpus(q.childUsed)])]));
         if (q.borrowedBy.length) {
-          const lent = q.borrowedBy.slice(0, MAX_CHIPS).map((u) => userChip(u, "borrowed", t(`${u.quota} 配额的任务占用本配额节点上的 ${gpus(u.gpus)} 张卡`, `${u.quota} workloads use ${gpus(u.gpus)} GPUs on this quota's nodes`),
+          const lent = q.borrowedBy.slice(0, MAX_CHIPS).map((u) => userChip(u, "borrowed", t(`${u.quota} 配额的任务占用本配额节点上的 ${gpus(u.gpus)} 张卡`, `${u.quota} workloads use ${nouns(gpus(u.gpus), "GPU")} on this quota's nodes`),
             u.quota !== q.parent?.quota_name ? " · " + u.quota : null));
           who.push(el("span", { class: "pai-quota-label" }, [t("父配额占用", "Parent quota usage")]), ...fold(lent, q.borrowedBy.slice(MAX_CHIPS)));
         }
@@ -1160,7 +1162,7 @@ window.PaiUI = (() => {
     const flags = [];
     if (q.queued.length) flags.push(el("span", { class: "pai-chip " + (q.queued.some((w) => w.unschedulable) ? "bad" : "warn") }, [t(`排队 ${q.queued.length}`, `${q.queued.length} queued`)]));
     if (q.unhealthyNodes.length) flags.push(el("span", { class: "pai-chip bad" }, [t(`节点异常 ${q.unhealthyNodes.length}`, `${q.unhealthyNodes.length} unhealthy`)]));
-    if (q.lowDims) flags.push(el("span", { class: "pai-chip held", title: t(`已分配但近 10 分钟计算 <${LOW}% 的卡`, `Allocated GPUs with 10-min compute under ${LOW}%`) }, [t(`${q.lowDims} 卡计算<${LOW}%`, `${q.lowDims} GPUs <${LOW}%`)]));
+    if (q.lowDims) flags.push(el("span", { class: "pai-chip held", title: t(`已分配但近 10 分钟计算 <${LOW}% 的卡`, `Allocated GPUs with 10-min compute under ${LOW}%`) }, [t(`${q.lowDims} 卡计算<${LOW}%`, `${nouns(q.lowDims, "GPU")} <${LOW}%`)]));
     // 方向固定为“借入 / 借出”：借入 = 本配额任务使用别处闲时资源；借出 = 闲时任务使用本配额节点。
     // 根配额的借入与借出是同一笔池内借用，只标一次。
     if (q.isRoot && q.borrowingGpu) flags.push(oversoldChip(t(`池内闲时借用 ${gpus(q.borrowingGpu)} 卡`, `${gpus(q.borrowingGpu)} GPU${q.borrowingGpu === 1 ? "" : "s"} borrowed within the pool`)));
@@ -1352,11 +1354,11 @@ window.PaiUI = (() => {
         ]),
       ]),
       q.ancestorJobs.length ? note(t(`${q.ancestorJobs.length} 个父配额任务跑在本配额节点上，占 ${cs.ancestor} 卡；它们按提交配额计入 ${parentName} 的用量，这里按实际落点列出。`,
-        `${q.ancestorJobs.length} parent-quota workloads run on this quota's nodes (${cs.ancestor} GPUs); they count toward ${parentName} by submission and are listed here by placement.`)) : null,
+        `${nouns(q.ancestorJobs.length, "parent-quota workload runs", "parent-quota workloads run")} on this quota's nodes (${nouns(cs.ancestor, "GPU")}); they count toward ${parentName} by submission and are listed here by placement.`)) : null,
       q.lentJobs.length ? el("div", { class: "pai-note oversold" }, [t(`借出 ${cs.lent} 卡给 ${q.lentJobs.length} 个闲时任务；本配额需要时会被回收。`,
-        `${cs.lent} GPUs lent out to ${q.lentJobs.length} idle-time workloads; reclaimed when this quota needs them. `), doc("idle")]) : null,
+        `${nouns(cs.lent, "GPU")} lent out to ${nouns(q.lentJobs.length, "idle-time workload")}; reclaimed when this quota needs them. `), doc("idle")]) : null,
       q.borrowingJobs.length ? el("div", { class: "pai-note oversold" }, [t(`借入 ${gpus(q.borrowingGpu)} 卡：本配额 ${q.borrowingJobs.length} 个任务正使用其他配额的闲时资源；已计入任务占用，不增加本配额容量。`,
-        `Borrowing in ${gpus(q.borrowingGpu)} GPUs: ${q.borrowingJobs.length} of this quota's workloads use idle capacity elsewhere; counted as task GPUs without adding capacity. `), doc("idle")]) : null,
+        `Borrowing in ${nouns(gpus(q.borrowingGpu), "GPU")}: ${q.borrowingJobs.length} of this quota's workloads ${q.borrowingJobs.length === 1 ? "uses" : "use"} idle capacity elsewhere; counted as task GPUs without adding capacity. `), doc("idle")]) : null,
     ]));
     await quotaWeekPanel(root, q);
     if (!root.isConnected) return;
@@ -1389,7 +1391,7 @@ window.PaiUI = (() => {
     const sources = (m.sources || []).slice().sort((a, b) => (a.state === "ok") - (b.state === "ok") || a.name.localeCompare(b.name));
     const bad = sources.filter((s) => s.state !== "ok").length;
     const r = m.round || {};
-    const summary = [t(`采集来源 ${sources.length} 项`, `${sources.length} sources`),
+    const summary = [t(`采集来源 ${sources.length} 项`, `${nouns(sources.length, "source")}`),
       !sources.length ? t("等待来源，状态未知", "Waiting for sources; status unknown") : bad ? t(`${bad} 项异常`, `${bad} need attention`) : t("全部正常", "all healthy"),
       r.duration_s != null ? t(`上一轮 ${Number(r.duration_s).toFixed(1)} 秒 / ${r.calls} 次调用`, `last round ${Number(r.duration_s).toFixed(1)}s / ${r.calls} calls`) : null,
     ].filter(Boolean).join(" · ");
@@ -1425,6 +1427,7 @@ window.PaiUI = (() => {
     const chart = window.LiveDOM ? LiveDOM.chart(dom) : echarts.init(dom);
     chart.setOption({
       backgroundColor: "transparent", color: colors, animation: false,
+      textStyle: { fontFamily: cssVar("--mono", "monospace") },
       // richText 模式：Pod/GPU 维度来自云端，避免作为 HTML 渲染。
       tooltip: { trigger: "axis", renderMode: "richText", backgroundColor: cssVar("--tooltip-bg", "#141924"),
         borderColor: cssVar("--tooltip-border", "#2c3543"), textStyle: { color: ink },
@@ -1678,9 +1681,9 @@ window.PaiUI = (() => {
         (!root || Math.abs(r.quota_coverage_pct - (root.quota_coverage_pct || 0)) > 1);
       const coverageDetail = r.expected_quota_hours == null ? "" : t(
         `；应观测 ${rankNumber(r.expected_quota_hours)} 小时，已排除配额不存在的 ${rankNumber(r.absent_quota_hours)} 小时；采集失败仍计缺测`,
-        `; ${rankNumber(r.expected_quota_hours)} expected hours, excluding ${rankNumber(r.absent_quota_hours)} hours of known absence; collection failures remain missing`);
+        `; ${nouns(rankNumber(r.expected_quota_hours), "expected hour")}, excluding ${nouns(rankNumber(r.absent_quota_hours), "hour")} of known absence; collection failures remain missing`);
       const occTitle = t(`已观测用量 ${rankNumber(r.used_gpu_hours)} / 容量 ${rankNumber(r.capacity_gpu_hours)} GPU·小时；观测 ${rankNumber(r.observed_quota_hours)} 小时，覆盖 ${share(r.quota_coverage_pct)}`,
-        `Observed used ${rankNumber(r.used_gpu_hours)} / capacity ${rankNumber(r.capacity_gpu_hours)} GPU-hours; ${rankNumber(r.observed_quota_hours)} hours observed, ${share(r.quota_coverage_pct)} coverage`) + coverageDetail;
+        `Observed used ${rankNumber(r.used_gpu_hours)} / capacity ${rankNumber(r.capacity_gpu_hours)} GPU-hours; ${nouns(rankNumber(r.observed_quota_hours), "hour")} observed, ${share(r.quota_coverage_pct)} coverage`) + coverageDetail;
       const occSub = r.is_root ? t("资源池整体，含子配额", "Whole pool, incl. children")
         : r.expected_quota_hours === 0 ? t("该窗口内配额不存在", "Quota absent throughout this window")
         : ownCoverage ? (r.quota_coverage_pct > 0 ? t(`仅覆盖 ${share(r.quota_coverage_pct)}`, `Only ${share(r.quota_coverage_pct)} covered`) : t("该窗口无配额历史", "No quota history in this window"))
@@ -1690,7 +1693,7 @@ window.PaiUI = (() => {
           sub: data.quota_fresh ? null : t("快照陈旧", "Stale snapshot"),
           subTone: data.quota_fresh ? null : "warn",
           title: t(`最新快照；资源上已分配 ${rankNumber(r.current_allocated_gpu)} 卡，其中祖先配额任务占用 ${rankNumber(r.current_ancestor_allocated_gpu)} 卡。这不是闲时借用来源信息，也不是本 feature 的任务用量。`,
-            `Latest snapshot; ${rankNumber(r.current_allocated_gpu)} GPUs allocated, including ${rankNumber(r.current_ancestor_allocated_gpu)} used by ancestors. This is neither idle-time donor information nor feature task usage.`) });
+            `Latest snapshot; ${nouns(rankNumber(r.current_allocated_gpu), "GPU")} allocated, including ${rankNumber(r.current_ancestor_allocated_gpu)} used by ancestors. This is neither idle-time donor information nor feature task usage.`) });
       const direct = r.direct_gpu_hours ?? r.gpu_hours, via = r.root_attributed_gpu_hours || 0;
       let parts, extra = [];
       if (r.is_root) {
@@ -2003,7 +2006,7 @@ window.PaiUI = (() => {
     return el("div", { class: "pai-mini" }, items.map(([k, v]) => el("div", { class: "mini-metric" }, [el("span", {}, [k]), el("b", {}, [v])])));
   }
 
-  return { el, t, ui, LOW, isLow, num, pct, pct1, gpus, ago, clock, href, link, note, chip, typeChip, bar, prepare, cell, card, legend,
+  return { el, t, ui, LOW, isLow, num, pct, pct1, gpus, nouns, ago, clock, href, link, note, chip, typeChip, bar, prepare, cell, card, legend,
     header, slimHeader, kpis, taskMeanHint, clusterMeanHint, estimateMetric, tabs, panel, back, heatPanel, nodesPanel, workloadsPanel, workloadsTable, usersTable, quotasPanel, quotasTab, quotaDetail,
     sourcesPanel, docsPanel, queueBanner, healText, rankingPanel, strategyText, specText, dur, doc, oversoldChip, stateCell, nodeChips, OVERSOLD_TIP, drawSeries, metaList, miniMetrics, rangeText, conflictFlag };
 })();
@@ -2036,7 +2039,7 @@ window.Modules?.register({
   // 排行使用独立的周报时间窗，不用顶栏时间窗。
   ranking: { label: () => PaiUI.t("排行", "Ranking"), path: "/pai/ranking", active: (view, params) => params.tab === "ranking" },
   homeCard(root) {
-    const { el, t, note, chip, pct, ago } = PaiUI;
+    const { el, t, note, chip, pct, ago, nouns } = PaiUI;
     const { stat, strip } = Home;
     const pai = Home.card("pai-scope", "PAI", t("PAI 平台", "PAI platform"), t("配额 · 节点与单卡 · DSW / DLC 任务 · 用户", "Quotas · nodes & GPUs · DSW / DLC · users"), "/pai", t("进入 PAI →", "Open PAI →"));
     const loaded = API.paiOverview().then((raw) => {
@@ -2056,8 +2059,8 @@ window.Modules?.register({
         ]),
         strip(m.cardsFlat.map((c) => c.state === "free" ? "free" : c.compute ? c.compute.value : null)),
         note([t(`每格一张物理卡（${s.physical}）。`, `One square per physical GPU (${s.physical}). `),
-          s.oversoldGpu ? t(`闲时任务占用 ${s.oversoldGpu} 卡，已确认物理映射 ${s.borrowedMapped} 卡；属于图中自有池容量，不额外增加卡数。`, `Idle-time tasks occupy ${s.oversoldGpu} GPUs; ${s.borrowedMapped} have confirmed physical mappings. They belong to the owned pool and add no capacity. `) : "",
-          s.unmapped.length ? t(`${s.unmapped.length} 个配额内任务未关联到节点。`, `${s.unmapped.length} in-quota workloads lack node mapping.`) : ""].join("")),
+          s.oversoldGpu ? t(`闲时任务占用 ${s.oversoldGpu} 卡，已确认物理映射 ${s.borrowedMapped} 卡；属于图中自有池容量，不额外增加卡数。`, `Idle-time tasks occupy ${nouns(s.oversoldGpu, "GPU")}; ${s.borrowedMapped} ${Number(s.borrowedMapped) === 1 ? "has" : "have"} confirmed physical mappings. They belong to the owned pool and add no capacity. `) : "",
+          s.unmapped.length ? t(`${s.unmapped.length} 个配额内任务未关联到节点。`, `${nouns(s.unmapped.length, "in-quota workload lacks", "in-quota workloads lack")} node mapping.`) : ""].join("")),
       );
     }).catch(() => { if (root.isConnected) { if (!GM.refreshFailed?.(root)) PageRecovery.show(); pai.status.replaceChildren(chip("error")); pai.body.replaceChildren(note(t("PAI 快照读取失败", "Failed to read PAI snapshot"))); } });
     return { node: pai.node, loaded };

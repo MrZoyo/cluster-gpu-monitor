@@ -133,6 +133,8 @@ window.Views.ranking = (function () {
     const cv = (n, f) => (cs.getPropertyValue(n).trim() || f);
     const cText = cv("--chart-text", "#93a0b4"), cSplit = cv("--chart-split", "#212836");
     const cAxis = cv("--chart-axis", "#3a4453"), cInk = cv("--ink", "#eef2f8");
+    // 图里的字（用户名、轴名、图例里的机器名、刻度）统一走等宽栈；中文名按回退栈落到系统中文字体
+    const cMono = cv("--mono", "monospace");
     const chart = echarts.init(dom);
     const usernames = users.map((u) => u.username);
     // 段间 1px 分隔：机器多了以后相邻色块（同集群只差明度）会连成一片，看不出边界。
@@ -157,17 +159,18 @@ window.Views.ranking = (function () {
       }),
     }));
     chart.setOption({
+      textStyle: { fontFamily: cMono },
       tooltip: { trigger: "axis", axisPointer: { type: "shadow" },
         backgroundColor: cv("--tooltip-bg", "#141924"), borderColor: cv("--tooltip-border", "#2c3543"),
         textStyle: { color: cInk },
         confine: true,                  // 大集群下别把 tooltip 顶出屏幕
         formatter: rankTooltip },
-      legend: { type: "scroll", top: 0, left: 0, icon: "rect", itemWidth: 9, itemHeight: 9, itemGap: 18, itemStyle: { borderWidth: 0 }, textStyle: { color: cText, fontSize: 12 }, pageTextStyle: { color: cText } },
+      legend: { type: "scroll", top: 0, left: 0, icon: "rect", itemWidth: 9, itemHeight: 9, itemGap: 18, itemStyle: { borderWidth: 0 }, textStyle: { color: cText, fontSize: 12, fontFamily: cMono }, pageTextStyle: { color: cText, fontFamily: cMono } },
       grid: { left: 150, right: 30, top: 38, bottom: 30 },
-      xAxis: { type: "value", name: I18n.t('ranking_gpu_hours'), nameTextStyle: { color: cText },
-        axisLabel: { color: cText, fontFamily: cv("--mono", "monospace"), fontSize: 11 }, splitLine: { lineStyle: { color: cSplit, type: [2, 3] } } },
+      xAxis: { type: "value", name: I18n.t('ranking_gpu_hours'), nameTextStyle: { color: cText, fontFamily: cMono },
+        axisLabel: { color: cText, fontFamily: cMono, fontSize: 11 }, splitLine: { lineStyle: { color: cSplit, type: [2, 3] } } },
       yAxis: { type: "category", data: usernames, inverse: true,
-        axisLabel: { color: cText }, axisLine: { lineStyle: { color: cAxis } } },
+        axisLabel: { color: cText, fontFamily: cMono }, axisLine: { lineStyle: { color: cAxis } } },
       series,
     });
     chart.resize();  // 修复超宽屏初始化时尺寸计算错误
