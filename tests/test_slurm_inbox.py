@@ -373,3 +373,87 @@ def test_pull_loop_skips_inbox_clusters(tmp_path):
     store.init()
     assert collect_once(store, settings)
     assert store.latest("pulled")[0] is not None and store.latest(CLUSTER) == (None, False, {})
+
+
+# ── Guards for receiver properties ──────────────────────────────────────────
+
+
+def test_the_signature_holds_before_anything_is_decompressed(inbox, monkeypatch):
+    _, _, port = inbox
+    inflated = []
+    original = collector._inflate
+    monkeypatch.setattr(collector, "_inflate", lambda body, limit: inflated.append(1) or original(body, limit))
+    body = json.dumps(_live()).encode()
+    assert _post(port, body, key="another-shared-key-of-enough-length-0000000")[0] == 401
+    assert inflated == []
+    assert _post(port, body)[0] == 204 and inflated == [1]
+
+
+def test_one_envelope_is_processed_at_a_time(inbox, monkeypatch):
+    import threading
+
+    _, _, port = inbox
+    active, most = [0], [0]
+    original = collector.normalize
+
+    def slow(*args):
+        active[0] += 1
+        most[0] = max(most[0], active[0])
+        time.sleep(0.3)
+        active[0] -= 1
+        return original(*args)
+
+    monkeypatch.setattr(collector, "normalize", slow)
+    first = _live()
+    second = dict(_live(), collected_at=first["collected_at"] + 1)
+    results = []
+    threads = [threading.Thread(target=lambda raw=raw: results.append(_post(port, json.dumps(raw).encode())[0]))
+               for raw in (first, second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+    # Whichever arrives second is 409 if it is the older one; either way they never overlap.
+    assert len(results) == 2 and 204 in results and set(results) <= {204, 409} and most[0] == 1
+
+
+def test_a_replay_is_not_counted_as_accepted(inbox):
+    receiver, _, port = inbox
+    body = json.dumps(_live()).encode()
+    assert _post(port, body)[0] == 204
+    receiver._accepted[CLUSTER] = 0.0
+    assert _post(port, body)[0] == 409
+    assert receiver._accepted[CLUSTER] == 0.0
+
+
+def test_a_storage_error_answers_500_and_releases_the_lock_and_slot(inbox, monkeypatch):
+    receiver, store, port = inbox
+    original = store.ingest
+
+    def broken(*args):
+        raise RuntimeError("disk")
+
+    monkeypatch.setattr(store, "ingest", broken)
+    for _ in range(collector.MAX_CONNECTIONS + 1):
+        assert _post(port, json.dumps(_live()).encode())[0] == 500
+    assert receiver.lock.acquire(blocking=False)
+    receiver.lock.release()
+    monkeypatch.setattr(store, "ingest", original)
+    assert _post(port, json.dumps(_live()).encode())[0] == 204
+
+
+def test_a_signature_for_another_cluster_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPUMON_TEST_PUSH_SECRET", SHARED_KEY)
+    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[
+        _inbox_cluster(card_memory=False), _inbox_cluster(id="second", card_memory=False)])
+    store = SlurmStore(settings.db_path)
+    store.init()
+    receiver = Inbox(store, settings, port=0)
+    port = receiver.start()
+    try:
+        # Both clusters share the secret, so only the signed cluster ID tells the requests apart.
+        body = json.dumps(_live()).encode()
+        assert _post(port, body, cluster="second", sign_cluster=CLUSTER)[0] == 401
+        assert store.latest("second")[0] is None
+    finally:
+        receiver.close()

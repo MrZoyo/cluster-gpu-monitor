@@ -168,6 +168,10 @@ def test_other_gres_names_and_failed_sections_do_not_place_cards():
     snapshot = _normalize(raw)
     assert snapshot.sources["jobs"].state == "error" and _assigned(snapshot) == {"41": []}
     assert not snapshot.jobs_complete
+    raw = _raw(telemetry=_telemetry({"node001": _cards(4)}))
+    raw["sections"]["nodes"]["ok"] = False
+    snapshot = _normalize(raw)
+    assert snapshot.sources["nodes"].state == "error" and _assigned(snapshot) == {"41": []}
 
 
 def test_card_memory_decides_whether_missing_memory_makes_telemetry_partial():
