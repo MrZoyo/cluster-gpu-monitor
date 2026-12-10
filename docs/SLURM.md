@@ -54,7 +54,7 @@ uv run gpumon web --host 127.0.0.1 --port 8848
 
 Monitor 路径包括 `/api/slurm/status`、`/api/slurm/{id}/overview` 和 `/api/slurm/{id}/series`。在现有受保护的站点中访问这些路径。`history` 和 `ranking` 需要在控制侧配置非零 `accounting_lookback_hours`，再分别打开 Monitor 的 `history_enabled`、`ranking_enabled`。两者的响应都带 `timezone`，即 `ranking_timezone`，页面用它划分周和天。
 
-`idle_enabled` 默认关闭。开启后，只有完整且新鲜的逐卡观测能推进闲置计时。默认保守地将任一卡的非零计算利用率或显存用量视为使用；集群设 `idle_uses_memory = false` 后只看计算利用率，显存读数缺失也不影响计时。首个有效零用量样本须在作业启动后两个轮询周期以内才进入从未使用的 30/60 分钟分支。已经观测到使用的作业进入 60/120 分钟分支。缺测或归属冲突中断连续计时。两档状态仅供网页查看。
+`idle_enabled` 默认关闭。开启后，只有完整且新鲜的逐卡观测能推进闲置计时：作业的每张卡都要有样本，且样本时间比这张卡上一次计入的样本新，重复的同一份样本不算新观测。默认保守地将任一卡的非零计算利用率或显存用量视为使用；集群设 `idle_uses_memory = false` 后只看计算利用率，显存读数缺失也不影响计时。首个有效零用量样本须在作业启动后两个快照间隔以内才进入从未使用的 30/60 分钟分支。快照间隔默认是 `poll_interval_s`，集群可用 `interval_s` 单独设置。已经观测到使用的作业进入 60/120 分钟分支。缺测或归属冲突中断连续计时。两档状态仅供网页查看。
 
 设备指标里没有显存的集群，设 `card_memory = false`：页面上的悬停提示、逐卡表格、曲线和图例都不显示显存，推送模式下显存为空也不算指标缺失。这类集群通常还要设 `idle_uses_memory = false`，否则闲置计时一直是未知。
 
@@ -97,9 +97,10 @@ group_feature_prefix = ""
 jobs_complete = false
 card_memory = true
 idle_uses_memory = true
+interval_s = 120   # 推送间隔（秒）；不写则用 poll_interval_s
 ```
 
-`gres_names`、`group_feature_prefix`、`jobs_complete` 的含义与采集服务配置相同，只对推送集群生效。有推送集群时，常驻采集进程自动开始监听；`--once` 只拉取 `source_url` 和 `replay_file` 集群，只有推送集群时直接报错退出。某个推送集群超过 `stale_after_s` 没有成功推送，采集进程把它标为失败。`poll_interval_s` 要设成推送间隔（300 秒也可以）：闲置计时把超过两个间隔的空档当作中断，`stale_after_s` 也至少是它的两倍。
+`gres_names`、`group_feature_prefix`、`jobs_complete` 的含义与采集服务配置相同，只对推送集群生效。有推送集群时，常驻采集进程自动开始监听；`--once` 只拉取 `source_url` 和 `replay_file` 集群，只有推送集群时直接报错退出。某个推送集群超过 `stale_after_s` 没有成功推送，采集进程把它标为失败。`interval_s` 设成该集群的推送间隔（30 到 900 秒，300 秒也可以），不写则用 `poll_interval_s`：闲置计时把超过两个间隔的空档当作中断，`stale_after_s` 也至少是它的两倍。推送的卡样本可以比上一次推送还早（例如每 120 秒推送、样本已有 130 秒），只要比这张卡上次计入的样本新，就算新观测。
 
 接收端口不要直接暴露。接收端同时最多读取 4 个连接的请求，再多的连接直接回 503 并关闭；解压、校验、解析和写库一次只处理一份信封。这样一个慢速客户端只占一个名额，但占满 4 个名额仍能挡住正常推送，所以前面的反向代理必须：
 

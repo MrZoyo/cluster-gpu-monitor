@@ -104,10 +104,12 @@ need a non-zero `accounting_lookback_hours` on the source service, and then `his
 `timezone`, the configured `ranking_timezone`, which the page uses for weeks and days.
 
 `idle_enabled` is off by default. Once on, only complete and fresh per-card observations advance
-the idle timer. By default the module is conservative: any non-zero compute utilization or memory
+the idle timer: every card of the job needs a sample newer than the one last counted for that card,
+so the same sample repeated is no new observation. By default the module is conservative: any non-zero compute utilization or memory
 use on any card counts as use. With `idle_uses_memory = false` on a cluster, only compute
 utilization counts, and missing memory readings do not stop the timer. A job enters the never-used 30/60-minute branch only if its first valid
-zero-use sample arrives within two poll intervals of the job start. A job that has been observed
+zero-use sample arrives within two snapshot intervals of the job start. The snapshot interval is
+`poll_interval_s` unless the cluster sets its own `interval_s`. A job that has been observed
 in use enters the 60/120-minute branch. A missing sample or an attribution conflict interrupts the
 continuous count. Both levels are shown on the page only.
 
@@ -191,15 +193,18 @@ group_feature_prefix = ""
 jobs_complete = false
 card_memory = true
 idle_uses_memory = true
+interval_s = 120   # push interval in seconds; poll_interval_s when left out
 ```
 
 `gres_names`, `group_feature_prefix` and `jobs_complete` mean what they mean in the source service
 configuration and apply only to push clusters. With a push cluster configured, the long-running
 collector starts listening by itself. `--once` pulls only `source_url` and `replay_file`
 clusters and exits with an error when there are none. A push cluster without an accepted push for
-`stale_after_s` is marked failed. Set `poll_interval_s` to the push interval (300 seconds is
-fine): the idle timer treats a gap longer than two intervals as a break, and `stale_after_s` must
-be at least twice `poll_interval_s`.
+`stale_after_s` is marked failed. Set the cluster's `interval_s` to its push interval (30 to 900
+seconds; 300 is fine); without it `poll_interval_s` applies. The idle timer treats a gap longer
+than two intervals as a break, and `stale_after_s` must be at least twice the interval. Pushed card
+samples may be older than the previous push (say pushes every 120 seconds with samples 130 seconds
+old); a sample newer than the one last counted for that card is still a new observation.
 
 Do not expose the port directly. The receiver reads requests on at most 4 connections at once and
 answers any further connection with 503 and closes it; decompression, validation, parsing and the

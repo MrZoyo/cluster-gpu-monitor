@@ -188,32 +188,43 @@ def _metrics(snapshot, placements_now, max_age):
     return rows, cards
 
 
+def _samples(status: dict) -> dict:
+    # The sample time last used per card, keyed "node/index"; node names never contain a slash.
+    return {"_samples": status["_samples"]} if status.get("_samples") else {}
+
+
 def _idle(snapshot, placements_now, cards, previous, prev_ts, settings, cluster):
     jobs = snapshot.sources.get("jobs")
     all_jobs = snapshot.jobs_complete and jobs is not None and jobs.state == "ok"
-    interval = settings.poll_interval_s
+    interval = cluster.interval_s or settings.poll_interval_s
+    # A pulled snapshot holds only cards read for it; pushed samples may predate the previous envelope.
+    floor = 0 if cluster.inbox else prev_ts
     # A missing queue response is an observation gap, not evidence that an allocation ended.
     result = {} if all_jobs else {
         job_id: {**update_idle(status, started_at=status["_started_at"], ts=snapshot.collected_at,
-                               observed=None, max_gap_s=2 * interval), "_seen_at": status["_seen_at"]}
+                               observed=None, max_gap_s=2 * interval), "_seen_at": status["_seen_at"],
+                 **_samples(status)}
         for job_id, status in previous.items()
         if snapshot.collected_at - status["_seen_at"] <= settings.stale_after_s
     }
     for job in snapshot.jobs:
         if not has_state(job, "RUNNING") or not job.allocated_gpus:
             continue
-        mapped = [cards.get((card.node, card.index)) for card in job.assigned_cards
+        mapped = [(f"{card.node}/{card.index}", cards.get((card.node, card.index))) for card in job.assigned_cards
                   if (owner := placements_now.get((card.node, card.index))) and owner.id == job.id]
+        before = previous.get(job.id) or {}
+        used = before.get("_samples", {}) if before.get("_started_at") == job.started_at else {}
         # Without memory figures, or when told to, a card counts as used by its compute utilization alone.
         memory = cluster.idle_uses_memory
         observed = None
         if all_jobs and len(mapped) == job.allocated_gpus and len(mapped) == len(job.assigned_cards) and all(
-                card is not None and card.sampled_at > prev_ts
+                card is not None and card.sampled_at > max(floor, used.get(key, 0))
                 and job.started_at is not None and card.sampled_at >= job.started_at
                 and card.compute_pct is not None and (card.memory_used_mib is not None or not memory)
-                for card in mapped):
-            observed = any(card.compute_pct > 0 or (memory and card.memory_used_mib > 0) for card in mapped)
+                for key, card in mapped):
+            observed = any(card.compute_pct > 0 or (memory and card.memory_used_mib > 0) for _, card in mapped)
+            used = {key: card.sampled_at for key, card in mapped}
         result[job.id] = update_idle(previous.get(job.id), started_at=job.started_at,
                                      ts=snapshot.collected_at, observed=observed, max_gap_s=2 * interval)
-        result[job.id]["_seen_at"] = snapshot.collected_at
+        result[job.id].update(_seen_at=snapshot.collected_at, **_samples({"_samples": used}))
     return result

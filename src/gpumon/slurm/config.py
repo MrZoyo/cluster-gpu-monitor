@@ -74,6 +74,8 @@ class ClusterSettings(BaseModel):
     card_memory: bool = True
     # Set false to judge idle cards by compute utilization alone.
     idle_uses_memory: bool = True
+    # Seconds between this cluster's snapshots, such as its push interval; None means poll_interval_s.
+    interval_s: int | None = Field(default=None, ge=30, le=900)
     history_enabled: bool = False
     ranking_enabled: bool = False
     idle_enabled: bool = False
@@ -151,8 +153,9 @@ class SlurmSettings(BaseModel):
             raise ValueError("enabled Slurm requires a configured cluster")
         if len({cluster.id for cluster in self.clusters}) != len(self.clusters):
             raise ValueError("duplicate Slurm cluster id")
-        if self.stale_after_s < self.poll_interval_s * 2:
-            raise ValueError("stale_after_s must cover at least two poll intervals")
+        intervals = [self.poll_interval_s, *(cluster.interval_s for cluster in self.clusters if cluster.interval_s)]
+        if self.stale_after_s < max(intervals) * 2:
+            raise ValueError("stale_after_s must cover at least two poll intervals and two of every cluster interval_s")
         try:
             ZoneInfo(self.ranking_timezone)
         except (ValueError, ZoneInfoNotFoundError):

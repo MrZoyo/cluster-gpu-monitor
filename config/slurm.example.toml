@@ -23,6 +23,8 @@ token_env = "GPUMON_SLURM_SOURCE_TOKEN"
 # group_feature_prefix = "" and jobs_complete = false (the defaults shown).
 # card_memory = false hides card memory for telemetry that has none;
 # idle_uses_memory = false judges idle cards by compute utilization alone.
+# interval_s = 300 sets the seconds between this cluster's snapshots, such as its push interval,
+# for the idle gap; without it poll_interval_s applies. stale_after_s must cover two of them.
 history_enabled = false
 ranking_enabled = false
 idle_enabled = false

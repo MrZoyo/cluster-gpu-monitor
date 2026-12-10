@@ -330,6 +330,64 @@ def test_idle_without_memory_sees_compute_use(tmp_path):
     assert store.latest("pilot")[2]["30_0"]["state"] == "observing"
 
 
+def _idle_store(tmp_path, cluster=None, **settings):
+    cluster = cluster or _inbox_cluster(id="pilot", idle_enabled=True)
+    cfg = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[cluster], **settings)
+    store = SlurmStore(cfg.db_path)
+    store.init()
+    return cfg, store
+
+
+def _idle_step(cfg, store, ts, *, compute, sampled_at, started_at=NOW - 1000):
+    data = example_snapshot(ts, compute=compute)
+    data["jobs"][0]["started_at"] = started_at
+    data["nodes"][0]["cards"][0]["sampled_at"] = sampled_at
+    assert store.ingest(Snapshot.model_validate(data), cfg.clusters[0], cfg)
+    status = store.latest("pilot")[2]["30_0"]
+    return status["state"], status["seconds"]
+
+
+def test_pushed_samples_may_lag_the_envelope_by_more_than_one_interval(tmp_path):
+    cfg, store = _idle_store(tmp_path)
+    # Pushes every 120 s whose card samples are 130 s old: older than the previous envelope.
+    assert _idle_step(cfg, store, NOW, compute=60, sampled_at=NOW - 130) == ("in_use", 0)
+    steps = [_idle_step(cfg, store, NOW + n * 120, compute=0, sampled_at=NOW + n * 120 - 130) for n in range(1, 5)]
+    assert steps == [("observing", 0), ("observing", 120), ("observing", 240), ("observing", 360)]
+    # The same sample once more is no new observation, and it breaks the continuous count.
+    assert _idle_step(cfg, store, NOW + 600, compute=0, sampled_at=NOW + 480 - 130) == ("unknown", None)
+    assert _idle_step(cfg, store, NOW + 720, compute=0, sampled_at=NOW + 720 - 130) == ("observing", 0)
+
+
+def test_idle_reads_state_stored_without_card_sample_times(tmp_path):
+    import sqlite3
+
+    cfg, store = _idle_store(tmp_path)
+    _idle_step(cfg, store, NOW, compute=0, sampled_at=NOW - 130)
+    with sqlite3.connect(cfg.db_path) as db:
+        db.execute("""UPDATE snapshots SET idle='{"30_0":{"state":"observing","seconds":0,"_started_at":%d,
+                      "_last_ts":%d,"_idle_since":%d,"_from_start":false,"_used_before":false,"_seen_at":%d}}'"""
+                   % (NOW - 1000, NOW, NOW, NOW))
+    assert _idle_step(cfg, store, NOW + 120, compute=0, sampled_at=NOW - 10) == ("observing", 120)
+
+
+def test_pulled_samples_must_still_be_newer_than_the_previous_snapshot(tmp_path):
+    cluster = ClusterSettings(id="pilot", name="Pilot", replay_file=tmp_path / "unused.json", idle_enabled=True)
+    cfg, store = _idle_store(tmp_path, cluster)
+    assert _idle_step(cfg, store, NOW, compute=60, sampled_at=NOW - 130) == ("in_use", 0)
+    assert _idle_step(cfg, store, NOW + 120, compute=0, sampled_at=NOW - 10) == ("unknown", None)
+
+
+def test_a_cluster_interval_sets_the_idle_gap(tmp_path):
+    cfg, store = _idle_store(tmp_path, _inbox_cluster(id="pilot", idle_enabled=True, interval_s=300), stale_after_s=600)
+    steps = [_idle_step(cfg, store, NOW + n * 300, compute=0, sampled_at=NOW + n * 300 - 30) for n in range(3)]
+    assert [seconds for _, seconds in steps] == [0, 300, 600]
+    cfg, store = _idle_store(tmp_path / "global", stale_after_s=600)
+    steps = [_idle_step(cfg, store, NOW + n * 300, compute=0, sampled_at=NOW + n * 300 - 30) for n in range(3)]
+    assert [seconds for _, seconds in steps] == [0, 0, 0]
+    with pytest.raises(ValueError, match="interval"):
+        SlurmSettings(clusters=[_inbox_cluster(interval_s=300)])
+
+
 def test_overview_reports_card_memory():
     from gpumon.slurm.view import overview
 
