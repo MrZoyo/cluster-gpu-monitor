@@ -10,6 +10,7 @@ on:
       - "src/gpumon/**"
       - "scripts/demo_fixtures.py"
       - "scripts/pai_demo.py"
+      - "scripts/slurm_demo.py"
       - "scripts/gen_demo_db.py"
       - "scripts/export_static_demo.py"
       - ".github/workflows/demo.yml"
@@ -57,7 +58,7 @@ jobs:
           uv run python scripts/export_static_demo.py \
             --db data/demo.db --inventory config/inventory.demo.yaml \
             --settings config/settings.example.toml \
-            --out dist/demo --with-pai --force
+            --out dist/demo --with-pai --with-slurm --force
 
       - name: Report size
         run: |

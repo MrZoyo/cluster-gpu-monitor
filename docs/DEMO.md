@@ -90,7 +90,7 @@ PAI 示例池有 32 张物理卡、20 张运行任务占用，其中 8 张为已
 
 ## 发布到 GitHub Pages
 
-仓库的 [demo workflow](../.github/workflows/demo.yml) 会生成 large / 3 天裸金属数据及虚构 PAI 示例、导出站点并
+仓库的 [demo workflow](../.github/workflows/demo.yml) 会生成 large / 3 天裸金属数据及虚构的 PAI 和 Slurm 示例、导出站点并
 上传到 GitHub Pages。生成数据库和导出产物都不提交进 Git。
 
 修改前端、API、Demo fixtures 或生成/导出脚本后，push 到 `main` 会触发工作流；也可以在
