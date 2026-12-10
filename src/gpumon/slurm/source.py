@@ -69,8 +69,19 @@ flock -n 9 || exit 75
 # Keep the SSH-facing shell separate from timeout's process group. Older GNU
 # timeout versions install their own HUP handler even if the shell ignores HUP.
 trap '' HUP
+# Job control starts the timed command in a process group of its own, whose ID
+# is $!. GNU timeout kills that whole group after --kill-after, but the Rust
+# coreutils timeout (Ubuntu 25.10 and later) signals only its direct child, which
+# leaves the device query running with the lock. So once timeout is done, this
+# shell kills whatever is left in the group itself, whichever timeout is
+# installed. A call stuck in the kernel still survives that and keeps the lock.
+set -m
 timeout --kill-after=2s "$1" bash -c "$2" </dev/null &
-wait "$!"
+query=$!
+wait "$query"
+status=$?
+kill -s KILL -- "-$query" 2>/dev/null
+exit "$status"
 """.strip()
 LOG = logging.getLogger(__name__)
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
