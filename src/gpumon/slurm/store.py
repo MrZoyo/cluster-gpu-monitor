@@ -190,7 +190,8 @@ def _metrics(snapshot, placements_now, max_age):
 
 def _samples(status: dict) -> dict:
     # The sample time last used per card, keyed "node/index"; node names never contain a slash.
-    return {"_samples": status["_samples"]} if status.get("_samples") else {}
+    # State written before these were kept has no such key, and keeps none until a new observation.
+    return {"_samples": status["_samples"]} if "_samples" in status else {}
 
 
 def _idle(snapshot, placements_now, cards, previous, prev_ts, settings, cluster):
@@ -212,13 +213,17 @@ def _idle(snapshot, placements_now, cards, previous, prev_ts, settings, cluster)
             continue
         mapped = [(f"{card.node}/{card.index}", cards.get((card.node, card.index))) for card in job.assigned_cards
                   if (owner := placements_now.get((card.node, card.index))) and owner.id == job.id]
-        before = previous.get(job.id) or {}
-        used = before.get("_samples", {}) if before.get("_started_at") == job.started_at else {}
+        before = previous.get(job.id)
+        used, job_floor, legacy = {}, floor, False
+        if before is not None and before["_started_at"] == job.started_at:
+            # Without per-card times, the old rule decides: only samples newer than the last snapshot.
+            legacy = "_samples" not in before
+            used, job_floor = ({}, prev_ts) if legacy else (before["_samples"], floor)
         # Without memory figures, or when told to, a card counts as used by its compute utilization alone.
         memory = cluster.idle_uses_memory
         observed = None
         if all_jobs and len(mapped) == job.allocated_gpus and len(mapped) == len(job.assigned_cards) and all(
-                card is not None and card.sampled_at > max(floor, used.get(key, 0))
+                card is not None and card.sampled_at > max(job_floor, used.get(key, 0))
                 and job.started_at is not None and card.sampled_at >= job.started_at
                 and card.compute_pct is not None and (card.memory_used_mib is not None or not memory)
                 for key, card in mapped):
@@ -226,5 +231,7 @@ def _idle(snapshot, placements_now, cards, previous, prev_ts, settings, cluster)
             used = {key: card.sampled_at for key, card in mapped}
         result[job.id] = update_idle(previous.get(job.id), started_at=job.started_at,
                                      ts=snapshot.collected_at, observed=observed, max_gap_s=2 * interval)
-        result[job.id].update(_seen_at=snapshot.collected_at, **_samples({"_samples": used}))
+        result[job.id]["_seen_at"] = snapshot.collected_at
+        if observed is not None or not legacy:
+            result[job.id]["_samples"] = used
     return result
