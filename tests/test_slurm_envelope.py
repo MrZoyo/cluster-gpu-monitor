@@ -147,6 +147,18 @@ def test_a_card_claimed_by_two_jobs_goes_to_neither():
     assert _assigned(snapshot) == {"41": [("node001", 0)], "42": [("node001", 2)]}
 
 
+def test_cards_sampled_after_the_queue_query_are_shown_but_not_attributed():
+    from gpumon.slurm.envelope import ATTRIBUTION_SKEW_S
+
+    cards = _cards(4)
+    cards[0]["sampled_at"] = NOW + ATTRIBUTION_SKEW_S + 1
+    cards[3]["sampled_at"] = NOW + ATTRIBUTION_SKEW_S
+    raw = _raw(telemetry=_telemetry({"node001": cards}, at=NOW + 10), collected_at=NOW + 10)
+    snapshot = _normalize(raw, now=NOW + 10)
+    assert _assigned(snapshot) == {"41": [("node001", 3)]}
+    assert [card.sampled_at for card in snapshot.nodes[0].cards][0] == NOW + ATTRIBUTION_SKEW_S + 1
+
+
 def test_other_gres_names_and_failed_sections_do_not_place_cards():
     jobs = [_job(gres_detail=["gpu:2(IDX:0,1)"], tres_alloc_str="cpu=16,gres/gpu=2")]
     snapshot = _normalize(_raw(jobs=jobs, telemetry=_telemetry({"node001": _cards(4)})))

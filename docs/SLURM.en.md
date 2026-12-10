@@ -159,7 +159,10 @@ data parser, the cluster name, warnings, an error count and the kept raw records
 they are used. Without node, job and partition records the whole push is rejected and the previous
 snapshot stays. In the digest, `index` is the Slurm device index of the
 GRES named in `telemetry.gres`, so a job's `gres_detail` indices name its cards directly and no
-UUID mapping is needed. A card claimed by two jobs is attributed to neither.
+UUID mapping is needed. A card claimed by two jobs is attributed to neither. In each cycle the digest
+must be taken BEFORE the queue query: a card whose `sampled_at` is more than 5 seconds after the
+`at` of the `jobs` section keeps its reading on the page but is attributed to no job, since it may
+already belong to a job that queue does not show.
 
 The request is `POST /ingest/slurm/{cluster_id}` with a JSON body, optionally gzip-compressed.
 `X-Gpumon-Timestamp` carries Unix seconds and `X-Gpumon-Signature` the hex HMAC-SHA256, under the

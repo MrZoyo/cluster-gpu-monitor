@@ -48,6 +48,12 @@ GRES device index of the GRES named in `gres`, so GPU Monitor attributes cards t
 Unknown readings are `null`; keys other than these are dropped. An unreadable digest is sent as
 failed and the rest still goes out.
 
+Take the digest BEFORE the queue query of each cycle, that is before `collect` starts (for example
+from a unit ordered `Before=gpumon-slurm-collect.service`). A card read after the queue was read
+may already belong to a job that queue does not show, so a card whose `sampled_at` is more than
+5 seconds after the jobs section's time is still shown with its reading but not attributed to
+any job.
+
 ```json
 {"at": 1796000000, "ok": true, "gres": "ppu",
  "nodes": {"node01": [{"index": 0, "uuid": null, "model": null, "compute_pct": 12.5,

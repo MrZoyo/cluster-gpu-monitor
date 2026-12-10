@@ -21,6 +21,8 @@ from .source import (
 
 ENVELOPE_KIND = "gpumon-slurm-raw"
 MAX_FUTURE_S = 150
+# Clock skew allowed between the card digest and the queue query, which may run on different hosts.
+ATTRIBUTION_SKEW_S = 5
 Text = Annotated[str, Field(max_length=512)]
 Reading = Annotated[float, Field(allow_inf_nan=False)]
 
@@ -144,9 +146,13 @@ def _telemetry(telemetry: Telemetry | None, nodes: list[dict], config: SourceCon
     return {"state": state, "at": telemetry.at}, samples
 
 
-def _places(requested: dict, samples: dict[str, list[dict]], gres: str) -> dict[str, list[tuple[str, int]]]:
+def _places(requested: dict, samples: dict[str, list[dict]], gres: str,
+            jobs_at: int) -> dict[str, list[tuple[str, int]]]:
     # The telemetry index is the Slurm device index, so a job's GRES indices name the cards directly.
-    present = {node: {card["index"] for card in cards} for node, cards in samples.items()}
+    # A reading taken after the queue query may already belong to a job the queue does not show yet.
+    present = {node: {card["index"] for card in cards
+                      if card["sampled_at"] is None or card["sampled_at"] <= jobs_at + ATTRIBUTION_SKEW_S}
+               for node, cards in samples.items()}
     return {
         job: [(node, index) for node, by_name in node_indices.items() if node in present
               for index in by_name.get(gres, ()) if index in present[node]]
@@ -204,7 +210,7 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
     sources["telemetry"], samples = _telemetry(envelope.telemetry, rows["nodes"], config, cluster.card_memory)
     locations = {}
     if sources["jobs"]["state"] == "ok" and sources["nodes"]["state"] == "ok" and samples:
-        locations = claim_cards(_places(assigned, samples, envelope.telemetry.gres))
+        locations = claim_cards(_places(assigned, samples, envelope.telemetry.gres, envelope.sections.jobs.at))
     snapshot, _ = build_snapshot(cluster.id, envelope.collected_at, sources, rows, samples, locations,
                                  jobs_complete=config.jobs_complete)
     return snapshot
