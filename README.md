@@ -3,8 +3,8 @@
 简体中文 | [English](README.en.md)
 
 <p align="center">
-  <a href="https://github.com/MrZoyo/cluster-gpu-monitor/releases/tag/v0.7.0">
-    <img src="docs/assets/badges/release.svg" alt="当前发布版：Cluster GPU Monitor v0.7.0">
+  <a href="https://github.com/MrZoyo/cluster-gpu-monitor/releases/tag/v0.7.1">
+    <img src="docs/assets/badges/release.svg" alt="当前发布版：Cluster GPU Monitor v0.7.1">
   </a>
 </p>
 
@@ -33,8 +33,8 @@ Slurm 数据可由集群侧的只读采集服务提供给 Monitor 拉取，也�
 [原生部署](docs/DEPLOYMENT.md) ·
 [Docker Compose](docs/DOCKER.md)
 
-v0.7.0 换上新外观（数字使用 IBM Plex Mono），并新增可选 Slurm 监控：Monitor 拉取集群侧采集服务的快照，或接收集群主机推送的数据。v0.6.7 加固了本地备份，写入前检查磁盘空间。
-见 [v0.7.0 发布说明](docs/RELEASE_0.7.0.md)、[v0.6.7 发布说明](docs/RELEASE_0.6.7.md)与 [Slurm 指南](docs/SLURM.md)。
+v0.7.1 修正 Slurm 已完成作业的时间线，Slurm 总览页头新增“集群利用率”，并拉开 PAI 表格里挤在一起的几列；只改页面。v0.7.0 换上新外观（数字使用 IBM Plex Mono），并新增可选 Slurm 监控：Monitor 拉取集群侧采集服务的快照，或接收集群主机推送的数据。
+见 [v0.7.1 发布说明](docs/RELEASE_0.7.1.md)、[v0.7.0 发布说明](docs/RELEASE_0.7.0.md)与 [Slurm 指南](docs/SLURM.md)。
 
 ## 为什么用它
 
@@ -192,7 +192,7 @@ HTTPS 反向代理之后；仓库同时提供原生 systemd/Caddy 部署和 Dock
 | 选择文档 | [文档目录](docs/README.md) | [Documentation index](docs/README.en.md) |
 | 使用 PAI 监控 | [PAI 指南](docs/PAI.md) | [PAI guide](docs/PAI.en.md) |
 | 使用 Slurm 监控 | [Slurm 指南](docs/SLURM.md) | [Slurm guide](docs/SLURM.en.md) |
-| 了解本版变更 | [v0.7.0 发布说明](docs/RELEASE_0.7.0.md) | [Release notes](docs/RELEASE_0.7.0.md#english) |
+| 了解本版变更 | [v0.7.1 发布说明](docs/RELEASE_0.7.1.md) | [Release notes](docs/RELEASE_0.7.1.md#english) |
 | 配置机器与运行参数 | [配置参考](docs/CONFIGURATION.md) | [Configuration reference](docs/CONFIGURATION.en.md) |
 | 理解采集、存储与指标 | [架构与设计取舍](docs/ARCHITECTURE.md) | [Architecture and trade-offs](docs/ARCHITECTURE.en.md) |
 | 生成或发布演示数据 | [Demo 指南](docs/DEMO.md) | [Demo guide](docs/DEMO.en.md) |

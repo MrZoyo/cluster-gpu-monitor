@@ -8,7 +8,7 @@ manual.
 
 ## Where to start
 
-Current version: [v0.7.0 release notes](RELEASE_0.7.0.md#english) — a new look, and optional Slurm monitoring with push mode. Previous: [v0.6.7](RELEASE_0.6.7.md#english) (disk-space check before a backup and cleanup of its own temporary files) and [v0.6.6](RELEASE_0.6.6.md#english).
+Current version: [v0.7.1 release notes](RELEASE_0.7.1.md#english) — the finished-jobs timeline, the Slurm header figures and PAI table spacing; pages only. Previous: [v0.7.0](RELEASE_0.7.0.md#english) (a new look, and optional Slurm monitoring with push mode) and [v0.6.7](RELEASE_0.6.7.md#english).
 
 | Goal | Start here | What it covers |
 | --- | --- | --- |
