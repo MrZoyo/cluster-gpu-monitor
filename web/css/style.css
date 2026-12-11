@@ -2321,6 +2321,16 @@ th.num { font-family: var(--sans); }
   .pai-table th.c-bar, .pai-table td.c-bar { padding-left: 10px; }
   .pai-table :is(th, td).num + .c-bar { padding-left: 18px; }
   .pai-table :is(th, td):is(.num, .c-bar):last-child { padding-right: 0; }
+  /* 任务表列多，1440 宽时各列正好排满，再加宽就把最右的"状态"列挤出纸页。这里只拉开三处：数字列到"计算均值"（多 18px）、
+     两个均值列之间（多 10px）、"显存均值"到后一列（多 10px）；其余列距不变 */
+  .pai-wl-table th.num, .pai-wl-table td.num, .pai-wl-table th.c-bar, .pai-wl-table td.c-bar { padding-right: 14px; }
+  .pai-wl-table th.c-bar, .pai-wl-table td.c-bar { padding-left: 0; }
+  .pai-wl-table :is(th, td).num + .c-bar { padding-left: 18px; }
+  .pai-wl-table :is(th, td).c-bar + .c-bar { padding-left: 10px; padding-right: 24px; }
+}
+/* 上面多出的 38px 在不够宽的窗口里从任务名一栏的上限里让出来（420 → 380），整张表不比原来宽；宽窗口放得下，不动 */
+@media (min-width: 761px) and (max-width: 1500px) {
+  .pai-wl-table .pai-wl { max-width: 380px; }
 }
 /* 主机详情的 GPU 卡：和裸金属主机行同一画法、固定尺寸，只大一档（88×66，主机行是 64×54）；
    不随行宽拉伸，8 张一排、右侧留空。≤900 宽缩到 72×58（仍是 8 张一排），≤760 宽一排 4 张 */
