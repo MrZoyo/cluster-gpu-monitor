@@ -1,7 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
+const { loadModule } = require("./frontend_scripts.cjs");
 const vm = require("node:vm");
 const context = vm.createContext({
   UI: { el: (tag, attrs = {}, children = []) => ({ tag, attrs, children }),
@@ -9,7 +8,7 @@ const context = vm.createContext({
   I18n: { getLocale: () => "zh" },
 });
 context.window = context;
-vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/js/pai.js"), "utf8"), context);
+loadModule("pai", context);
 
 function fixture() {
   const workload = (id, quota, borrowed = false) => ({ WorkloadId: id, WorkloadName: id,
@@ -42,6 +41,20 @@ assert.equal(quota(m, "root").scheduledGpu, 3, "Root workload allocations are de
 assert.equal(q.scheduledGpu, 1, "Parent and foreign workload allocations do not become submitted-here GPUs");
 assert.equal(q.relation.get("borrower"), "borrowed");
 conserved(q);
+
+for (const scheduled of [null, 0]) {
+  const edited = model((raw) => {
+    raw.users = [{ UserId: "own" }];
+    raw.workloads[0].requested_gpu = null;
+    raw.workloads[0].scheduled_gpu = scheduled;
+    raw.summary = { physical_gpus: 8, pool_scheduled_gpus: scheduled == null ? null : 2, mapped_gpus: 3 };
+  });
+  assert.equal(edited.users[0].occupiedGpu, scheduled);
+  assert.equal(quota(edited).scheduledGpu, scheduled);
+  assert.equal(quota(edited, "root").scheduledGpu, scheduled == null ? null : 2);
+  assert.equal(edited.sx.free, scheduled == null ? 0 : 5);
+  assert.equal(context.PaiUI.allocatedCount(edited), scheduled == null ? "—" : "2 / 8");
+}
 
 for (const status of ["Stopped", "Failed", "Succeeded", "Saving", "Stopping"]) {
   m = model((raw) => {

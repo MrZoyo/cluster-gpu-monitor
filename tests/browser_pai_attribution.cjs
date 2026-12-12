@@ -1,6 +1,7 @@
 // NODE_PATH=<Playwright modules> CHROME_BIN=<browser> node tests/browser_pai_attribution.cjs
 // Synthetic data only. Verifies ranking, deduplicated totals, CSV and degraded states.
 const assert = require('node:assert/strict');
+const { moduleScripts } = require('./frontend_scripts.cjs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { chromium } = require('playwright');
@@ -29,7 +30,7 @@ const fixtures = JSON.parse(execFileSync(process.env.PYTHON || path.join(root, '
       URL.createObjectURL = blob => {window.csvPromise=blob.text();return 'blob:test';};
       document.addEventListener('click',e=>{if(e.target.closest('a[download]'))e.preventDefault();});
     }, fixtures);
-    for (const name of ['components.js','pai.js']) await page.addScriptTag({path:path.join(root,'web/js',name)});
+    for (const name of [...moduleScripts('components'),...moduleScripts('pai')]) await page.addScriptTag({path:path.join(root,'web/js',name)});
     for (const locale of ['zh','en']) for (const width of [320,390,760,1024,1180,1440]) {
       await page.setViewportSize({width,height:1000});
       await page.evaluate(async locale=>{window.locale=locale;window.fixture=structuredClone(window.originalFixture);await GM.render();},locale);

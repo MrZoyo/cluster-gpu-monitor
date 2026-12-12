@@ -1,6 +1,7 @@
 // NODE_PATH=<Playwright modules> CHROME_BIN=<browser> node tests/browser_pai_borrowing.cjs
 // Synthetic snapshots only; no production or cloud access.
 const assert = require('node:assert/strict');
+const { moduleScripts } = require('./frontend_scripts.cjs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 const web = path.resolve(__dirname, '../web');
@@ -15,7 +16,7 @@ const web = path.resolve(__dirname, '../web');
     await page.setContent('<main class="pai-scope"></main>');
     await page.addStyleTag({ path: path.join(web, 'css/style.css') });
     await page.evaluate(() => { window.locale = 'zh'; window.I18n = { getLocale: () => window.locale, t: k => k }; });
-    for (const file of ['components.js', 'pai.js']) await page.addScriptTag({ path: path.join(web, 'js', file) });
+    for (const file of [...moduleScripts('components'), ...moduleScripts('pai')]) await page.addScriptTag({ path: path.join(web, 'js', file) });
     for (const locale of ['zh', 'en']) for (const width of [390, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       const result = await page.evaluate(locale => {

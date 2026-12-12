@@ -330,9 +330,14 @@ API 的 `quota_coverage_basis` 为 `window_excluding_known_absence`；配额详�
 
 ## 验证、演示与边界
 
+前端无需构建。[页面入口](../web/index.html) 按依赖顺序加载 `web/js/pai-*.js`，
+最后由 [pai.js](../web/js/pai.js) 注册模块、首页卡片和各标签页路由。
+调整统计展示时可先看 [快照模型](../web/js/pai-model.js) 和 [卡片与节点](../web/js/pai-cards.js)。
+任务、排行和配额面板分别位于 `pai-workloads.js`、`pai-ranking.js`、`pai-quotas.js`。
+
 运行 `uv run pytest -q tests/test_pai.py` 和 `node tests/frontend_security.js`。
-安装 Playwright 后可运行 `node tests/browser_recovery.cjs`；`CHROME_BIN` 指定浏览器，
-`SHOT_DIR` 可将截图写到仓库外。测试使用合成数据，不调用云 API。
+安装 Playwright 后可运行 `bash scripts/test-browser.sh tests/browser_pai*.cjs`，
+用 `CHROME_BIN` 指定浏览器。测试按页面实际脚本顺序加载，使用合成数据，不调用云 API。
 
 [在线演示](https://mrzoyo.github.io/cluster-gpu-monitor/)通过 `--with-pai` 生成完全虚构的 PAI 数据，
 不读取生产配置、账号或数据库。普通导出不包含 PAI，详见 [Demo 指南](DEMO.md)。

@@ -1,5 +1,6 @@
 // Synthetic snapshots only. Native disclosure, keyboard access and background-refresh regression.
 const assert = require('node:assert/strict');
+const { moduleScripts } = require('./frontend_scripts.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const {chromium} = require('playwright');
@@ -19,7 +20,7 @@ const web = path.resolve(__dirname, '../web');
         window.locale = locale;
         window.I18n = {getLocale:()=>window.locale, t:k=>k};
       },locale);
-      for (const file of ['refresh.js','components.js','pai.js']) await page.addScriptTag({path:path.join(web,'js',file)});
+      for (const file of ['refresh.js',...moduleScripts('components'),...moduleScripts('pai')]) await page.addScriptTag({path:path.join(web,'js',file)});
       await page.evaluate(() => {
         window.fixture = {now:20000,nodes:[],users:[],quotas:[],workloads:Array.from({length:27},(_,i)=>({
           WorkloadId:'queued-'+i, WorkloadName:i===0?'Example training with a long descriptive workload name':'Example training '+(i+1),

@@ -385,9 +385,15 @@ physical-GPU mean; `metric_denominator` is the physical count, not the task mean
 
 ## Validation, demo and limits
 
+The frontend requires no build. [index.html](../web/index.html) loads `web/js/pai-*.js` in dependency
+order, followed by [pai.js](../web/js/pai.js) for module registration, the home card and tab routing.
+See the [snapshot model](../web/js/pai-model.js) and [cards and nodes](../web/js/pai-cards.js)
+for displayed metrics. The workload, ranking and quota panels live in `pai-workloads.js`,
+`pai-ranking.js` and `pai-quotas.js`.
+
 Run `uv run pytest -q tests/test_pai.py` and `node tests/frontend_security.js`. With Playwright installed,
-run `node tests/browser_recovery.cjs`; `CHROME_BIN` selects a browser and `SHOT_DIR` saves screenshots
-outside the repository. These checks use synthetic data and do not call cloud APIs.
+run `bash scripts/test-browser.sh tests/browser_pai*.cjs`. Set `CHROME_BIN` to select a browser.
+These checks use the page's actual script order and synthetic data without calling cloud APIs.
 
 The [live demo](https://mrzoyo.github.io/cluster-gpu-monitor/) uses `--with-pai` to generate fictional PAI
 data without reading production settings, accounts or databases. Ordinary exports omit PAI; see the

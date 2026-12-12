@@ -1,5 +1,6 @@
 // Synthetic UI fixtures only. No production or cloud access.
 const assert = require('node:assert/strict');
+const { moduleScripts } = require('./frontend_scripts.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const {chromium} = require('playwright');
@@ -23,7 +24,7 @@ const capture=async(target,name)=>{
         window.locale=locale;window.I18n={getLocale:()=>locale,t:key=>key};
         window.GM={crumb(){},setSourceHealth(){},state:{window:'24h'}};
       },locale);
-      for(const file of ['refresh.js','components.js','modules.js','home.js','baremetal.js','pai-estimate.js','pai.js'])await page.addScriptTag({path:path.join(web,'js',file)});
+      for(const file of ['refresh.js',...moduleScripts('components'),'modules.js','home.js','baremetal.js',...moduleScripts('pai')])await page.addScriptTag({path:path.join(web,'js',file)});
       await page.evaluate(()=>{Modules.get('pai').enabled=true;});
       await page.evaluate(()=>{
         const makeWorkload=(id,status,count)=>({WorkloadId:id,WorkloadName:id==='saving'?'Checkpoint example':'Training example',
@@ -54,6 +55,9 @@ const capture=async(target,name)=>{
       });
       for(const mode of ['home','overview','nodes']) {
         await page.evaluate(mode=>renderEstimate(mode),mode);
+        // Saving jobs still have physical mappings. Only running allocations count here.
+        if (mode === 'home') assert.equal(await page.locator('.pai-scope .home-stats b').first().textContent(), '12 / 128');
+        if (mode === 'overview') assert.equal(await page.locator('.pai-allocation-kpi .v').textContent(), '12 / 128');
         const metric=page.locator('.pai-estimate'),button=metric.locator('.pai-estimate-info'),tip=metric.locator('[popover]');
         assert.equal(await metric.count(),1);
         // No value: the reading is a monospaced dash and the reason line opens with "Unavailable".
@@ -129,7 +133,7 @@ const capture=async(target,name)=>{
     const page=await touch.newPage();
     await page.setContent('<main class="pai-scope"></main>');await page.addStyleTag({path:path.join(web,'css/style.css')});
     await page.evaluate(()=>{window.I18n={getLocale:()=> 'zh'};});
-    for(const file of ['components.js','pai-estimate.js','pai.js'])await page.addScriptTag({path:path.join(web,'js',file)});
+    for(const file of [...moduleScripts('components'),...moduleScripts('pai')])await page.addScriptTag({path:path.join(web,'js',file)});
     await page.evaluate(()=>{document.querySelector('main').append(PaiUI.estimateMetric({summary:{physical_gpus:128,pool_compute_estimate:25},estimateInfo:{available:true,reasons:[]}},'home'));});
     await page.locator('.pai-estimate-info').tap();assert.equal(await page.locator('[popover]').isVisible(),true);
     await page.locator('.pai-estimate-info').tap();assert.equal(await page.locator('[popover]').isVisible(),false);

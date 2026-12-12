@@ -1,6 +1,7 @@
 // NODE_PATH=<Playwright modules> CHROME_BIN=<browser> node tests/browser_pai_quota.cjs
 // Quota tab and quota detail on synthetic snapshots only; no production or cloud access.
 const assert = require('node:assert/strict');
+const { moduleScripts } = require('./frontend_scripts.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
@@ -67,7 +68,7 @@ function ranking() {
         window.PageRecovery = { show() { window.recoveryShown = (window.recoveryShown || 0) + 1; } };
         const now = Date.now; window.clockOffset = 0; Date.now = () => now() + clockOffset;
       }, locale);
-      for (const file of ['refresh.js', 'components.js', 'pai-estimate.js', 'pai.js']) await page.addScriptTag({ path: path.join(web, 'js', file) });
+      for (const file of ['refresh.js', ...moduleScripts('components'), ...moduleScripts('pai')]) await page.addScriptTag({ path: path.join(web, 'js', file) });
       await page.evaluate(({ raw, rank }) => {
         window.fixture = raw; window.rank = rank; window.rankingCalls = 0; window.rankingFails = false;
         window.API = { paiOverview: async () => structuredClone(fixture),
@@ -224,7 +225,7 @@ function ranking() {
       window.GM = { crumb() {}, setSourceHealth() {}, refreshFailed() { window.fullPageFailure = true; return false; } };
       window.PageRecovery = { show() { window.recoveryShown = true; } };
     });
-    for (const file of ['components.js', 'pai-estimate.js', 'pai.js']) await empty.addScriptTag({ path: path.join(web, 'js', file) });
+    for (const file of [...moduleScripts('components'), ...moduleScripts('pai')]) await empty.addScriptTag({ path: path.join(web, 'js', file) });
     await empty.evaluate(async raw => {
       window.API = { paiOverview: async () => raw, paiRanking: async () => { throw new Error('503'); } };
       await Views.pai.render(document.querySelector('#view'), { tab: 'quota', id: 'q-a' });

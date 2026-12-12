@@ -24,6 +24,7 @@ for (const { name, raw, expected_reasons: expected } of fixtures) {
   assert.ok(!("value" in result) && !("pool_compute_estimate" in result), "Explanation must not calculate a replacement estimate");
 }
 const sample = (name) => fixtures.find((entry) => entry.name === name).raw;
+assert.equal(explain(sample("unknown")).expected_gpus, null);
 const combined = explain(sample("saving_and_missing"));
 assert.equal(combined.reasons.find((reason) => reason.code === "missing_compute").gpus, 2);
 assert.equal(combined.reasons.find((reason) => reason.code === "non_running_allocations").gpus, 8);

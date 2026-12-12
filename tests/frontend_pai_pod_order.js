@@ -3,10 +3,8 @@
 // per-card position is inferred, the workload page can name the physical card, node tiles list
 // who holds which cards, and an allocated card without a value explains why.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
+const { loadModule } = require("./frontend_scripts.cjs");
 const vm = require("node:vm");
-const source = fs.readFileSync(path.join(__dirname, "../web/js/pai.js"), "utf8");
 function load(locale) {
   const context = vm.createContext({
     UI: { el: (tag, attrs = {}, children = []) => ({ tag, attrs, children }),
@@ -14,7 +12,7 @@ function load(locale) {
     I18n: { getLocale: () => locale },
   });
   context.window = context;
-  vm.runInContext(source, context);
+  loadModule("pai", context);
   return context.PaiUI;
 }
 

@@ -19,7 +19,8 @@
     const cards = new Map();
     nodes.forEach((node) => (node.cards || []).forEach((card) => cards.set(JSON.stringify([node.NodeName, card.index]), card)));
     const measured = (workload) => (workload.metrics || []).filter((metric) => metric.metric === "compute" && metric.fresh === true).length;
-    const expected = running.reduce((total, workload) => total + (gpuCount(workload) ?? 0), 0);
+    const counts = running.map(gpuCount);
+    const expected = counts.includes(null) ? null : counts.reduce((total, count) => total + count, 0);
     const result = {
       available: finite(summary.pool_compute_estimate), reasons: [],
       expected_gpus: expected,
