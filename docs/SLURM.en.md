@@ -151,13 +151,18 @@ and a row may already be in the database, so the page shows these counts separat
 `omitted` and `conflicts`.
 
 The collector merges overlapping query intervals in `slurm.db` and retains intervals for 32 days.
-Queries missing only known CPU-only rows still count towards coverage. Later complete queries can
-fill gaps. Each week starts at midnight on Monday in `ranking_timezone`. Coverage for the current
+Queries missing only known CPU-only rows still count towards coverage. Missing resource values
+count as possible device use. Later complete queries can repair a truncated interval and clear its
+warning. Each week starts at midnight on Monday in `ranking_timezone`. Coverage for the current
 week runs through the latest query, and last week's coverage must reach the following Monday.
 `coverage.state` is `complete` for continuous coverage, `partial` for gaps and `unknown` when
 there is no evidence for the period. A healthy source with incomplete or unknown coverage yields
 a ranking `state` of `partial`. Coverage describes query intervals and truncation. Verify access
 to other users' accounting records separately.
+
+Last week's ranking counts only the portion of a finished allocation that fell in that week.
+Allocations started this week contribute neither conflicts nor rows towards last week's 50,000-row
+limit. The query reads start times using SQLite's `json_extract` on existing records without a rewrite.
 
 Upgrade Monitor first. The collector adds the `accounting_ranges` table at initialization. A
 read-only Web on an older database reports unknown coverage. An upgraded pull source supplies its

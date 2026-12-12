@@ -197,7 +197,12 @@ class SlurmStore:
         if not self.path.is_file():
             return []
         with self.reader() as db:
-            rows = _finished_rows(db, cluster, since, until, limit, terminal_only)
+            where = "cluster=? AND ended_at>? AND ended_at<=?"
+            if terminal_only:
+                where += " AND terminal=1 AND conflict=0"
+            rows = db.execute("SELECT payload, conflict FROM finished WHERE " + where
+                              + " ORDER BY ended_at DESC, allocation_id LIMIT ?",
+                              (cluster, since, until, limit)).fetchall()
         return [(json.loads(row["payload"]), bool(row["conflict"])) for row in rows]
 
     def ranking_data(self, cluster: str, since: int, until: int, now: int, *, current: bool):
@@ -208,18 +213,16 @@ class SlurmStore:
             snapshot, failed, _ = self._latest(db, cluster)
             source = snapshot.sources.get("accounting") if snapshot else None
             coverage = _coverage(db, cluster, source, since, until, current)
-            rows = _finished_rows(db, cluster, since, now, MAX_RANKING_ROWS + 1)
+            # Use the existing end-time index, then check the allocation's start in the
+            # stored payload before applying the cap. A job that ended this week may
+            # have started last week. A new job this week cannot affect last week's rank.
+            rows = db.execute("""
+                SELECT payload, conflict FROM finished
+                WHERE cluster=? AND ended_at>? AND ended_at<=?
+                  AND json_extract(payload, '$.started_at')<?
+                LIMIT ?
+                """, (cluster, since, now, until, MAX_RANKING_ROWS + 1)).fetchall()
         return snapshot, failed, coverage, [(json.loads(row["payload"]), bool(row["conflict"])) for row in rows]
-
-
-def _finished_rows(db, cluster, since, until, limit, terminal_only=False):
-    # Include allocations ending after the ranking window, then clip explicitly.
-    where = "cluster=? AND ended_at>? AND ended_at<=?"
-    if terminal_only:
-        where += " AND terminal=1 AND conflict=0"
-    return db.execute("SELECT payload, conflict FROM finished WHERE " + where
-                      + " ORDER BY ended_at DESC, allocation_id LIMIT ?",
-                      (cluster, since, until, limit)).fetchall()
 
 
 def _record_window(db, cluster: str, source: Source):
@@ -250,19 +253,29 @@ def _coverage(db, cluster: str, source: Source | None, since: int, until: int, c
         return result  # A read-only Web may be ahead of the writer during an upgrade.
     if through <= since:
         return result
-    # Intervals within each quality are disjoint and ordered by end time. Only the
-    # first intersecting one could cover the entire reporting window.
-    def first_range(truncated):
-        return db.execute("SELECT first_at, last_at FROM accounting_ranges WHERE cluster=? AND truncated=? "
-                          "AND last_at>? AND first_at<? ORDER BY last_at LIMIT 1",
-                          (cluster, truncated, since, through)).fetchone()
-
-    clean, cut = first_range(0), first_range(1)
+    # Touching clean intervals are merged, so a single one must cover a full window.
+    clean = db.execute("""
+        SELECT first_at, last_at FROM accounting_ranges
+        WHERE cluster=? AND truncated=0 AND last_at>? AND first_at<?
+        ORDER BY last_at LIMIT 1
+        """, (cluster, since, through)).fetchone()
+    if clean and clean["first_at"] <= since and clean["last_at"] >= through:
+        return {"state": "complete", "through": through, "truncated": False}
+    # A previous cut can have been repaired even if an unrelated gap remains.
+    # Consider only the portion of each cut inside the selected week.
+    cut = db.execute("""
+        SELECT 1 FROM accounting_ranges AS cut
+        WHERE cluster=? AND truncated=1 AND last_at>? AND first_at<?
+          AND NOT EXISTS (
+              SELECT 1 FROM accounting_ranges AS clean
+              WHERE clean.cluster=cut.cluster AND clean.truncated=0
+                AND clean.last_at>=min(cut.last_at, ?) AND clean.first_at<=max(cut.first_at, ?)
+          )
+        LIMIT 1
+        """, (cluster, since, through, through, since)).fetchone()
     if not clean and not cut:
         return result
-    full = bool(clean and clean["first_at"] <= since and clean["last_at"] >= through)
-    return {"state": "complete" if full else "partial", "through": through,
-            "truncated": bool(cut and not full)}
+    return {"state": "partial", "through": through, "truncated": bool(cut)}
 
 
 def _metrics(snapshot, placements_now, max_age):

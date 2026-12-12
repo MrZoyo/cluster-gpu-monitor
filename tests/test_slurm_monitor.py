@@ -212,6 +212,31 @@ def test_accounting_is_separate_and_retains_cpu_jobs(local):
     assert ranking["state"] == "partial" and ranking["coverage"]["state"] == "unknown"
 
 
+def test_last_week_counts_crossing_jobs_before_the_row_cap_and_conflict_check(local):
+    cfg, store, _ = local
+    cluster = cfg.clusters[0]
+    cluster.ranking_enabled = True
+    store.init()
+    monday = 1_795_968_000  # 2026-11-30 00:00 in Asia/Shanghai
+
+    def job(key, start):
+        return dict(id=str(key), allocation_id=str(key), state="COMPLETED", user="dev", account="lab",
+                    started_at=monday + start, ended_at=monday + 60, elapsed_s=60-start, allocated_gpus=1)
+
+    def ingest(offset, rows):
+        raw = example_snapshot(monday + offset)
+        store.ingest(Snapshot.model_validate(dict(raw, finished=rows)), cluster, cfg)
+
+    ingest(90, [job("cross", -120), job("new", 0)])
+    ingest(91, [dict(job("new", 0), name="changed")])
+    # Fill the current week to the ranking cap using normal 5,000-row snapshots.
+    for batch in range(10):
+        ingest(100 + batch, [job(batch * 5000 + i, 10) for i in range(5000)])
+    last = slurm.ranking_report(store, cluster.id, cfg, monday + 120, "last_week")
+    assert last["conflicts"] == 0
+    assert last["users"] == [{"name": "dev", "gpu_hours": 120 / 3600}]
+
+
 def test_accounting_ranges_merge_recover_and_expire(local):
     cfg, store, _ = local
     cluster = cfg.clusters[0]
@@ -239,6 +264,8 @@ def test_accounting_ranges_merge_recover_and_expire(local):
     assert collect(169, 2, omitted=1, card_rows_omitted=1)["state"] == "partial"
     restored = collect(170, 3)
     assert restored["state"] == "ok" and not restored["coverage"]["truncated"]
+    assert collect(173, 1)["coverage"] == {
+        "state": "partial", "through": monday + 173 * 3600, "truncated": False}
     for hour in range(192, 337, 24):
         collect(hour, 24)
     previous = slurm.ranking_report(store, cluster.id, cfg, monday + 336 * 3600, "last_week")

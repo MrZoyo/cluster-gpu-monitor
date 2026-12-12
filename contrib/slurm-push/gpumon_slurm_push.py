@@ -601,6 +601,17 @@ def write_atomic(path, data, mode=0o640):
         raise
 
 
+def _uncertain_tres(tres):
+    """Malformed or duplicate fields cannot certify that a dropped row was CPU-only."""
+    seen = set()
+    for item in tres.split(","):
+        key, _, amount = item.strip().partition("=")
+        if not key or not amount.strip() or key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
 def keep_sacct(source):
     """Keep at most MAX_ACCOUNTING_ROWS lines of `sacct --parsable2` output read from a binary file.
 
@@ -625,7 +636,7 @@ def keep_sacct(source):
             # The sender does not know the receiver's GRES allowlist. Be conservative
             # about any GRES or a row whose resources are unavailable.
             tres = dropped.rsplit("|", 1)[-1].strip()
-            if has_gres or "=" not in tres:
+            if has_gres or _uncertain_tres(tres):
                 card_rows += 1
     kept.sort(key=lambda item: -item[0][2])
     return "".join(line + "\n" for _, line in kept), seen - len(kept), card_rows

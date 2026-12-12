@@ -787,11 +787,12 @@ def _finished(job_id, *, gpus, ended):
     return f"{job_id}|s{job_id}|run|user{job_id % 7}|team{job_id % 3}|train|normal|COMPLETED|{start}|{end}|600|{tres}\n"
 
 
-@pytest.mark.parametrize(("gpu_count", "card_omitted"), [(1, 0), (3, 1)])
-def test_query_window_is_opt_in_and_cpu_omissions_are_distinct(sender, tmp_path, monkeypatch, gpu_count, card_omitted):
+@pytest.mark.parametrize(("tres", "card_omitted"), [("cpu=1", 0), ("cpu=1,gres/gpu=1", 1), ("cpu=1,gres/gpu=", 1)])
+def test_query_window_distinguishes_known_cpu_only_omissions(sender, tmp_path, monkeypatch, tres, card_omitted):
     config = sender.load_config(str(_config(tmp_path, accounting_lookback_hours=24, report_accounting_window=True)))
     monkeypatch.setattr(sender, "MAX_ACCOUNTING_ROWS", 2)
-    text = "".join(_finished(i, gpus=int(i < gpu_count), ended=NOW - 30 + i) for i in range(3))
+    omitted = _finished(0, gpus=0, ended=NOW - 30).replace("cpu=2,mem=8G", tres)
+    text = omitted + _finished(1, gpus=1, ended=NOW - 20) + _finished(2, gpus=1, ended=NOW - 10)
 
     def run(argv, *args, sink):
         assert argv[0].endswith("sacct")
