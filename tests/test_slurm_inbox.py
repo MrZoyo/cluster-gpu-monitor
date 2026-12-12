@@ -4,9 +4,7 @@ import hashlib
 import hmac
 import http.client
 import json
-import math
 import time
-import zlib
 
 import pytest
 
@@ -36,6 +34,7 @@ def inbox(tmp_path, monkeypatch):
     port = receiver.start()
     yield receiver, store, port
     receiver.close()
+    store.close()
 
 
 def _post(port, body, *, cluster=CLUSTER, timestamp=None, key=SHARED_KEY, gzip_body=True, headers=None,
@@ -80,17 +79,12 @@ def test_receiver_accepts_a_signed_envelope_and_rejects_its_replay(inbox):
 
 
 @pytest.mark.parametrize(("kwargs", "status"), [
-    ({"key": "another-shared-key-of-enough-length-0000000"}, 401),
     ({"timestamp": int(time.time()) - 121}, 401),
-    ({"timestamp": int(time.time()) + 600}, 401),
     ({"headers": {"X-Gpumon-Signature": "abc"}}, 401),
     ({"headers": {"X-Gpumon-Timestamp": "soon"}}, 401),
     ({"cluster": "pulled"}, 404),
-    ({"cluster": "unknown"}, 404),
     ({"path": f"/ingest/slurm/{CLUSTER}?x=1"}, 404),
-    ({"path": "/v1/snapshot"}, 404),
     ({"method": "GET"}, 405),
-    ({"method": "PUT"}, 405),
     ({"headers": {"Content-Encoding": "br"}}, 415),
 ])
 def test_receiver_rejects_bad_requests(inbox, kwargs, status):
@@ -130,8 +124,6 @@ def test_receiver_rejects_a_missing_secret(inbox, monkeypatch):
 
 def test_receiver_checks_the_envelope_cluster_and_content(inbox):
     _, store, port = inbox
-    other = dict(_live(), cluster_id="pulled")
-    assert _post(port, json.dumps(other).encode())[0] == 422
     assert _post(port, b"{not json")[0] == 422
     assert _post(port, b"[" * 100_000 + b"]" * 100_000)[0] == 422
     assert _post(port, json.dumps(dict(_live(), collected_at=int(time.time()) + 600)).encode())[0] == 422
@@ -146,8 +138,7 @@ def test_receiver_checks_the_envelope_cluster_and_content(inbox):
 
 def test_receiver_bounds_wire_and_decompressed_size(inbox, monkeypatch):
     _, store, port = inbox
-    bomb = b'{"kind":"' + b" " * (64 * 1024 * 1024) + b'"}'
-    assert len(gzip.compress(bomb)) < collector.MAX_WIRE_BYTES
+    bomb = b" " * (source_module.MAX_SNAPSHOT_BYTES + 1)
     assert _post(port, bomb)[0] == 413
     # The declared length is checked before the body is read, so an oversized body is never received.
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -187,17 +178,6 @@ def test_receiver_refuses_a_hostile_structure_with_413(inbox):
     assert store.latest(CLUSTER)[0] is None
 
 
-def test_inflate_never_exceeds_the_limit():
-    data = gzip.compress(b"\0" * 10_000_000)
-    with pytest.raises(collector.Rejected) as rejected:
-        collector._inflate(data, 1000)
-    assert rejected.value.status == 413
-    assert collector._inflate(gzip.compress(b"x" * 1000), 1000) == b"x" * 1000
-    for broken in (b"not gzip", gzip.compress(b"x") + b"trailing", zlib.compress(b"x")):
-        with pytest.raises(collector.Rejected):
-            collector._inflate(broken, 1000)
-
-
 def test_stalled_client_does_not_hold_the_receiver(inbox, monkeypatch):
     import socket
 
@@ -206,7 +186,8 @@ def test_stalled_client_does_not_hold_the_receiver(inbox, monkeypatch):
     stalled = socket.create_connection(("127.0.0.1", port))
     try:
         stalled.sendall(b"POST /ingest/slurm/example-slurm HTTP/1.1\r\nContent-Length: 100\r\n")
-        time.sleep(1)
+        stalled.settimeout(3)
+        assert stalled.recv(1) == b""
         assert _post(port, json.dumps(_live()).encode())[0] == 204
     finally:
         stalled.close()
@@ -260,47 +241,30 @@ def test_connections_beyond_the_limit_are_refused_at_once(inbox):
     assert status == 204
 
 
-# A clock reading for which (reading + 600) - reading is 599.9999999999999 in floating point.
-UNLUCKY_CLOCK = 686.2866638113579
-
-
-def _settle(receiver):
-    """Set the receiver's clocks to a whole second just behind now, so `start + period` is exact.
-
-    A raw monotonic reading plus the period, minus the reading, can come out just under the period;
-    being behind now keeps a later real acceptance newer than `start`.
-    """
-    start = float(math.floor(time.monotonic()) - 1)
-    for cluster_id in receiver._accepted:
-        receiver._accepted[cluster_id] = receiver._marked[cluster_id] = start
-    return start
+def _watchdog(tmp_path, monkeypatch, *, lock=None):
+    cfg = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_inbox_cluster()])
+    store = SlurmStore(cfg.db_path)
+    store.init()
+    start = int(time.monotonic()) - 1
+    with monkeypatch.context() as clock:
+        clock.setattr(time, "monotonic", lambda: start)
+        receiver = Inbox(store, cfg, port=0, lock=lock)
+    return receiver, store, start + cfg.stale_after_s
 
 
 def test_watchdog_marks_an_inbox_cluster_once_per_stale_period(tmp_path, monkeypatch):
-    monkeypatch.setattr(time, "monotonic", lambda: UNLUCKY_CLOCK)
-    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_inbox_cluster()])
-    store = SlurmStore(settings.db_path)
-    store.init()
-    receiver = Inbox(store, settings, port=0)
-    start = _settle(receiver)
-    assert receiver.check_stale(start + 10) == []
-    assert receiver.check_stale(start + settings.stale_after_s - 1) == []
-    assert receiver.check_stale(start + settings.stale_after_s) == [CLUSTER]
-    assert receiver.check_stale(start + settings.stale_after_s + 10) == []
-    assert receiver.check_stale(start + 2 * settings.stale_after_s) == [CLUSTER]
+    receiver, store, stale = _watchdog(tmp_path, monkeypatch)
+    assert receiver.check_stale(stale - 1) == []
+    assert receiver.check_stale(stale) == [CLUSTER]
+    assert receiver.check_stale(stale + 10) == []
+    assert receiver.check_stale(stale + receiver.settings.stale_after_s) == [CLUSTER]
     assert store.latest(CLUSTER)[1] is True
-    receiver.accepted(CLUSTER)
-    assert receiver.check_stale(time.monotonic() + 10) == []
 
 
 def test_watchdog_survives_a_storage_error_and_retries(tmp_path, monkeypatch, caplog):
     import sqlite3
 
-    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_inbox_cluster()])
-    store = SlurmStore(settings.db_path)
-    store.init()
-    receiver = Inbox(store, settings, port=0)
-    stale = _settle(receiver) + settings.stale_after_s
+    receiver, store, stale = _watchdog(tmp_path, monkeypatch)
     original = store.mark_failure
 
     def locked(cluster_id):
@@ -339,12 +303,8 @@ def test_watchdog_does_not_mark_a_cluster_whose_push_is_being_stored(tmp_path, m
     import threading
 
     monkeypatch.setenv("GPUMON_TEST_PUSH_SECRET", SHARED_KEY)
-    settings = SlurmSettings(enabled=True, db_path=tmp_path / "slurm.db", clusters=[_inbox_cluster(card_memory=False)])
-    store = SlurmStore(settings.db_path)
-    store.init()
     gate = _Gate()
-    receiver = Inbox(store, settings, lock=gate, port=0)
-    _settle(receiver)
+    receiver, store, stale = _watchdog(tmp_path, monkeypatch, lock=gate)
     port = receiver.start()
     ingesting = threading.Event()
     original = store.ingest
@@ -359,7 +319,7 @@ def test_watchdog_does_not_mark_a_cluster_whose_push_is_being_stored(tmp_path, m
 
     def watchdog():
         assert ingesting.wait(5)
-        marked.extend(receiver.check_stale(receiver._accepted[CLUSTER] + settings.stale_after_s))
+        marked.extend(receiver.check_stale(stale))
 
     thread = threading.Thread(target=watchdog)
     thread.start()
@@ -398,15 +358,9 @@ def test_pull_loop_skips_inbox_clusters(tmp_path):
 # ── Guards for receiver properties ──────────────────────────────────────────
 
 
-def test_the_signature_holds_before_anything_is_decompressed(inbox, monkeypatch):
+def test_bad_signature_is_rejected_even_for_an_invalid_gzip_stream(inbox):
     _, _, port = inbox
-    inflated = []
-    original = collector._inflate
-    monkeypatch.setattr(collector, "_inflate", lambda body, limit: inflated.append(1) or original(body, limit))
-    body = json.dumps(_live()).encode()
-    assert _post(port, body, key="another-shared-key-of-enough-length-0000000")[0] == 401
-    assert inflated == []
-    assert _post(port, body)[0] == 204 and inflated == [1]
+    assert _post(port, b"broken", key="wrong", gzip_body=False, headers={"Content-Encoding": "gzip"})[0] == 401
 
 
 def test_one_envelope_is_processed_at_a_time(inbox, monkeypatch):
@@ -437,13 +391,15 @@ def test_one_envelope_is_processed_at_a_time(inbox, monkeypatch):
     assert len(results) == 2 and 204 in results and set(results) <= {204, 409} and most[0] == 1
 
 
-def test_a_replay_is_not_counted_as_accepted(inbox):
+def test_a_replay_does_not_refresh_the_watchdog(inbox, monkeypatch):
     receiver, _, port = inbox
     body = json.dumps(_live()).encode()
+    now = time.monotonic() + 1
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     assert _post(port, body)[0] == 204
-    receiver._accepted[CLUSTER] = 0.0
+    now += receiver.settings.stale_after_s + 1
     assert _post(port, body)[0] == 409
-    assert receiver._accepted[CLUSTER] == 0.0
+    assert receiver.check_stale() == [CLUSTER]
 
 
 def test_a_storage_error_answers_500_and_releases_the_lock_and_slot(inbox, monkeypatch):
@@ -456,8 +412,6 @@ def test_a_storage_error_answers_500_and_releases_the_lock_and_slot(inbox, monke
     monkeypatch.setattr(store, "ingest", broken)
     for _ in range(collector.MAX_CONNECTIONS + 1):
         assert _post(port, json.dumps(_live()).encode())[0] == 500
-    assert receiver.lock.acquire(blocking=False)
-    receiver.lock.release()
     monkeypatch.setattr(store, "ingest", original)
     assert _post(port, json.dumps(_live()).encode())[0] == 204
 

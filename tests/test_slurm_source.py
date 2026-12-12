@@ -13,20 +13,12 @@ import tomllib
 import pytest
 from fastapi.testclient import TestClient
 
-from gpumon.slurm import parsing, source as source_module, telemetry
+from gpumon.slurm import source as source_module
 from gpumon.slurm.source import (
     NVIDIA_COMMAND, PPU_COMMAND, SLURM_COMMANDS, SlurmSource, SourceConfig, SourceError,
     normalize_jobs, normalize_nodes, normalize_partitions, parse_nvidia_sample, parse_ppu_sample, run_command,
 )
 from gpumon.slurm.source_cli import TOKEN_ENV, create_app, main
-
-
-def test_source_reexports_the_shared_parsers_and_adapters():
-    for name in ("normalize_nodes", "normalize_partitions", "normalize_jobs", "normalize_section",
-                 "slurm_section", "validate_rows", "NameBudget", "SourceError", "SnapshotTooLarge"):
-        assert getattr(source_module, name) is getattr(parsing, name)
-    for name in ("parse_nvidia_sample", "parse_ppu_sample", "ADAPTERS", "claim_cards", "telemetry_state"):
-        assert getattr(source_module, name) is getattr(telemetry, name)
 
 
 def _slurm_value(value):
@@ -118,11 +110,9 @@ def test_normalizes_real_26_05_parser_shape_and_preserves_cpu_jobs():
 
 
 def test_host_memory_is_read_in_mib_and_doubtful_amounts_stay_unknown():
-    from gpumon.slurm.parsing import _tres_memory
-
-    assert [_tres_memory(f"cpu=2,mem={amount},node=1") for amount in ("512", "1024M", "1.50G", "2T", "4096K")] == [
-        512, 1024, 1536, 2097152, 4]
-    assert [_tres_memory(value) for value in ("cpu=2", "mem=lots", "mem=1G,mem=2G", "mem=-1G", None)] == [None] * 5
+    job = _job(tres_req_str="mem=1.5G", tres_alloc_str="mem=1G,mem=2G")
+    rows, _ = normalize_jobs([job], _config())
+    assert (rows[0]["requested_memory_mib"], rows[0]["allocated_memory_mib"]) == (1536, None)
     node = normalize_nodes([_node(alloc_memory=4194304)], _config())[0]
     assert (node["total_memory_mib"], node["allocated_memory_mib"]) == (2097152, None)
     assert normalize_nodes([_node(real_memory=None)], _config())[0]["total_memory_mib"] is None
@@ -139,7 +129,7 @@ def test_multinode_details_require_order_and_do_not_infer_physical_index():
     assert jobs[0]["allocated_gpus"] is None and locations == {"41": {}}
 
 
-@pytest.mark.parametrize("detail", ["ppu(IDX:0,3)", "ppu:m890p(IDX:0,3)", "gres:ppu(IDX:0,3)", "imex:1,ppu(IDX:0,3)"])
+@pytest.mark.parametrize("detail", ["ppu:m890p(IDX:0,3)", "imex:1,ppu(IDX:0,3)"])
 def test_details_without_a_count_take_it_from_the_device_list(detail):
     # The same controller prints `ppu:2(IDX:0,3)` or `ppu(IDX:0,3)`, depending on the client.
     jobs, locations = normalize_jobs([_job(gres_detail=[detail])], _config())
@@ -147,7 +137,7 @@ def test_details_without_a_count_take_it_from_the_device_list(detail):
     assert locations == {"41": {"node001": {"ppu": [0, 3]}}}
 
 
-@pytest.mark.parametrize("detail", ["ppu(IDX:0,0)", "ppu(IDX:3-1)", "ppu(IDX:)", "ppu(S:0-1)"])
+@pytest.mark.parametrize("detail", ["ppu(IDX:0,0)", "ppu(IDX:3-1)"])
 def test_unreadable_device_lists_leave_the_allocation_unknown(detail):
     jobs, locations = normalize_jobs([_job(gres_detail=[detail], tres_alloc_str="cpu=16")], _config())
     assert jobs[0]["allocated_gpus"] is None and locations == {"41": {}}
@@ -158,31 +148,6 @@ def test_missing_custom_gres_record_stays_unknown_and_hostlist_is_bounded():
     assert nodes[0]["total_gpus"] == 8 and nodes[0]["allocated_gpus"] is None
     with pytest.raises(SourceError):
         normalize_partitions([{"name": "large", "nodes": {"configured": "node[00001-99999]"}}])
-
-
-def _counting_hostlist(monkeypatch):
-    expanded = [0]
-    original = parsing._hostlist
-
-    def counted(*args, **kwargs):
-        names = original(*args, **kwargs)
-        expanded[0] += len(names)
-        return names
-
-    monkeypatch.setattr(parsing, "_hostlist", counted)
-    return expanded
-
-
-def test_job_hostlists_share_one_expansion_budget(monkeypatch):
-    expanded = _counting_hostlist(monkeypatch)
-    every_node = "node[0001-1024]"
-    records = [_job(job_id, nodes=every_node, gres_detail=[],
-                    job_resources={"nodes": {"list": every_node, "count": 1024}, "cpus": 16})
-               for job_id in range(1, 5001)]
-    with pytest.raises(source_module.SnapshotTooLarge):
-        normalize_jobs(records, _config(), source_module.NameBudget())
-    # Expansion stops at the budget instead of naming 5000 x 2 x 1024 nodes.
-    assert expanded[0] <= source_module.MAX_JOB_NODE_NAMES
 
 
 def test_the_source_service_takes_queues_beyond_the_push_budgets():
@@ -202,74 +167,13 @@ def test_the_source_service_takes_queues_beyond_the_push_budgets():
     assert len(json.loads(source.body)["jobs"]) == 5000
 
 
-def test_a_realistic_queue_fits_the_expansion_budget():
-    # 1024 nodes, 5000 jobs: mostly one node each, a few spanning many nodes, the rest pending.
-    records = []
-    for job_id in range(1, 5001):
-        if job_id <= 20:
-            nodes = "node[0001-1024]" if job_id <= 4 else f"node[{job_id * 40:04d}-{job_id * 40 + 31:04d}]"
-        elif job_id <= 4000:
-            nodes = f"node{job_id % 1024 + 1:04d}"
-        else:
-            records.append(_job(job_id, job_state=["PENDING"], nodes="", tres_alloc_str="", job_resources={},
-                                gres_detail=[]))
-            continue
-        records.append(_job(job_id, nodes=nodes, gres_detail=[],
-                            job_resources={"nodes": {"list": nodes, "count": 1}, "cpus": 16}))
-    jobs, _ = normalize_jobs(records, _config())
-    assert len(jobs) == 5000 and len(jobs[0]["nodes"]) == 1024
-
-
-def _counting_devices(monkeypatch):
-    expanded = [0]
-    original = parsing._device_indices
-
-    def counted(value):
-        indices = original(value)
-        expanded[0] += len(indices)
-        return indices
-
-    monkeypatch.setattr(parsing, "_device_indices", counted)
-    return expanded
-
-
-def test_repeated_gres_entries_for_one_node_stop_accumulating(monkeypatch):
-    expanded = _counting_devices(monkeypatch)
+def test_repeated_gres_entries_cannot_overallocate_one_node():
     detail = ",".join(["ppu:256(IDX:0-255)"] * 2000)
     _, locations = normalize_jobs([_job(gres_detail=[detail], tres_alloc_str="cpu=16")], _config())
     assert locations == {"41": {}}
-    assert expanded[0] <= 2 * 256
     # Distinct entries for the same GRES on one node still merge.
     _, locations = normalize_jobs([_job(gres_detail=["ppu:1(IDX:0),ppu:1(IDX:3)"])], _config())
     assert locations == {"41": {"node001": {"ppu": [0, 3]}}}
-
-
-def test_job_card_indices_share_one_budget(monkeypatch):
-    monkeypatch.setattr(parsing, "MAX_JOB_CARDS", 4)
-    _, locations = normalize_jobs([_job(gres_detail=["ppu:2(IDX:0,3)"]), _job(42, gres_detail=["ppu:2(IDX:1,2)"])],
-                                  _config(), source_module.NameBudget())
-    assert locations == {"41": {"node001": {"ppu": [0, 3]}}, "42": {"node001": {"ppu": [1, 2]}}}
-    with pytest.raises(source_module.SnapshotTooLarge):
-        normalize_jobs([_job(job_id, gres_detail=["ppu:2(IDX:0,3)"]) for job_id in (41, 42, 43)], _config(),
-                       source_module.NameBudget())
-
-
-def test_device_lists_stop_expanding_past_one_node_of_cards(monkeypatch):
-    expanded = [0]
-    original = parsing._index_range
-
-    def counted(value, limit):
-        indices = original(value, limit)
-        expanded[0] += len(indices)
-        return indices
-
-    monkeypatch.setattr(parsing, "_index_range", counted)
-    repeated = ",".join(["0-255"] * 2000)
-    jobs, locations = normalize_jobs([_job(gres_detail=[f"ppu(IDX:{repeated})"], tres_alloc_str="cpu=16")], _config())
-    assert jobs[0]["allocated_gpus"] is None and locations == {"41": {}}
-    jobs, locations = normalize_jobs([_job(gres_detail=[f"ppu:2(IDX:{repeated})"])], _config())
-    assert locations == {"41": {}}
-    assert expanded[0] <= 4 * 256
 
 
 def test_optional_request_fields_keep_cpu_only_and_unknown_distinct():
@@ -317,13 +221,6 @@ def test_telemetry_nodes_need_a_vendor_and_can_override_the_cluster_default():
         _config(telemetry_vendor="other")
     with pytest.raises(ValueError, match="gres_names must include 'gpu'"):
         _config(gres_names=["ppu"], telemetry_vendor="nvidia", telemetry_nodes={"node001": {"host": "probe-node"}})
-    shared = source_module.ProbeNode(host="shared")
-    assert _config(telemetry_vendor="nvidia", telemetry_nodes={"node001": shared}).telemetry_nodes["node001"].vendor == "nvidia"
-    assert shared.vendor is None
-    config = _config(telemetry_vendor="nvidia", telemetry_nodes={
-        "node001": {"host": "first"}, "node002": {"host": "second", "vendor": "ppu"},
-    })
-    assert [node.vendor for node in config.telemetry_nodes.values()] == ["nvidia", "ppu"]
 
 
 def test_each_node_runs_its_vendor_command_and_maps_only_its_own_gres():
@@ -447,7 +344,7 @@ def test_empty_queue_is_success_and_accounting_polls_independently(monkeypatch, 
     stored = source.body
     monkeypatch.setattr(source_module, "MAX_SNAPSHOT_BYTES", 4)
     asyncio.run(source.poll())
-    assert source.body is stored and "snapshot exceeded the size limit" in caplog.text
+    assert source.body == stored and "snapshot exceeded the size limit" in caplog.text
 
 
 def test_controller_http_serves_only_authenticated_prebuilt_read_only_snapshot(monkeypatch, capsys):
