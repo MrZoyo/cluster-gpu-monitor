@@ -290,7 +290,9 @@ The audit separates three questions:
 1. **Occupied GPU time:** `gpu_hours` integrates observed running scheduled GPUs, including borrowing once.
    Requested GPUs remain the fallback when scheduled counts are unavailable. `borrowed_gpu_hours` is a subset;
    legacy `oversold_gpu_hours` is an alias, not another amount to add. Queued/paused intervals do not accrue.
-   After an observed pause or failed snapshot, missing fresh dequeue evidence means counting resumes only after the new observation.
+   A failed workload read or absence from a complete list also breaks continuity. A new dequeue timestamp
+   after the latest interruption establishes the restart time. Otherwise accounting resumes when the workload
+   is observed running again. Other workloads present throughout continue accruing usage.
 2. **Compute while occupied:** each per-GPU compute sample represents 60 seconds.
    `measured_gpu_hours = min(occupied GPU-hours, compute sample count / 60)` within each workload/hour.
    `effective_gpu_hours` weights that measured time by compute utilization; `hardware_efficiency_pct` divides effective by measured time.

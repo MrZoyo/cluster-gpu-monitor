@@ -1295,6 +1295,27 @@ def test_efficiency_uses_measured_gpu_time_not_full_missing_hour(store,cfg,monke
     assert store.cluster_ranking(0,3600)['task_utilization_estimate_pct'] is None
 
 
+def test_missing_workloads_resume_only_after_new_evidence(store):
+    job = {"WorkloadId": "w", "UserId": "u", "WorkloadStatus": "Running",
+           "dequeued_at": 900, "gpus": 4, "oversold": True}
+    peer = {**job, "WorkloadId": "p", "UserId": "v", "gpus": 1, "dequeued_at": 1300}
+
+    def observe(now, *running):
+        store.record_usage(running, now, 360, workload_snapshot=running)
+        return {r["user_id"]: r["gpu_s"] for r in store.ranking(now, 3600)["rows"]}
+
+    assert observe(1000, job) == {"u": 400}
+    observe(1120)
+    observe(1240)
+    assert observe(1360, job, peer) == {"u": 400, "v": 60}
+    observe(1480, peer)
+    observe(1600, peer)
+    # A dequeue between two observed absences cannot justify a later resumption.
+    assert observe(1720, {**job, "dequeued_at": 1500}, peer) == {"u": 400, "v": 420}
+    observe(1840, peer)
+    assert observe(1960, {**job, "dequeued_at": 1900}, peer) == {"u": 640, "v": 660}
+
+
 def test_paused_borrowing_and_failed_snapshots_do_not_accrue_gpu_time(store):
     w={'WorkloadId':'b','WorkloadStatus':'Running','gpus':4,'dequeued_at':900,'oversold':True}
     store.record_usage([w],1000,360,workload_snapshot=[w])

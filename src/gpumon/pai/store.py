@@ -264,12 +264,18 @@ class PaiStore:
                      if w.get("WorkloadStatus") != "Running" or w.get("scheduled") is False])
             paused = dict(c.execute("SELECT workload_id, observed_at FROM usage_paused").fetchall())
             cursors = dict(c.execute("SELECT workload_id, observed_at FROM usage_cursor").fetchall())
+            # The empty key records the last complete workload list, including an
+            # empty list. A running cursor older than this missed at least one
+            # confirmed observation. One timestamp avoids rewriting every absent ID.
+            last_complete = cursors.get("", float("-inf"))
             for w in workloads:
                 wid = w["WorkloadId"]
                 dequeued = w.get("dequeued_at")
                 start = cursors.get(wid, dequeued if dequeued is not None else now)
                 start = max(start, now - max_gap, dequeued if dequeued is not None else start)
                 barrier = max(paused.get(wid, float("-inf")), paused.get("", float("-inf")))
+                if cursors.get(wid, float("-inf")) < last_complete:
+                    barrier = max(barrier, last_complete)
                 if barrier > float("-inf"):
                     start = max(start, dequeued if dequeued is not None and dequeued >= barrier else now)
                 t = start
@@ -293,6 +299,8 @@ class PaiStore:
                 c.execute("DELETE FROM usage_paused WHERE workload_id=?", (wid,))
             if workload_snapshot is not False:
                 c.execute("DELETE FROM usage_paused WHERE workload_id=''")
+                if workload_snapshot is not None:
+                    c.execute("INSERT OR REPLACE INTO usage_cursor VALUES ('',?)", (now,))
             c.execute("DELETE FROM usage_paused WHERE observed_at < ?", (now - 7 * 86400,))
             c.execute("DELETE FROM usage_cursor WHERE observed_at < ?", (now - 7 * 86400,))
             c.execute("DELETE FROM usage_hour WHERE hour < ?", (now - USAGE_RETENTION_S,))
