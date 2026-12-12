@@ -63,28 +63,6 @@ def test_cancellation_reaps_subprocess():
     asyncio.run(run())
 
 
-def test_ssh_options_disable_unneeded_features_without_overriding_host_keys(monkeypatch):
-    monkeypatch.setattr(
-        ssh_module,
-        "load_settings",
-        lambda: SimpleNamespace(
-            collector=SimpleNamespace(ssh_connect_timeout_s=8)
-        ),
-    )
-    opts = _ssh_opts()
-    joined = " ".join(opts)
-
-    assert "StrictHostKeyChecking" not in joined
-    for option in (
-        "ForwardAgent=no",
-        "ForwardX11=no",
-        "RequestTTY=no",
-        "ClearAllForwardings=yes",
-        "PermitLocalCommand=no",
-    ):
-        assert option in opts
-
-
 def test_hardening_options_keep_alias_proxyjump_and_host_key_policy(tmp_path, monkeypatch):
     monkeypatch.setattr(
         ssh_module,
@@ -100,6 +78,11 @@ def test_hardening_options_keep_alias_proxyjump_and_host_key_policy(tmp_path, mo
         "  User collector\n"
         "  ProxyJump bastion\n"
         "  StrictHostKeyChecking yes\n"
+        "  ForwardAgent yes\n"
+        "  ForwardX11 yes\n"
+        "  RequestTTY force\n"
+        "  PermitLocalCommand yes\n"
+        "  LocalForward 9876 localhost:80\n"
         "Host bastion\n"
         "  HostName 192.0.2.20\n",
         encoding="utf-8",
@@ -112,6 +95,13 @@ def test_hardening_options_keep_alias_proxyjump_and_host_key_policy(tmp_path, mo
         text=True,
         timeout=5,
     )
-    effective = completed.stdout.lower()
-    assert "proxyjump bastion" in effective
-    assert "stricthostkeychecking true" in effective
+    effective = dict(line.split(" ", 1) for line in completed.stdout.lower().splitlines() if " " in line)
+    assert effective["hostname"] == "192.0.2.10"
+    assert effective["user"] == "collector"
+    assert effective["proxyjump"] == "bastion"
+    assert effective["stricthostkeychecking"] in {"true", "yes"}
+    assert effective["batchmode"] == "yes"
+    assert effective["connecttimeout"] == "8"
+    assert "localforward" not in effective
+    for option in ("forwardagent", "forwardx11", "requesttty", "permitlocalcommand"):
+        assert effective[option] in {"no", "false"}, option

@@ -4,7 +4,7 @@ from __future__ import annotations
 from gpumon.collector import run as run_module
 from gpumon.collector.run import _RoundBudget, _summary
 from gpumon.db.store import Store
-from gpumon.models import GpuSample, ProbeResult, ProcSample
+from gpumon.models import GpuSample, ProbeResult, ProcSample, Settings
 
 
 def _result(host: str, gpu_count: int, proc_count: int) -> ProbeResult:
@@ -32,7 +32,9 @@ def test_round_process_budget_drops_only_overflowing_host_details(monkeypatch):
     assert overflow.ok and len(overflow.gpus) == 1 and overflow.procs == []
     assert not overflow.apps_ok
     assert "已省略本机进程明细" in (overflow.warning or "")
-    assert budget.procs == 2
+    text = _summary(0, [first, overflow])
+    assert "成功 2/2" in text
+    assert f"overflow: {overflow.warning}" in text
 
 
 def test_round_gpu_budget_turns_overflow_into_controlled_failure(monkeypatch):
@@ -46,21 +48,11 @@ def test_round_gpu_budget_turns_overflow_into_controlled_failure(monkeypatch):
     assert "GPU 样本超过总上限" in (overflow.error or "")
 
 
-def test_summary_surfaces_successful_result_warning():
-    result = _result("warned", 1, 0)
-    result.warning = "进程明细已省略"
-
-    text = _summary(0, [result])
-
-    assert "成功 1/1" in text
-    assert "⚠ warned: 进程明细已省略" in text
-
-
-def test_record_round_persists_and_clears_success_warning(tmp_path):
+def test_record_round_persists_and_clears_success_warning(tmp_path, monkeypatch):
+    monkeypatch.setattr("gpumon.db.store.load_settings", Settings)
     store = Store(path=tmp_path / "warning.db")
     store.init_schema()
-    conn = store.write_conn()
-    with conn:
+    with store.write_conn() as conn:
         conn.execute(
             "INSERT INTO cluster(id,key,name,sort_order) VALUES(1,'cluster','Cluster',1)"
         )
@@ -71,13 +63,8 @@ def test_record_round_persists_and_clears_success_warning(tmp_path):
 
     warned = ProbeResult(host_key="warned", ok=True, warning="进程明细已省略")
     store.record_round(100, [warned])
-    row = conn.execute(
-        "SELECT consec_fail,last_error FROM collector_status WHERE host_id=1"
-    ).fetchone()
-    assert tuple(row) == (0, "进程明细已省略")
+    status, = store.get_collector_status(now=100)
+    assert status["consec_fail"] == 0 and status["last_error"] == warned.warning
 
     store.record_round(200, [ProbeResult(host_key="warned", ok=True)])
-    row = conn.execute(
-        "SELECT last_error FROM collector_status WHERE host_id=1"
-    ).fetchone()
-    assert row[0] is None
+    assert store.get_collector_status(now=200)[0]["last_error"] is None

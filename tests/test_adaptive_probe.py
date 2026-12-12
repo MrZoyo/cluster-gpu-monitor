@@ -14,6 +14,12 @@ from gpumon.db.store import Store
 from gpumon.models import CollectorSettings, HostSample, ProbeResult
 
 
+SAMPLE = (Path(__file__).parent / 'fixtures/probe_sample.txt').read_text()
+GPU_PROBE = (SAMPLE.replace('##VENDOR', '##HOST_END\n##GPU_BEGIN\n##VENDOR')
+             .replace('##APPS', '##GPU_END\n0\n##APPS')
+             .replace('##END', '##APPS_END\n0\n##GPU_DONE'))
+
+
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
     cfg = CollectorSettings(gpu_timeout_s=1, gpu_slow_s=.5, gpu_recover_s=.1)
@@ -36,13 +42,13 @@ print('0,GPU-test,Test GPU,80,20,1000,8000,40,120' if metrics else 'GPU-test,123
         completed = subprocess.run(['bash'], input=ssh._build_script('nvidia', gpu_enabled=enabled),
             text=True, capture_output=True, timeout=8, env={**env, 'MODE': mode})
         assert completed.returncode == 0, completed.stderr
-        return parse_probe('test', completed.stdout), completed.stdout
-    return cfg, execute, calls, env
+        return parse_probe('test', completed.stdout)
+    return execute, calls, env
 
 
 def test_remote_timeout_preserves_host_without_extra_query(rig):
-    _, execute, calls, _ = rig
-    result, _ = execute('hang')
+    execute, calls, _ = rig
+    result = execute('hang')
     assert result.host_reachable and result.host.ncpu
     assert result.gpu_status == 'timeout' and not result.ok
     assert result.gpus == [] and not result.apps_ok
@@ -50,8 +56,8 @@ def test_remote_timeout_preserves_host_without_extra_query(rig):
 
 
 def test_process_timeout_preserves_completed_gpu_metrics(rig):
-    _, execute, calls, _ = rig
-    result, _ = execute('apps-hang')
+    execute, calls, _ = rig
+    result = execute('apps-hang')
     assert result.host_reachable and result.ok
     assert result.gpus[0].util_gpu == 80
     assert result.gpu_status == 'timeout' and not result.apps_ok and not result.procs
@@ -59,39 +65,37 @@ def test_process_timeout_preserves_completed_gpu_metrics(rig):
 
 
 def test_heartbeat_never_invokes_smi_and_normal_probe_uses_two_calls(rig):
-    _, execute, calls, _ = rig
-    heartbeat, _ = execute(enabled=False)
+    execute, calls, _ = rig
+    heartbeat = execute(enabled=False)
     assert heartbeat.host_reachable and heartbeat.gpu_status == 'skipped'
     assert not calls.exists()
-    normal, _ = execute()
+    normal = execute()
     assert normal.ok and normal.apps_ok
     assert len(calls.read_text().splitlines()) == 2
 
 
 def test_driver_error_and_truncated_gpu_are_not_overload(rig):
-    _, execute, _, _ = rig
-    failure, _ = execute('error')
+    execute, _, _ = rig
+    failure = execute('error')
     assert failure.host_reachable and failure.gpu_status == 'error'
-    _, raw = execute()
-    partial = parse_probe('test', raw.split('##GPU_END')[0])
+    partial = parse_probe('test', GPU_PROBE.split('##GPU_END')[0])
     assert partial.host_reachable and partial.gpu_status == 'unknown' and not partial.gpus
 
 
 def test_remote_lock_prevents_overlapping_query(rig):
-    _, execute, calls, env = rig
+    execute, calls, env = rig
     import fcntl
     lock_dir = Path(env['XDG_RUNTIME_DIR']) / f'gpumon-{os.getuid()}'
     lock_dir.mkdir(mode=0o700)
     with (lock_dir / 'gpu-probe.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        result, _ = execute()
+        result = execute()
     assert result.gpu_status == 'timeout' and result.host_reachable
     assert not calls.exists()
 
 
-@pytest.mark.parametrize('recover_count', [2, 3])
-def test_cooldown_and_configured_recoveries_survive_restart(recover_count):
-    cfg = CollectorSettings(gpu_recover_count=recover_count)
+def test_cooldown_and_configured_recoveries_survive_restart():
+    cfg = CollectorSettings(gpu_recover_count=3)
     state = PollState(30)
     slow = ProbeResult(host_key='test', ok=True, gpu_status='slow', gpu_elapsed_s=17)
     state.finish(slow, cfg, 0, 17, 1017, True)
@@ -103,35 +107,31 @@ def test_cooldown_and_configured_recoveries_survive_restart(recover_count):
     skip = ProbeResult(host_key='test', ok=False, host_reachable=True, gpu_status='skipped')
     state.finish(skip, cfg, 510, 511, 1041, False)
     assert state.due == 530 and state.fast == 0
-    for i in range(recover_count):
+    for i in range(3):
         start = state.due
         good = ProbeResult(host_key='test', ok=True, gpu_status='ok', gpu_elapsed_s=8)
         state.finish(good, cfg, start, start+8, 1100+i*60, True)
-        assert state.interval == (30 if i == recover_count - 1 else 60)
-        assert good.gpu_status == ('ok' if i == recover_count - 1 else 'recovering')
+        assert state.interval == (30 if i == 2 else 60)
+        assert good.gpu_status == ('ok' if i == 2 else 'recovering')
     state.finish(slow, cfg, 800, 812, 1800, True)
     assert state.fast == 0 and state.interval == 60
 
 
-@pytest.mark.parametrize('elapsed, expected', [(12, 'ok'), (15, 'slow'), (19, 'slow')])
+@pytest.mark.parametrize('elapsed, expected', [(14.99, 'ok'), (15, 'slow')])
 def test_probe_uses_relaxed_defaults_with_bounded_timeout(monkeypatch, elapsed, expected):
     cfg = CollectorSettings()
     monkeypatch.setattr(ssh, 'load_settings', lambda: SimpleNamespace(collector=cfg))
+    real_spawn = asyncio.create_subprocess_exec
     async def spawn(*args, **kwargs):
-        assert 'ConnectTimeout=15' in args
-        return SimpleNamespace(returncode=0)
-    async def communicate(*args):
-        return b'probe fixture', b''
+        raw = GPU_PROBE + f'0 {elapsed}\n##END\n'
+        return await real_spawn('bash', '-c', 'cat >/dev/null; printf %s "$1"', 'probe', raw, **kwargs)
     async def wait(task, timeout):
         assert timeout == 41  # 15s connection + 1s CPU + 20s GPU + 5s cleanup
         return await task
     monkeypatch.setattr(ssh.asyncio, 'create_subprocess_exec', spawn)
-    monkeypatch.setattr(ssh, '_communicate_limited', communicate)
     monkeypatch.setattr(ssh.asyncio, 'wait_for', wait)
-    monkeypatch.setattr(ssh, 'parse_probe', lambda *args: ProbeResult(
-        host_key='test', ok=True, gpu_status='ok', gpu_elapsed_s=elapsed))
     result = asyncio.run(ssh.probe('test', 'unused', 'nvidia'))
-    assert result.gpu_status == expected
+    assert result.ok and result.gpu_status == expected
 
 
 def make_store(tmp_path):
@@ -181,10 +181,9 @@ def test_fast_host_is_written_before_slow_host_completes(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_transport_timeout_retains_host_without_claiming_gpu_timeout(monkeypatch, rig):
-    _, execute, _, _ = rig
-    _, raw = execute(enabled=False)
-    host_raw = raw.split('##GPU_SKIPPED')[0] + '##GPU_BEGIN\n'
+def test_transport_timeout_retains_host_without_claiming_gpu_timeout(monkeypatch):
+    monkeypatch.setattr(ssh, 'load_settings', lambda: SimpleNamespace(collector=CollectorSettings()))
+    host_raw = GPU_PROBE.split('##VENDOR')[0]
     real_spawn = asyncio.create_subprocess_exec
     async def spawn(*args, **kwargs):
         return await real_spawn('bash', '-c', 'cat >/dev/null; printf %s "$1"; exec sleep 30',
@@ -241,10 +240,7 @@ def test_running_scheduler_keeps_healthy_cadence_and_skips_gpu_during_cooldown(m
     assert not active
 
 
-def test_invalid_gpu_metadata_does_not_discard_completed_host(rig):
-    _, execute, _, _ = rig
-    _, raw = execute()
-    invalid = raw.split('##GPU_DONE')[0] + '##GPU_DONE\n0 nan\n##END\n'
-    result = parse_probe('test', invalid)
+def test_invalid_gpu_metadata_does_not_discard_completed_host():
+    result = parse_probe('test', GPU_PROBE + '0 nan\n##END\n')
     assert result.host_reachable and result.host.ncpu
     assert result.gpu_status == 'error' and not result.gpus

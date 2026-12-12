@@ -7,12 +7,13 @@ from gpumon.collector.parse import parse_probe
 FIXTURE = (Path(__file__).parent / "fixtures" / "probe_sample.txt").read_text()
 
 
-def test_parse_basic():
+def test_parse_host_metrics():
     r = parse_probe("hx", FIXTURE)
     assert r.ok is True
     assert r.remote_hostname == "node-test"
     assert r.host.ncpu == 192
     assert r.host.load1 == 12.0
+    assert r.host.cpu_util_pct == 17.9  # idle delta 710 of 865 ticks
     # MemTotal 2097152kB=2048MiB, avail 1048576kB=1024MiB, used=1024
     assert r.host.mem_total_mib == 2048
     assert r.host.mem_avail_mib == 1024
@@ -30,34 +31,20 @@ def test_parse_requires_supported_vendor_section():
         assert not r.ok and "VENDOR" in r.error
 
 
-def test_parse_cpu_util():
-    # idle_a=1020 tot_a=1175 ; idle_b=1730 tot_b=2040 ; util=100*(1-710/865)=17.9
+def test_nvidia_metrics_and_process_attribution():
     r = parse_probe("hx", FIXTURE)
-    assert abs(r.host.cpu_util_pct - 17.9) < 0.2
-
-
-def test_parse_gpus_and_na():
-    r = parse_probe("hx", FIXTURE)
-    assert len(r.gpus) == 2
     g0, g1 = r.gpus
     assert g0.uuid == "GPU-aaa" and g0.util_gpu == 100 and g0.power_w == 350.5
     assert g0.mem_used_mib == 81000 and g0.mem_total_mib == 81559 and g0.temp_c == 65
     assert g1.power_w is None          # [N/A] -> None
     assert g1.util_gpu == 0
-
-
-def test_parse_proc_user_mapping():
-    r = parse_probe("hx", FIXTURE)
-    assert len(r.procs) == 1
-    p = r.procs[0]
-    assert p.gpu_uuid == "GPU-aaa" and p.pid == 12345
+    p, = r.procs
+    assert p.gpu_uuid == g0.uuid and p.pid == 12345
     assert p.username == "alice" and p.comm == "python" and p.mem_used_mib == 80000
 
 
 def test_parse_long_username_padded():
-    """remote_probe 用 `user:32=` 定宽输出，长用户名后跟大量空格填充。
-    split(None, 2) 必须吸掉填充，且不能把用户名截短（历史 bug：ps 默认列宽 8
-    → "superno+"）。"""
+    """固定列宽的 ps 输出应保留长用户名，去掉尾部填充。"""
     raw = FIXTURE.replace("12345 alice python",
                           "  12345 supernove" + " " * 24 + "python")
     r = parse_probe("hx", raw)

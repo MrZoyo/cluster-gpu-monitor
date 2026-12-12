@@ -11,11 +11,7 @@ from __future__ import annotations
 import json
 
 from gpumon.collector.parse import parse_probe
-from gpumon.collector.parse_amd import (
-    amd_uuid,
-    parse_amdsmi,
-    parse_rocmsmi,
-)
+from gpumon.collector.parse_amd import parse_amdsmi, parse_rocmsmi
 
 # ---------------------------------------------------------------------------
 # amd-smi（ROCm 6+）样本
@@ -63,37 +59,6 @@ AMDSMI_PROCESS = [
 ]
 
 
-def test_amdsmi_basic_fields():
-    gpus, procs = parse_amdsmi("amd-1", AMDSMI_STATIC, AMDSMI_METRIC, AMDSMI_PROCESS)
-    assert len(gpus) == 2
-    g0 = gpus[0]
-    assert g0.index == 0
-    assert g0.vendor == "amd"
-    assert g0.name == "Instinct MI300X"
-    assert g0.util_gpu == 87
-    assert g0.util_mem == 41
-    assert g0.mem_used_mib == 121344
-    assert g0.mem_total_mib == 196592
-    assert g0.temp_c == 71                     # hotspot 优先于 edge
-    assert g0.power_w == 542.0
-    assert g0.uuid == "7eff74a0-0000-1000-808f-7e20764e2714"
-
-
-def test_amdsmi_process_attribution():
-    gpus, procs = parse_amdsmi("amd-1", AMDSMI_STATIC, AMDSMI_METRIC, AMDSMI_PROCESS)
-    by_uuid = {g.uuid: g for g in gpus}
-    assert len(procs) == 2
-    assert {p.pid for p in procs} == {4242, 5150}
-    # 每个进程挂在对应卡上
-    p0 = next(p for p in procs if p.pid == 4242)
-    assert p0.gpu_uuid == gpus[0].uuid
-    assert p0.gpu_uuid in by_uuid
-    assert p0.comm == "python3"
-    assert p0.mem_used_mib == 121000
-    # smi 不给用户名，须留 None 等 PSMAP 回填
-    assert p0.username is None
-
-
 def test_amdsmi_flat_field_names():
     """字段没有 usage/mem_usage 包装层（部分版本如此）时也要能解析。"""
     static = [{"gpu": 0, "market_name": "MI250X", "uuid": "abc-123"}]
@@ -121,47 +86,23 @@ def test_amdsmi_na_values_become_none():
     assert g.mem_total_mib == 100          # 有值的字段不受影响
 
 
-def test_amdsmi_bytes_unit_normalized():
-    """显存给字节时要换算成 MiB，不能原样落库（否则显存显示会大出百万倍）。"""
-    static = [{"gpu": 0, "uuid": "u"}]
-    metric = [{"gpu": 0, "used_vram": {"value": 68702699520, "unit": "B"}}]
-    gpus, _ = parse_amdsmi("h", static, metric, None)
-    assert gpus[0].mem_used_mib == 65520
+def test_amdsmi_normalizes_explicit_and_inferred_byte_units():
+    # 1 MiB 的小值只能由单位识别，未标注单位的总显存则需按量级识别。
+    metric = [{"gpu": 0, "used_vram": {"value": 1048576, "unit": "B"}, "total_vram": 68702699520}]
+    (gpu,), _ = parse_amdsmi("h", None, metric, None)
+    assert (gpu.mem_used_mib, gpu.mem_total_mib) == (1, 65520)
 
 
-def test_amdsmi_bare_huge_number_guessed_as_bytes():
-    """没有 unit 的裸大数按字节处理——>4GiB 的"MB"在物理上不成立。"""
-    gpus, _ = parse_amdsmi("h", [{"gpu": 0, "uuid": "u"}],
-                           [{"gpu": 0, "used_vram": 68702699520}], None)
-    assert gpus[0].mem_used_mib == 65520
-
-
-# ---------------------------------------------------------------------------
-# UUID 兜底链：跨重启稳定性是历史数据不断裂的前提
-# ---------------------------------------------------------------------------
-def test_uuid_priority_uuid_first():
-    e = {"uuid": "real-uuid-1", "board": {"product_serial": "S1"}, "bus": {"bdf": "0000:01:00.0"}}
-    assert amd_uuid("h1", e, 0) == "real-uuid-1"
-
-
-def test_uuid_falls_back_to_serial():
-    e = {"board": {"product_serial": "PCB999"}, "bus": {"bdf": "0000:01:00.0"}}
-    assert amd_uuid("h1", e, 0) == "AMD-PCB999"
-
-
-def test_uuid_falls_back_to_pci_bdf():
-    """没 uuid 没序列号时用 PCI 地址——它跨重启稳定，是可靠兜底。"""
-    e = {"bus": {"bdf": "0000:63:00.0"}}
-    assert amd_uuid("h1", e, 3) == "AMD-h1-0000:63:00.0"
-
-
-def test_uuid_last_resort_index():
-    assert amd_uuid("h1", {}, 5) == "AMD-h1-idx5"
-
-
-def test_uuid_ignores_placeholder_zero():
-    """uuid 为 0x0 / 0 是未实现的占位，不能当成真 uuid（否则多卡会撞 UNIQUE）。"""
-    assert amd_uuid("h1", {"uuid": "0x0", "bus": {"bdf": "0000:01:00.0"}}, 0) == "AMD-h1-0000:01:00.0"
+def test_amdsmi_missing_or_placeholder_ids_keep_cards_distinct():
+    static = [
+        {"gpu": 0, "board": {"product_serial": "PCB999"}, "bus": {"bdf": "0000:01:00.0"}},
+        {"gpu": 3, "uuid": "0x0", "bus": {"bdf": "0000:63:00.0"}},
+        {"gpu": 5, "uuid": "0x0"},
+    ]
+    gpus, _ = parse_amdsmi("h1", static, None, None)
+    assert {g.index: g.uuid for g in gpus} == {
+        0: "AMD-PCB999", 3: "AMD-h1-0000:63:00.0", 5: "AMD-h1-idx5",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +149,7 @@ def test_rocmsmi_basic():
 
 def test_rocmsmi_card_order_is_numeric():
     """card10 不能排在 card2 前面——字典序会让卡号错位。"""
-    data = {f"card{i}": {"GPU use (%)": str(i)} for i in (0, 1, 2, 10, 11)}
+    data = {f"card{i}": {"GPU use (%)": str(i)} for i in (10, 1, 11, 0, 2)}
     gpus, _ = parse_rocmsmi("h", data, None)
     assert [g.index for g in gpus] == [0, 1, 2, 10, 11]
 
@@ -264,15 +205,16 @@ def test_parse_probe_dispatches_to_amd_and_fills_usernames():
     r = parse_probe("amd-1", _probe_text_amd())
     assert r.ok
     assert r.vendor == "amd"
-    assert r.remote_hostname == "amdnode"
-    assert len(r.gpus) == 2
-    assert all(g.vendor == "amd" for g in r.gpus)
-    users = {p.pid: p.username for p in r.procs}
-    assert users == {4242: "alice", 5150: "verylongusername_bob"}
-    # 主机指标仍照常解析（与厂商无关）
-    assert r.host.ncpu == 128
-    assert r.host.load1 == 12.5
-    assert r.host.cpu_util_pct is not None
+    first, second = r.gpus
+    assert (first.index, first.vendor, first.name) == (0, "amd", "Instinct MI300X")
+    assert first.uuid == AMDSMI_STATIC[0]["uuid"]  # 优先于序列号和 PCI 地址
+    assert (first.util_gpu, first.util_mem) == (87, 41)
+    assert (first.mem_used_mib, first.mem_total_mib) == (121344, 196592)
+    assert (first.temp_c, first.power_w) == (71, 542)  # hotspot 优先于 edge
+    assert sorted((p.pid, p.gpu_uuid, p.username, p.comm, p.mem_used_mib) for p in r.procs) == [
+        (4242, first.uuid, "alice", "python3", 121000),
+        (5150, second.uuid, "verylongusername_bob", "python3", 68000),
+    ]
 
 
 def test_parse_probe_vendor_none_is_ok_with_zero_gpus():
