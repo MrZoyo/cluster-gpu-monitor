@@ -79,6 +79,14 @@ class SlurmSection(_Timed):
 
 class AccountingSection(_Timed):
     text: Annotated[str, Field(max_length=SLURM_OUTPUT_LIMIT)] | None = None
+    lookback_hours: int | None = Field(default=None, ge=1, le=48)
+    card_rows_omitted: int | None = Field(default=None, ge=0, le=10_000_000)
+
+    @model_validator(mode="after")
+    def valid_omissions(self):
+        if self.card_rows_omitted is not None and self.card_rows_omitted > self.omitted:
+            raise ValueError("card row omissions exceed accounting omissions")
+        return self
 
 
 class Sections(_Strict):
@@ -274,12 +282,15 @@ def normalize(envelope: Envelope, cluster: ClusterSettings, now: int) -> Snapsho
         sources["accounting"] = {"state": "error", "at": accounting.at}
         if accounting.ok and accounting.text is not None:
             try:
-                finished, left_out = keep_finished(parse_sacct(accounting.text, gres_names=config.gres_names),
-                                                   MAX_ROWS["accounting"])
+                finished, left_out, card_rows = keep_finished(
+                    parse_sacct(accounting.text, gres_names=config.gres_names), MAX_ROWS["accounting"])
                 rows["accounting"] = validate_rows("accounting", finished)
-                sources["accounting"]["state"] = "ok"
+                sources["accounting"].update(state="ok", lookback_hours=accounting.lookback_hours)
                 if accounting.omitted + left_out:
                     sources["accounting"]["omitted"] = accounting.omitted + left_out
+                    # The count from a legacy sender may include both CPU and accelerator records.
+                    if not accounting.omitted or accounting.card_rows_omitted is not None:
+                        sources["accounting"]["card_rows_omitted"] = (accounting.card_rows_omitted or 0) + card_rows
             except ValueError:
                 pass
 

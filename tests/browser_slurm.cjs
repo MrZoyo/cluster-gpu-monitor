@@ -79,12 +79,13 @@ const web = path.resolve(__dirname, '../web');
           slurmHistory: async () => structuredClone(window.finished),
           slurmRanking: async (id, window) => {
             globalThis.calls.push(['ranking', id, window]);
-            return { state: 'ok', users: [{ name: 'user1', gpu_hours: 5.4 }, { name: 'user1', gpu_hours: 1.5 }],
+            return { state: 'partial', coverage: { state: 'partial', through: now - 60, truncated: true },
+              latest_query: { omitted: 7, card_rows_omitted: 1 }, users: [{ name: 'user1', gpu_hours: 5.4 }, { name: 'user1', gpu_hours: 1.5 }],
               accounts: [{ name: 'acct-user1', gpu_hours: 6.9 }], omitted: 2, conflicts: 1, timezone: 'Asia/Shanghai', since: now - 86400, until: now };
           },
         };
       }, { locale, theme });
-      for (const name of ['refresh.js', 'components.js', 'modules.js', 'home.js', ...moduleScripts('slurm')]) {
+      for (const name of ['refresh.js', ...moduleScripts('components'), 'modules.js', 'home.js', ...moduleScripts('slurm')]) {
         await page.addScriptTag({ path: path.join(web, 'js', name) });
       }
       assert.deepEqual(await page.evaluate(() => Object.keys(SlurmUI).sort()), ['homeCard', 'href', 'render', 'site']);
@@ -498,11 +499,21 @@ const web = path.resolve(__dirname, '../web');
       assert.notEqual(rankKeys[0], rankKeys[1]);
       assert.match(await page.locator('.slurm-rank .pai-rank-range').textContent(), locale === 'zh' ? /北京时间/ : /Asia\/Shanghai/);
       assert.match(await page.locator('.slurm-rank-notes').textContent(), locale === 'zh' ? /3 条分配记录未计入/ : /3 allocation records omitted/);
+      assert.match(await page.locator('.slurm-rank .slurm-note').textContent(), locale === 'zh' ? /截断.*省略 7 条.*1 条可能占卡/ : /Truncated.*omitted 7 rows.*among them: 1/);
+      assert.match(await page.locator('.slurm-rank .pai-rank-range').textContent(), /记账截至|Accounting through/);
       assert.equal(await page.locator('.slurm-rank-notes a.slurm-doc[href="./help/cluster.html#accounting"]').count(), 1);
       assert.equal(await page.locator('.slurm-rank .pai-seg.period button[aria-pressed="true"]').getAttribute('data-refresh-key'), 'win:week');
       await page.locator('.slurm-rank .pai-seg.period button[data-refresh-key="win:last_week"]').click();
       await page.waitForFunction(() => window.calls.at(-1)?.[2] === 'last_week');
       await page.waitForFunction(() => document.querySelector('.slurm-rank .pai-seg.period button[aria-pressed="true"]')?.dataset.refreshKey === 'win:last_week');
+      await page.evaluate(() => {
+        window.rankBefore = API.slurmRanking;
+        API.slurmRanking = async () => ({ users: [], accounts: [], coverage: { state: 'unknown' } });
+        return window.draw('ranking');
+      });
+      assert.match(await page.locator('.slurm-rank .pai-rank-stat.total b').textContent(), /^—$/);
+      assert.match(await page.locator('.slurm-rank > .slurm-note').textContent(), /无法确认|unknown/);
+      await page.evaluate(() => { API.slurmRanking = window.rankBefore; });
 
       // Documentation links: only https:// or same-site paths are drawn; anything else, or no docs at all, draws nothing.
       const docLinks = () => page.locator('.slurm-scope .slurm-doc').evaluateAll(links => links.map(link => [link.dataset.refreshKey, link.getAttribute('href'), link.target, link.rel]));

@@ -840,7 +840,7 @@ class SlurmSource:
         if now - self._last_accounting_poll < self.config.accounting_poll_seconds:
             return
         self._last_accounting_poll = now
-        end = datetime.now(timezone.utc).replace(microsecond=0)
+        end = datetime.fromtimestamp(int(time.time()), timezone.utc)
         start = end - timedelta(hours=self.config.accounting_lookback_hours)
         args = (
             "sacct", "--local", "--allocations", "--allusers", "--duplicates", "--noheader", "--parsable2",
@@ -849,8 +849,12 @@ class SlurmSource:
         )
         try:
             result = await self.command(args, timeout=self.config.command_timeout_seconds, limit=SLURM_OUTPUT_LIMIT, env=env)
-            finished, omitted = keep_finished(parse_sacct(result, gres_names=self.config.gres_names), MAX_ROWS["accounting"])
+            finished, omitted, card_rows = keep_finished(
+                parse_sacct(result, gres_names=self.config.gres_names), MAX_ROWS["accounting"])
             self._record("accounting", finished, omitted=omitted)
+            self.sources["accounting"].update(at=int(end.timestamp()), lookback_hours=self.config.accounting_lookback_hours)
+            if omitted:
+                self.sources["accounting"]["card_rows_omitted"] = card_rows
         except ValueError as exc:
             self._failed("accounting", exc)
 

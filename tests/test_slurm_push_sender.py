@@ -404,6 +404,7 @@ def test_unreadable_saved_accounting_fails_collect_cleanly(sender, tmp_path, cap
     ({"cluster_id": "bad id"}, "cluster_id"),
     ({"command_timeout_seconds": 0}, "command_timeout_seconds"),
     ({"accounting_lookback_hours": True}, "accounting_lookback_hours"),
+    ({"report_accounting_window": 1}, "report_accounting_window"),
     ({"slurm_bin_dir": "bin"}, "slurm_bin_dir"),
     ({"unknown_key": 1}, "unknown configuration keys"),
     ({"ca_file": 5}, "ca_file"), ({"ca_file": "bundle.pem"}, "ca_file"), ({"url": ["x"]}, "url"),
@@ -786,6 +787,56 @@ def _finished(job_id, *, gpus, ended):
     return f"{job_id}|s{job_id}|run|user{job_id % 7}|team{job_id % 3}|train|normal|COMPLETED|{start}|{end}|600|{tres}\n"
 
 
+@pytest.mark.parametrize(("gpu_count", "card_omitted"), [(1, 0), (3, 1)])
+def test_query_window_is_opt_in_and_cpu_omissions_are_distinct(sender, tmp_path, monkeypatch, gpu_count, card_omitted):
+    config = sender.load_config(str(_config(tmp_path, accounting_lookback_hours=24, report_accounting_window=True)))
+    monkeypatch.setattr(sender, "MAX_ACCOUNTING_ROWS", 2)
+    text = "".join(_finished(i, gpus=int(i < gpu_count), ended=NOW - 30 + i) for i in range(3))
+
+    def run(argv, *args, sink):
+        assert argv[0].endswith("sacct")
+        sink.write(text.encode())
+        sink.seek(0)
+
+    monkeypatch.setattr(sender, "run_command", run)
+    section, _, failed = sender._accounting(config, None, None, NOW, {}, None, str(tmp_path))
+    assert not failed
+    sections = {"accounting": section}
+    sent = sender.build_envelope(config, sections, None, NOW + 60)["sections"]["accounting"]
+    assert sent["at"] == NOW and sent["lookback_hours"] == 24
+    assert sent["omitted"] == 1 and sent["card_rows_omitted"] == card_omitted
+    # Rollback while a cached section still has the optional metadata.
+    config["report_accounting_window"] = False
+    legacy = sender.build_envelope(config, sections, None, NOW + 60)["sections"]["accounting"]
+    assert set(legacy) == {"at", "ok", "text", "omitted"}
+
+
+def test_truncated_accounting_reports_possible_card_loss_without_inflating_weekly_omissions(tmp_path):
+    from gpumon.slurm.api import ranking_report
+    from test_slurm_envelope import _raw
+
+    # NOW is Monday morning in Asia/Shanghai. All 5,001 rows are in the same week.
+    text = "".join(_finished(i + 1, gpus=1, ended=NOW - 5200 + i) for i in range(5001))
+    raw = _raw(accounting={"at": NOW, "ok": True, "text": text, "lookback_hours": 24})
+    cluster = _cluster(ranking_enabled=True)
+    cfg = SlurmSettings(enabled=True, clusters=[cluster], db_path=tmp_path / "test.db")
+    store = SlurmStore(cfg.db_path)
+    store.init()
+    for now in (NOW, NOW + 120):
+        raw["collected_at"] = now
+        store.ingest(normalize(Envelope.model_validate(raw), cluster, now), cluster, cfg)
+    result = ranking_report(store, CLUSTER, cfg, NOW + 120, "week")
+    assert result["latest_query"]["card_rows_omitted"] == 1
+    assert result["state"] == "partial" and result["source_state"] == "ok"
+    assert result["coverage"] == {"state": "partial", "through": NOW, "truncated": True}
+    assert result["omitted"] == 0 and result["conflicts"] == 0
+    assert sum(row["gpu_hours"] for row in result["users"]) == pytest.approx(5000 / 6)
+    # A previous week with no coverage stays unknown, not an apparently healthy empty ranking.
+    last = ranking_report(store, CLUSTER, cfg, NOW + 120, "last_week")
+    assert last["state"] == "partial" and last["coverage"]["state"] != "complete"
+    store.close()
+
+
 def test_twenty_thousand_finished_rows_keep_every_accelerator_row(sender, tmp_path, monkeypatch):
     from gpumon.slurm.accounting import parse_sacct, usage_ranking
 
@@ -820,6 +871,8 @@ def test_the_source_service_keeps_accounting_within_its_row_limit(monkeypatch):
     source = SlurmSource(SourceConfig(cluster_id=CLUSTER, accounting_lookback_hours=24), command=command)
     asyncio.run(source.poll())
     assert source.sources["accounting"]["state"] == "ok" and source.sources["accounting"]["omitted"] == 1000
+    assert source.sources["accounting"]["lookback_hours"] == 24
+    assert source.sources["accounting"]["card_rows_omitted"] == 0
     finished = json.loads(source.body)["finished"]
     assert len(finished) == 5000 and sum(1 for row in finished if row["allocated_gpus"]) == 600
 

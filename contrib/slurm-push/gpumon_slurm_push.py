@@ -125,6 +125,8 @@ DEFAULTS = {
     "command_timeout_seconds": 20,
     "accounting_lookback_hours": 0,
     "accounting_interval_seconds": 300,
+    # Older receivers reject unknown fields. Enable only after upgrading the receiver.
+    "report_accounting_window": False,
     "max_section_age_seconds": 180,
     "send_timeout_seconds": 20,
     "max_job_rows": 5000,
@@ -216,6 +218,8 @@ def load_config(path):
             raise PushError("{} must be a string".format(key))
     if config["ca_file"] is not None and not os.path.isabs(config["ca_file"]):
         raise PushError("ca_file must be an absolute path")
+    if type(config["report_accounting_window"]) is not bool:
+        raise PushError("report_accounting_window must be a boolean")
     for key, (low, high) in LIMITS.items():
         value = config[key]
         if type(value) is not int or not low <= value <= high:
@@ -603,10 +607,11 @@ def keep_sacct(source):
     Lines with an allocated GRES come first, then those that ended last, as GPU Monitor keeps rows.
     Trimming here, on lines, needs only the last three fields of each (End, ElapsedRaw, AllocTRES;
     JobName may itself hold a pipe) and keeps at most the kept lines in memory. Return the kept lines
-    in their order and how many were left out.
+    in their order, total omissions and omissions that could include devices.
     """
     kept = []
     seen = 0
+    card_rows = 0
     for position, raw in enumerate(source):
         line = raw.decode("utf-8").rstrip("\n")
         if not line.strip():
@@ -616,16 +621,25 @@ def keep_sacct(source):
         ended = fields[1] if len(fields) == 4 and ISO_TIME.match(fields[1]) else ""
         heapq.heappush(kept, ((_gres_in(fields[-1]), ended, -position), line))
         if len(kept) > MAX_ACCOUNTING_ROWS:
-            heapq.heappop(kept)
+            (has_gres, _, _), dropped = heapq.heappop(kept)
+            # The sender does not know the receiver's GRES allowlist. Be conservative
+            # about any GRES or a row whose resources are unavailable.
+            tres = dropped.rsplit("|", 1)[-1].strip()
+            if has_gres or "=" not in tres:
+                card_rows += 1
     kept.sort(key=lambda item: -item[0][2])
-    return "".join(line + "\n" for _, line in kept), seen - len(kept)
+    return "".join(line + "\n" for _, line in kept), seen - len(kept), card_rows
 
 
-def _accounting_section(source, now):
-    text, omitted = keep_sacct(source)
+def _accounting_section(source, now, hours=None):
+    text, omitted, card_rows = keep_sacct(source)
     section = {"at": now, "ok": True, "text": text}
     if omitted:
         section["omitted"] = omitted
+    if hours:
+        section["lookback_hours"] = hours
+        if omitted:
+            section["card_rows_omitted"] = card_rows
     return section
 
 
@@ -662,7 +676,8 @@ def _accounting(config, previous, attempted, now, env, from_dir, scratch):
     try:
         with tempfile.TemporaryFile(prefix=".gpumon-slurm-", dir=scratch) as source:
             run_command(argv, config["command_timeout_seconds"], LARGE_OUTPUT_LIMIT, env, sink=source)
-            return _accounting_section(source, now), now, False
+            report_hours = hours if config["report_accounting_window"] else None
+            return _accounting_section(source, now, report_hours), now, False
     except (PushError, OSError, UnicodeError) as error:
         detail = str(error) if isinstance(error, PushError) else type(error).__name__
         sys.stderr.write("gpumon-slurm-push: accounting collection failed: {}\n".format(detail))
@@ -955,8 +970,17 @@ def build_envelope(config, sections, telemetry_path, now):
         if isinstance(sections.get(field), dict):
             kept[field] = _expire(_clean(field, sections[field]), now, max_age)
     if isinstance(sections.get("accounting"), dict):
-        kept["accounting"] = _expire(_clean("accounting", sections["accounting"]), now,
-                                     max_age + config["accounting_interval_seconds"])
+        stored = sections["accounting"]
+        accounting = _expire(_clean("accounting", stored), now, max_age + config["accounting_interval_seconds"])
+        # Always honor the send-time switch, including a cached section on rollback.
+        if config["report_accounting_window"] and accounting["ok"]:
+            hours = stored.get("lookback_hours")
+            dropped = stored.get("card_rows_omitted")
+            if type(hours) is int and 1 <= hours <= 48:
+                accounting["lookback_hours"] = hours
+            if type(dropped) is int and 0 <= dropped <= accounting.get("omitted", 0):
+                accounting["card_rows_omitted"] = dropped
+        kept["accounting"] = accounting
     envelope = {"kind": KIND, "version": 1, "cluster_id": config["cluster_id"], "collected_at": now,
                 "sections": kept}
     if telemetry_path is not None:

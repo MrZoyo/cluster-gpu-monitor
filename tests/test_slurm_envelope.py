@@ -99,7 +99,7 @@ def _source_and_envelope(monkeypatch):
         result = json.loads(output)
         sections[field] = _section(result[field], warnings=[w["description"] for w in result["warnings"]])
     raw = {"kind": "gpumon-slurm-raw", "version": 1, "cluster_id": CLUSTER, "collected_at": NOW,
-           "sections": {**sections, "accounting": {"at": NOW, "ok": True, "text": sacct}},
+           "sections": {**sections, "accounting": {"at": NOW, "ok": True, "text": sacct, "lookback_hours": 24}},
            "telemetry": _telemetry({"node001": parse_ppu_sample(PPU_SAMPLE, NOW)})}
     return json.loads(source.body), raw
 

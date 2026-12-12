@@ -133,6 +133,40 @@ leaves card memory out of tooltips, per-card tables, charts and legends, and in 
 memory no longer marks the telemetry partial. Such a cluster usually also needs
 `idle_uses_memory = false`; otherwise the idle state stays unknown.
 
+### Card readings and job placement
+
+`assigned_cards` retains the physical allocation even when the last reading predates the current
+attempt. The overview marks that reading with `job_sample=false`, as it does when the start time is
+unknown or the reading has expired. The job mean, board, detail, history curve and idle timer all
+exclude the sample. A fresh physical reading still contributes to the heatmap and cluster utilization.
+The series endpoint returns the cluster's `interval_s`, falling back to `poll_interval_s`. Charts
+break the line between samples more than two such intervals apart.
+
+### Weekly ranking coverage
+
+The ranking's `source_state` describes the latest accounting source. `latest_query.omitted` counts
+rows excluded from that query. Its optional `card_rows_omitted` counts those that might hold cards.
+The sender treats allocated GRES and uncertain resource counts conservatively. Rolling queries overlap
+and a row may already be in the database, so the page shows these counts separately from the weekly
+`omitted` and `conflicts`.
+
+The collector merges overlapping query intervals in `slurm.db` and retains intervals for 32 days.
+Queries missing only known CPU-only rows still count towards coverage. Later complete queries can
+fill gaps. Each week starts at midnight on Monday in `ranking_timezone`. Coverage for the current
+week runs through the latest query, and last week's coverage must reach the following Monday.
+`coverage.state` is `complete` for continuous coverage, `partial` for gaps and `unknown` when
+there is no evidence for the period. A healthy source with incomplete or unknown coverage yields
+a ranking `state` of `partial`. Coverage describes query intervals and truncation. Verify access
+to other users' accounting records separately.
+
+Upgrade Monitor first. The collector adds the `accounting_ranges` table at initialization. A
+read-only Web on an older database reports unknown coverage. An upgraded pull source supplies its
+query window automatically. Push mode stays compatible with older receivers by default. Once the
+receiver is upgraded, add `"report_accounting_window": true` to the sender's JSON configuration.
+The next live `sacct` query starts reporting intervals. Older envelopes and offline replays without
+window data leave coverage unknown. Remove that option before rolling back the receiver to stop
+sending the fields, including those in cached sections.
+
 ### Cluster doc links
 
 The Slurm page lists four doc links: user guide `guide`, queueing `queue`, idle rules `idle`,

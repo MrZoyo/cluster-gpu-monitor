@@ -58,6 +58,31 @@ Monitor 路径包括 `/api/slurm/status`、`/api/slurm/{id}/overview` 和 `/api/
 
 设备指标里没有显存的集群，设 `card_memory = false`：页面上的悬停提示、逐卡表格、曲线和图例都不显示显存，推送模式下显存为空也不算指标缺失。这类集群通常还要设 `idle_uses_memory = false`，否则闲置计时一直是未知。
 
+### 逐卡读数和作业归属
+
+队列确认作业已占卡时，`assigned_cards` 保留物理分配。若最近一次采样早于本次作业启动、启动时间未知或样本已过期，
+overview 里该卡的 `job_sample` 为 `false`。作业计算均值、方格、详情、曲线和闲置判断均排除这笔读数。
+仍在时效内的样本继续用于物理卡热图和集群利用率。曲线接口返回集群的 `interval_s`，未配置时才用全局
+`poll_interval_s`。相邻点超过两个间隔时曲线断开。
+
+### 周排行的覆盖范围
+
+排行响应的 `source_state` 表示最近一次记账来源的健康状态。`latest_query.omitted` 是这一轮省略的记录数，
+`latest_query.card_rows_omitted` 是其中可能占卡的记录数，缺少分类时保留未知。推送端遇到任何占用 GRES
+或无法确认设备数的行都会保守计入。多轮查询的时间段会重叠，同一条记录也可能已在库中。
+页面单列本轮省略数，不把它累加到周榜的 `omitted` 或 `conflicts`。
+
+采集器在 `slurm.db` 里合并有重叠的记账查询区间，保留 32 天内的区间。仅省略了确定未占卡记录的查询仍可覆盖该时段。
+后续完整查询可填补缺口。页面按 `ranking_timezone` 的周一零点划分统计周。本周检查到最新记账查询时间，
+上周检查到下周一零点。`coverage.state` 的 `complete` 表示查询区间连续覆盖，`partial` 表示部分覆盖，
+`unknown` 表示无足够的区间证据。若来源正常但无法确认连续覆盖，排行的 `state` 返回 `partial`。
+覆盖度只反映查询时间范围和截断情况，查看全部用户记账的权限仍需单独核实。
+
+升级时先更新 Monitor。采集器初始化时增建 `accounting_ranges` 表，Web 只读旧库时显示覆盖未知。
+拉取模式的新版采集服务自动带上查询窗口。推送模式默认兼容旧 Monitor，在接收端升级后于发送端的 JSON 配置加入
+`"report_accounting_window": true`，等下一次实际执行 `sacct` 后开始记录区间。旧信封和离线回放缺少窗口时不推算覆盖度。
+回退接收端前去掉发送端这一配置项，缓存的窗口字段也会随之停止发送。
+
 ### 集群文档链接
 
 Slurm 页面底部列出四个文档链接：使用说明 `guide`、排队说明 `queue`、闲置规则 `idle`、卡时口径 `accounting`。默认都指向仓库自带的占位页 `./help/cluster.html` 的对应小节。在集群下加 `[clusters.docs]` 子表即可换成自己的地址：

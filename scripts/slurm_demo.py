@@ -4,15 +4,12 @@ from __future__ import annotations
 import math
 import random
 import tempfile
-from datetime import datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
-from gpumon.slurm.accounting import usage_ranking
-from gpumon.slurm.api import accounting_state
+from gpumon.slurm.api import accounting_state, ranking_report
 from gpumon.slurm.config import ClusterSettings, SlurmSettings
 from gpumon.slurm.model import Snapshot
-from gpumon.slurm.store import ACCOUNTING_RETENTION_S, MAX_RANKING_ROWS, SlurmStore
+from gpumon.slurm.store import ACCOUNTING_RETENTION_S, SlurmStore
 from gpumon.slurm.view import overview
 
 STEP = 120
@@ -330,20 +327,6 @@ def _snapshot(spec: dict, ts: int, now: int, finished: list[dict]) -> Snapshot:
     })
 
 
-def _ranking(store: SlurmStore, cluster: ClusterSettings, cfg: SlurmSettings, now: int, window: str) -> dict:
-    local = datetime.fromtimestamp(now, ZoneInfo(cfg.ranking_timezone))
-    monday = (local - timedelta(days=local.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    since = monday - timedelta(days=7) if window == "last_week" else monday
-    until = monday if window == "last_week" else local
-    rows = store.finished(cluster.id, int(since.timestamp()), MAX_RANKING_ROWS + 1, until=now)
-    result = usage_ranking([row for row, conflict in rows if not conflict],
-                           since=int(since.timestamp()), until=int(until.timestamp()))
-    result["conflicts"] = sum(conflict for _, conflict in rows)
-    result.update(window=window, timezone=cfg.ranking_timezone, completed_only=True,
-                  state=accounting_state(store, cluster.id, now, cfg.stale_after_s))
-    return result
-
-
 def fixtures(now: int) -> dict:
     """Return the JSON each Slurm endpoint would serve, keyed by the static demo's file names."""
     now = int(now) // STEP * STEP
@@ -363,7 +346,7 @@ def fixtures(now: int) -> dict:
                 store.ingest(_snapshot(spec, ts, now, finished), cluster, cfg)
             snapshot, failed, idle = store.latest(cluster.id)
             view = overview(cluster, snapshot, failed, idle, now, cfg.stale_after_s)
-            shape = {"truncated": False, "interval_s": cfg.poll_interval_s}
+            shape = {"truncated": False, "interval_s": cluster.interval_s or cfg.poll_interval_s}
             since = now - CARD_HOURS * 3600
             out[f"slurm_overview.{cluster.id}.json"] = view
             out[f"slurm_series.{cluster.id}.json"] = {**store.series(cluster.id, now - TREND_HOURS * 3600), **shape}
@@ -381,9 +364,9 @@ def fixtures(now: int) -> dict:
                 # Same shape as the API: the reporting timezone comes from the ranking setting.
                 out[f"slurm_history.{cluster.id}.json"] = {
                     "jobs": [row for row, _ in rows[:HISTORY_LIMIT]], "truncated": len(rows) > HISTORY_LIMIT,
-                    "state": accounting_state(store, cluster.id, now, cfg.stale_after_s), "timezone": cfg.ranking_timezone}
+                    "state": accounting_state(snapshot, failed, now, cfg.stale_after_s), "timezone": cfg.ranking_timezone}
             if cluster.ranking_enabled:
                 for window in ("week", "last_week"):
-                    out[f"slurm_ranking.{cluster.id}.{window}.json"] = _ranking(store, cluster, cfg, now, window)
+                    out[f"slurm_ranking.{cluster.id}.{window}.json"] = ranking_report(store, cluster.id, cfg, now, window)
         store.close()
     return out

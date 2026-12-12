@@ -208,7 +208,62 @@ def test_accounting_is_separate_and_retains_cpu_jobs(local):
     assert history["state"] == "ok"
     assert [(job["id"], job["allocated_gpus"]) for job in history["jobs"]] == [("20", 0)]
     ranking = client.get("/api/slurm/pilot/ranking").json()
-    assert ranking["completed_only"] is True and ranking["state"] == "ok"
+    assert ranking["completed_only"] is True and ranking["source_state"] == "ok"
+    assert ranking["state"] == "partial" and ranking["coverage"]["state"] == "unknown"
+
+
+def test_accounting_ranges_merge_recover_and_expire(local):
+    cfg, store, _ = local
+    cluster = cfg.clusters[0]
+    cluster.ranking_enabled = True
+    store.init()
+    monday = 1_795_968_000  # 2026-11-30 00:00 in Asia/Shanghai
+
+    def collect(hour, lookback, **extra):
+        ts = monday + hour * 3600
+        raw = example_snapshot(ts)
+        raw["sources"]["accounting"].update(lookback_hours=lookback, **extra)
+        store.ingest(Snapshot.model_validate(raw), cluster, cfg)
+        return slurm.ranking_report(store, cluster.id, cfg, ts + 30, "week")
+
+    first = collect(24, 24, omitted=10, card_rows_omitted=0)
+    assert first["state"] == "ok" and first["coverage"]["through"] == monday + 86400
+    assert first["latest_query"]["omitted"] == 10 and first["omitted"] == 0
+    assert collect(48, 24, omitted=4)["coverage"]["truncated"]  # no GRES evidence
+    assert collect(72, 24)["coverage"]["state"] == "partial"  # persistent gap
+    assert collect(73, 48)["coverage"]["state"] == "partial"  # one hour still missing
+    assert collect(96, 48)["coverage"]["state"] == "partial"
+    with store.reader() as db:
+        assert db.execute("SELECT COUNT(*) FROM accounting_ranges").fetchone()[0] == 3
+    # Start another full week and recover a truncated query with an overlapping clean one.
+    assert collect(169, 2, omitted=1, card_rows_omitted=1)["state"] == "partial"
+    restored = collect(170, 3)
+    assert restored["state"] == "ok" and not restored["coverage"]["truncated"]
+    for hour in range(192, 337, 24):
+        collect(hour, 24)
+    previous = slurm.ranking_report(store, cluster.id, cfg, monday + 336 * 3600, "last_week")
+    assert previous["coverage"]["state"] == "complete" and previous["state"] == "ok"
+    collect(24 * 50, 1)
+    with store.reader() as db:
+        assert db.execute("SELECT COUNT(*) FROM accounting_ranges").fetchone()[0] == 1
+
+
+def test_old_slurm_database_serves_ranking_without_writer_migration(local):
+    cfg, store, client = local
+    cluster = cfg.clusters[0]
+    cluster.ranking_enabled = True
+    store.init()
+    ts = int(time.time())
+    store.ingest(Snapshot.model_validate(example_snapshot(ts)), cluster, cfg)
+    with store.writer() as db:
+        db.execute("DROP TABLE accounting_ranges")
+    ranking = client.get("/api/slurm/pilot/ranking").json()
+    assert ranking["source_state"] == "ok" and ranking["coverage"]["state"] == "unknown"
+    with store.reader() as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='accounting_ranges'").fetchone()
+    store.init()
+    with store.reader() as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='accounting_ranges'").fetchone()
 
 
 DEFAULT_DOCS = {key: f"./help/cluster.html#{key}" for key in ("guide", "queue", "idle", "accounting")}

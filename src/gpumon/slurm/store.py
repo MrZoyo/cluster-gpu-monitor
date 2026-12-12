@@ -10,7 +10,7 @@ from pathlib import Path
 from .accounting import TERMINAL_STATES
 from .config import ClusterSettings, SlurmSettings
 from .idle import update_idle
-from .model import Snapshot
+from .model import Snapshot, Source
 from .view import has_state, placements, sample_for_job, source_age, summarize
 
 ACCOUNTING_RETENTION_S = 32 * 86400
@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS finished (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS slurm_finished_end ON finished(cluster, ended_at);
 CREATE INDEX IF NOT EXISTS slurm_finished_terminal ON finished(cluster, ended_at) WHERE terminal=1 AND conflict=0;
+CREATE TABLE IF NOT EXISTS accounting_ranges (
+    cluster TEXT NOT NULL, truncated INTEGER NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+    PRIMARY KEY (cluster, truncated, last_at)
+) WITHOUT ROWID;
 """
 
 
@@ -140,19 +144,27 @@ class SlurmStore:
                         conflict = (finished.conflict OR finished.payload <> excluded.payload)
                     """, ((cluster.id, job.allocation_id, job.ended_at, job.model_dump_json(), job.state in TERMINAL_STATES)
                           for job in snapshot.finished if ts - ACCOUNTING_RETENTION_S <= job.ended_at <= ts + 30))
+                _record_window(db, cluster.id, snapshot.sources["accounting"])
             cutoff = ts - settings.retention_hours * 3600
             db.execute("DELETE FROM trend WHERE cluster=? AND ts<?", (cluster.id, cutoff))
             db.execute("DELETE FROM card_metrics WHERE cluster=? AND ts<?", (cluster.id, cutoff))
             db.execute("DELETE FROM finished WHERE cluster=? AND ended_at<?",
                        (cluster.id, ts - ACCOUNTING_RETENTION_S))
+            for truncated in (0, 1):
+                db.execute("DELETE FROM accounting_ranges WHERE cluster=? AND truncated=? AND last_at<?",
+                           (cluster.id, truncated, ts - ACCOUNTING_RETENTION_S))
         return True
 
     def latest(self, cluster: str) -> tuple[Snapshot | None, bool, dict]:
         if not self.path.is_file():
             return None, False, {}
         with self.reader() as db:
-            status = db.execute("SELECT failed FROM fetch_status WHERE cluster=?", (cluster,)).fetchone()
-            row = db.execute("SELECT payload, idle FROM snapshots WHERE cluster=?", (cluster,)).fetchone()
+            return self._latest(db, cluster)
+
+    @staticmethod
+    def _latest(db, cluster):
+        status = db.execute("SELECT failed FROM fetch_status WHERE cluster=?", (cluster,)).fetchone()
+        row = db.execute("SELECT payload, idle FROM snapshots WHERE cluster=?", (cluster,)).fetchone()
         return (Snapshot.model_validate_json(row["payload"]) if row else None,
                 bool(status and status["failed"]), json.loads(row["idle"]) if row else {})
 
@@ -185,14 +197,72 @@ class SlurmStore:
         if not self.path.is_file():
             return []
         with self.reader() as db:
-            # Include allocations ending after the ranking window, then clip explicitly.
-            where = "cluster=? AND ended_at>? AND ended_at<=?"
-            if terminal_only:
-                where += " AND terminal=1 AND conflict=0"
-            rows = db.execute("SELECT payload, conflict FROM finished WHERE " + where
-                              + " ORDER BY ended_at DESC, allocation_id LIMIT ?",
-                              (cluster, since, until, limit)).fetchall()
+            rows = _finished_rows(db, cluster, since, until, limit, terminal_only)
         return [(json.loads(row["payload"]), bool(row["conflict"])) for row in rows]
+
+    def ranking_data(self, cluster: str, since: int, until: int, now: int, *, current: bool):
+        """Read source health, coverage and allocations at the same SQLite snapshot."""
+        if not self.path.is_file():
+            return None, False, _coverage(None, cluster, None, since, until, current), []
+        with self.reader() as db:
+            snapshot, failed, _ = self._latest(db, cluster)
+            source = snapshot.sources.get("accounting") if snapshot else None
+            coverage = _coverage(db, cluster, source, since, until, current)
+            rows = _finished_rows(db, cluster, since, now, MAX_RANKING_ROWS + 1)
+        return snapshot, failed, coverage, [(json.loads(row["payload"]), bool(row["conflict"])) for row in rows]
+
+
+def _finished_rows(db, cluster, since, until, limit, terminal_only=False):
+    # Include allocations ending after the ranking window, then clip explicitly.
+    where = "cluster=? AND ended_at>? AND ended_at<=?"
+    if terminal_only:
+        where += " AND terminal=1 AND conflict=0"
+    return db.execute("SELECT payload, conflict FROM finished WHERE " + where
+                      + " ORDER BY ended_at DESC, allocation_id LIMIT ?",
+                      (cluster, since, until, limit)).fetchall()
+
+
+def _record_window(db, cluster: str, source: Source):
+    """Merge touching sacct windows by quality. Replayed sections do not add coverage."""
+    if source.state != "ok" or source.lookback_hours is None or source.at is None:
+        return
+    first, last = source.at - source.lookback_hours * 3600, source.at
+    truncated = int(bool(source.omitted and source.card_rows_omitted != 0))
+    # Each disjoint interval spans at least one hour, at most 32 days are retained.
+    overlap = "cluster=? AND truncated=? AND last_at>=? AND first_at<=?"
+    args = (cluster, truncated, first, last)
+    left, right = db.execute("SELECT min(first_at), max(last_at) FROM accounting_ranges WHERE " + overlap,
+                             args).fetchone()
+    if left is not None:
+        db.execute("DELETE FROM accounting_ranges WHERE " + overlap, args)
+        first, last = min(first, left), max(last, right)
+    db.execute("INSERT INTO accounting_ranges VALUES (?, ?, ?, ?)", (cluster, truncated, first, last))
+
+
+def _coverage(db, cluster: str, source: Source | None, since: int, until: int, current: bool) -> dict:
+    # A running week's coverage is assessed through the latest sacct query. A closed
+    # week must reach its actual end, even if the latest query predates that boundary.
+    through = until
+    if current and source and source.at is not None:
+        through = min(until, source.at)
+    result = {"state": "unknown", "through": None, "truncated": False}
+    if not db or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounting_ranges'").fetchone():
+        return result  # A read-only Web may be ahead of the writer during an upgrade.
+    if through <= since:
+        return result
+    # Intervals within each quality are disjoint and ordered by end time. Only the
+    # first intersecting one could cover the entire reporting window.
+    def first_range(truncated):
+        return db.execute("SELECT first_at, last_at FROM accounting_ranges WHERE cluster=? AND truncated=? "
+                          "AND last_at>? AND first_at<? ORDER BY last_at LIMIT 1",
+                          (cluster, truncated, since, through)).fetchone()
+
+    clean, cut = first_range(0), first_range(1)
+    if not clean and not cut:
+        return result
+    full = bool(clean and clean["first_at"] <= since and clean["last_at"] >= through)
+    return {"state": "complete" if full else "partial", "through": through,
+            "truncated": bool(cut and not full)}
 
 
 def _metrics(snapshot, placements_now, max_age):

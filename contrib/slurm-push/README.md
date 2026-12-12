@@ -68,6 +68,12 @@ than 5,000 finished allocations (GPU Monitor's limit) do not fail either: `colle
 with an allocated GRES first, then those that ended last, reading only the last three fields of
 each line, and the section says how many it left out.
 
+To report [weekly ranking coverage](../../docs/SLURM.en.md#weekly-ranking-coverage), upgrade the
+receiver to 0.8.0 or later first. Then set `"report_accounting_window": true`. The next live
+`sacct` query includes `lookback_hours` and, on truncation, `card_rows_omitted`. The latter
+counts rows that may hold devices. Offline fixtures do not establish query coverage. The default
+omits both fields for older receivers. Remove the setting before rolling back the receiver.
+
 ## Per-card digest
 
 `--telemetry FILE` adds per-card readings that the site already has. `index` must be the Slurm

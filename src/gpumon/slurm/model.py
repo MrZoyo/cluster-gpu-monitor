@@ -27,11 +27,14 @@ class Source(BaseModel):
     # With records left out, the jobs source's true running and pending totals, counted by the sender.
     running: Count | None = None
     pending: Count | None = None
+    # Optional on older collectors. An accounting query ends at "at", even when cached.
+    lookback_hours: int | None = Field(default=None, ge=1, le=48)
+    card_rows_omitted: Count | None = None
 
     @model_serializer(mode="wrap")
     def _without_unset_counts(self, handler):
         data = handler(self)
-        for key in ("omitted", "running", "pending"):
+        for key in ("omitted", "running", "pending", "lookback_hours", "card_rows_omitted"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data

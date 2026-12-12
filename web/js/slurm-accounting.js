@@ -559,6 +559,29 @@ window.SlurmUI.accounting = (() => {
     ]);
   }
 
+  function coverageNote(data) {
+    const coverage = data.coverage, latest = data.latest_query;
+    const messages = [];
+    if (coverage?.state === "unknown") {
+      messages.push(t("无法确认本统计周期的采集覆盖范围，榜单可能不完整。", "Coverage for this period is unknown. The ranking may be incomplete."));
+    } else if (coverage?.state === "partial") {
+      messages.push(coverage.truncated
+        ? t("统计周期内的记账查询有截断，卡时可能少计。", "Truncated accounting queries in this period may leave out card-hours.")
+        : t("统计周期内有采集缺口，卡时可能少计。", "Gaps in this period may leave out card-hours."));
+    }
+    // A rolling query can span two reporting weeks and may repeat allocations already saved.
+    if (latest?.omitted > 0) {
+      messages.push(t(`最近一次记账查询省略 ${count(latest.omitted)} 条记录。`,
+        `The latest accounting query omitted ${count(latest.omitted)} ${latest.omitted === 1 ? "row" : "rows"}.`));
+      messages.push(latest.card_rows_omitted == null
+        ? t("其中是否有占卡记录未知。", "Device usage in those rows is unknown.")
+        : latest.card_rows_omitted > 0
+          ? t(`其中 ${count(latest.card_rows_omitted)} 条可能占卡。`, `Possible device allocations among them: ${count(latest.card_rows_omitted)}.`)
+          : t("省略的记录均未占卡。", "None of those rows held devices."));
+    }
+    return messages.length ? note(messages.join(" ")) : null;
+  }
+
   async function rankingPanel(root, cluster, ui) {
     const win = ui.lastWeek ? "last_week" : "week";
     const data = await API.slurmRanking(cluster, win);
@@ -575,9 +598,12 @@ window.SlurmUI.accounting = (() => {
     const range = el("div", { class: "pai-rank-range" }, [
       el("span", { class: "mono" }, [`${reportClock(data.since, data.timezone)} → ${reportClock(data.until, data.timezone)}`]),
       el("span", {}, [zoneName(data.timezone) + (win === "week" ? t(" · 进行中", " · in progress") : "")]),
+      win === "week" && data.coverage?.through ? el("span", {}, [
+        t("记账截至 ", "Accounting through ") + reportClock(data.coverage.through, data.timezone)]) : null,
     ]);
     const users = (data.users || []).filter(item => number(item?.gpu_hours) != null);
-    const total = users.reduce((sum, item) => sum + item.gpu_hours, 0);
+    const incomplete = data.coverage && data.coverage.state !== "complete";
+    const total = incomplete && !users.length ? null : users.reduce((sum, item) => sum + item.gpu_hours, 0);
     const excluded = (number(data.omitted) ?? 0) + (number(data.conflicts) ?? 0);
     // 口径收进提示：配置了文档时是"卡时口径 ↗"链接，没配置时是一个低调的"口径"提示，悬停 / 聚焦时都能看到那句话
     const basis = data.completed_only === false ? t("卡时 = 卡数 × 运行时长。", "Card-hours = cards × run time.")
@@ -600,13 +626,15 @@ window.SlurmUI.accounting = (() => {
         controls,
       ]),
       el("div", { class: "slurm-rank-summary" }, [
-        el("div", { class: "pai-rank-stat total" }, [el("span", {}, [t("卡时合计", "Total card-hours")]), el("b", {}, [hoursText(total)])]),
+        el("div", { class: "pai-rank-stat total" }, [
+          el("span", {}, [incomplete ? t("已统计卡时", "Recorded card-hours") : t("卡时合计", "Total card-hours")]),
+          el("b", {}, [hoursText(total)])]),
         el("div", { class: "slurm-rank-notes" }, [
           excluded > 0 ? el("span", {}, [t(`${count(excluded)} 条分配记录未计入`, `${count(excluded)} allocation ${excluded === 1 ? "record" : "records"} omitted`)]) : null,
           basisNode,
         ]),
       ]),
-      boards,
+      coverageNote(data), boards,
     ]));
   }
 
