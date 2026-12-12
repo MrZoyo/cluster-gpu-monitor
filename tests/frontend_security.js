@@ -8,6 +8,7 @@ const { scripts } = require("./frontend_scripts.cjs");
 assert.deepEqual([...scripts].sort(), fs.readdirSync(path.join(__dirname, "..", "web", "js"))
   .filter(name => name.endsWith(".js")).sort(), "web/index.html must include each frontend script exactly once");
 require("./frontend_recovery.js");
+require("./frontend_charts.cjs");
 require("./frontend_pai_estimate.js");
 require("./frontend_pai_quota_quality.js");
 require("./frontend_pai_pod_order.js");
