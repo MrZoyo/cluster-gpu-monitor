@@ -455,11 +455,12 @@ any anonymous summary exception. Remove the setting before returning to an older
 - `caches` reports process-lifetime hits, misses and coalesced requests per bare-metal history
   query type, plus current entries and pending loads. The hit rate includes all three outcomes
   in its denominator. Disabled caches bypass these counters. Identical concurrent reads within
-  one time bucket share a result. Failures are never cached and wait timeouts return 503.
+  one time bucket share a result. Only the reader occupies a query slot. Failures are never cached.
+  A shared result that takes longer than `query_timeout_s` to arrive returns 503 to the waiting caller.
 - Counters are process-local and reset at restart. Reports contain no raw URLs, query parameters,
   usernames, job identifiers or SQL.
 
 On a development machine, run `uv run python scripts/benchmark_queries.py --cards 64 --repeats 20`.
 It creates synthetic rollups in a temporary directory, verifies all seven window results and
-compares independent reads with a batch. Choose 8, 64, 128 or 512 cards. The timings measure
+compares independent reads with a batch, and times a one-month global mean. Choose 8, 64, 128 or 512 cards. The timings measure
 local queries only and do not predict production concurrency.

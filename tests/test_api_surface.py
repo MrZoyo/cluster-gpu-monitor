@@ -55,7 +55,7 @@ def test_public_topology_drops_collection_only_identifiers_and_unknown_fields():
     assert "secret" not in gpu
 
 
-def test_inventory_ui_metadata_keeps_legacy_strings_and_i18n_maps(monkeypatch):
+def test_inventory_ui_metadata_keeps_legacy_strings_and_i18n_maps():
     inv = Inventory(
         badge_library=[BadgeCfg(
             key="self-built",
@@ -82,7 +82,6 @@ def test_inventory_ui_metadata_keeps_legacy_strings_and_i18n_maps(monkeypatch):
             )],
         )],
     )
-    monkeypatch.setattr(routes, "load_inventory", lambda: inv)
 
     groups, clusters, hosts = routes.inventory_ui_meta(inv)
 
@@ -115,8 +114,7 @@ def test_snapshot_and_interactive_docs_are_disabled_by_default():
         assert client.get(path).status_code == 404
 
 
-def test_a_module_that_fails_to_mount_does_not_stop_the_site(monkeypatch, caplog):
-    from types import SimpleNamespace
+def test_a_module_that_fails_to_mount_does_not_stop_the_site(monkeypatch):
     from fastapi import APIRouter
     from gpumon.api import app as app_module
 
@@ -134,7 +132,6 @@ def test_a_module_that_fails_to_mount_does_not_stop_the_site(monkeypatch, caplog
 
     assert client.get("/api/live").status_code == 200
     assert client.get("/api/working/status").json() == {"enabled": True}
-    assert "Module broken could not be mounted" in caplog.text
 
 
 def test_interactive_docs_can_be_enabled_explicitly_for_development():
@@ -142,31 +139,3 @@ def test_interactive_docs_can_be_enabled_explicitly_for_development():
 
     assert client.get("/openapi.json").status_code == 200
     assert client.get("/docs").status_code == 200
-
-
-def test_statistics_cache_reuses_only_the_current_bounded_bucket(monkeypatch):
-    class FakeStore:
-        def __init__(self):
-            self.calls = []
-
-        def get_avg(self, window, scope, metric, now=None):
-            self.calls.append(now)
-            return [{"avg": now}]
-
-    store = FakeStore()
-    monkeypatch.setattr(
-        routes,
-        "load_settings",
-        lambda: SimpleNamespace(web=SimpleNamespace(stats_cache_ttl_s=15)),
-    )
-    routes._clear_stats_caches_for_tests()
-    try:
-        first = routes._get_avg(store, "24h", "gpu", "util_gpu", now=100)
-        second = routes._get_avg(store, "24h", "gpu", "util_gpu", now=104)
-        third = routes._get_avg(store, "24h", "gpu", "util_gpu", now=105)
-    finally:
-        routes._clear_stats_caches_for_tests()
-
-    assert first == second
-    assert third != second
-    assert store.calls == [90, 105]

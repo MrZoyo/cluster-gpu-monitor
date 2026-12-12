@@ -23,9 +23,8 @@ _gate_lock = threading.Lock()
 _gate: _QueryGate | None = None
 
 
-def _get_query_gate() -> _QueryGate:
+def _get_query_gate(web) -> _QueryGate:
     global _gate
-    web = load_settings().web
     key = (web.max_query_concurrency, web.query_queue_timeout_s)
     with _gate_lock:
         if _gate is None or (_gate.concurrency, _gate.wait_s) != key:
@@ -41,36 +40,34 @@ def _retry_after(wait_s: float) -> str:
     return str(max(1, math.ceil(wait_s)))
 
 
-def bounded_query(func):
-    """限制昂贵 HTTP 查询并把 SQLite 主动中断转换为通用 503。"""
-
-    @wraps(func)
-    def wrapped(*args, **kwargs):
-        gate = _get_query_gate()
-        acquired = gate.semaphore.acquire(timeout=gate.wait_s)
-        if not acquired:
+def run_bounded(web, func, /, *args, **kwargs):
+    """Charge concurrency to a database read, including uncached reads."""
+    gate = _get_query_gate(web)
+    acquired = gate.semaphore.acquire(timeout=gate.wait_s)
+    if not acquired:
+        raise HTTPException(
+            status_code=503,
+            detail="查询繁忙，请稍后重试",
+            headers={"Retry-After": _retry_after(gate.wait_s)},
+        )
+    try:
+        return func(*args, **kwargs)
+    except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc).lower():
             raise HTTPException(
                 status_code=503,
-                detail="查询繁忙，请稍后重试",
-                headers={"Retry-After": _retry_after(gate.wait_s)},
-            )
-        try:
-            return func(*args, **kwargs)
-        except sqlite3.OperationalError as exc:
-            if "interrupted" in str(exc).lower():
-                raise HTTPException(
-                    status_code=503,
-                    detail="查询超过服务器时间上限，请稍后重试",
-                    headers={"Retry-After": "1"},
-                ) from None
-            raise
-        finally:
-            gate.semaphore.release()
+                detail="查询超过服务器时间上限，请稍后重试",
+                headers={"Retry-After": "1"},
+            ) from None
+        raise
+    finally:
+        gate.semaphore.release()
+
+
+def bounded_query(func):
+    """Gate an uncached route for its entire operation."""
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        return run_bounded(load_settings().web, func, *args, **kwargs)
 
     return wrapped
-
-
-def _reset_query_gate_for_tests() -> None:
-    global _gate
-    with _gate_lock:
-        _gate = None

@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from gpumon.api import diagnostics, routes
 from gpumon.api.app import create_app
 from gpumon.api.stats_cache import StatsCache
-from gpumon.models import WebSettings
+from gpumon.models import Settings, WebSettings
 
 
 def wait_for(predicate):
@@ -20,43 +20,58 @@ def wait_for(predicate):
         time.sleep(0.005)
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_one_query_for_concurrent_misses_and_no_sticky_failure(fail):
+def test_single_flight_leaves_capacity_for_other_queries(monkeypatch):
+    settings = Settings(web={"max_query_concurrency": 2, "query_queue_timeout_s": 0})
     cache = StatsCache(2)
-    web = WebSettings()
+    release = Event()
     calls = []
-    unblock = Event()
 
-    def load(key, *, now):
-        calls.append((key, now))
-        if key == "slow":
-            assert unblock.wait(5)
-            if fail:
-                raise ValueError("failure")
-        return key
+    class Store:
+        def get_avg(self, window, scope, metric, now):
+            calls.append(window)
+            if window != "24h":
+                assert release.wait(5)
+            return [{"avg": 70}]
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        futures = [pool.submit(cache.get, web, load, "slow", now=100) for _ in range(4)]
+    store = Store()
+    monkeypatch.setattr(routes, "get_store", lambda: store)
+    monkeypatch.setattr(routes, "load_settings", lambda: settings)
+    monkeypatch.setitem(routes.CACHES, "avg", cache)
+    monkeypatch.setattr(routes.time, "time", lambda: 100)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(routes.metrics_avg, "12h", "host", "util_gpu")
+        joined = pool.submit(routes.metrics_avg, "12h", "host", "util_gpu")
         try:
-            wait_for(lambda: cache.info()["coalesced"] == 3)
-            assert pool.submit(cache.get, web, load, "fast", now=100).result(timeout=1) == "fast"
-            assert calls == [("slow", 90), ("fast", 90)]
+            wait_for(lambda: cache.info()["coalesced"] == 1)
+            assert routes.metrics_avg("24h", "host", "util_gpu")["items"] == [{"avg": 70}]
+            assert calls == ["12h", "24h"]
+            other = pool.submit(routes.metrics_avg, "1w", "host", "util_gpu")
+            wait_for(lambda: "1w" in calls)
+            with pytest.raises(HTTPException) as busy:
+                routes.metrics_avg("1m", "host", "util_gpu")
+            assert busy.value.status_code == 503 and "Retry-After" in busy.value.headers
         finally:
-            unblock.set()
-        for result in futures:
-            if fail:
-                with pytest.raises(ValueError):
-                    result.result(timeout=2)
-            else:
-                assert result.result(timeout=2) == "slow"
+            release.set()
+        assert first.result() == joined.result()
+        assert other.result()["items"] == first.result()["items"]
 
-    assert cache.info()["pending"] == 0
-    failed = fail
-    fail = False
-    assert cache.get(web, load, "slow", now=104) == "slow"
-    assert calls.count(("slow", 90)) == (2 if failed else 1)
-    assert cache.info()["hits"] == (0 if failed else 1)
-    assert cache.info()["entries"] == 2
+
+def test_failed_read_is_retryable_and_success_expires_at_bucket_boundary():
+    calls = []
+    cache = StatsCache(2)
+
+    def load(*, now):
+        calls.append(now)
+        if len(calls) == 1:
+            raise ValueError("unavailable")
+        return now
+
+    web = WebSettings(stats_cache_ttl_s=15)
+    with pytest.raises(ValueError):
+        cache.get(web, load, now=100)
+    assert cache.get(web, load, now=101) == cache.get(web, load, now=104) == 90
+    assert cache.get(web, load, now=105) == 105
+    assert calls == [90, 90, 105]
 
 
 def test_wait_timeout_does_not_cancel_or_replace_the_original_query():

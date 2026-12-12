@@ -8,6 +8,8 @@ import time
 
 from fastapi import HTTPException
 
+from .query_control import run_bounded
+
 
 class StatsCache:
     """One reader per key and time bucket. Other keys never wait for its SQL."""
@@ -23,7 +25,7 @@ class StatsCache:
         now = int(time.time()) if now is None else now
         ttl = web.stats_cache_ttl_s
         if not ttl:
-            return load(*args, now=now, **kwargs)
+            return run_bounded(web, load, *args, now=now, **kwargs)
         as_of = now - now % ttl
         key = (load, as_of, args, tuple(sorted(kwargs.items())))
         with self._lock:
@@ -46,7 +48,7 @@ class StatsCache:
                 raise HTTPException(503, "查询等待超时，请稍后重试", headers={"Retry-After": "1"}) from None
 
         try:
-            value = load(*args, now=as_of, **kwargs)
+            value = run_bounded(web, load, *args, now=as_of, **kwargs)
         except BaseException as exc:
             with self._lock:
                 del self._pending[key]
@@ -66,11 +68,6 @@ class StatsCache:
             return {"hits": self._hits, "misses": self._misses, "coalesced": self._joined,
                     "hit_rate": round(self._hits / requests, 4) if requests else None,
                     "entries": len(self._entries), "pending": len(self._pending)}
-
-    def clear(self):
-        with self._lock:
-            self._entries.clear()
-            self._hits = self._misses = self._joined = 0
 
 
 # Separate limits prevent series requests from evicting large, expensive rankings.

@@ -23,7 +23,7 @@ from .deps import (
     valid_user_sort,
     valid_window,
 )
-from .query_control import bounded_query
+from .query_control import run_bounded
 from .stats_cache import CACHES
 from .topology import (inventory_ui_meta, localized_api_fields, merge_inventory,
                        orphan_cluster_meta, public_topology)
@@ -45,15 +45,6 @@ def _inactive_host_keys() -> set[str]:
         for host in cluster.hosts
         if cluster.status != "active" or host.status != "active"
     }
-
-
-def _get_avg(store, window: str, scope: str, metric: str, now: int | None = None):
-    return CACHES["avg"].get(load_settings().web, store.get_avg, window, scope, metric, now=now)
-
-
-def _clear_stats_caches_for_tests() -> None:
-    for cache in CACHES.values():
-        cache.clear()
 
 
 @router.get("/meta")
@@ -84,17 +75,16 @@ def topology():
 
 
 @router.get("/overview")
-@bounded_query
 def overview(window: str = Query("24h")):
     """总览页一把拿全：集群→机→卡（瞬时 + 该窗均值 + coverage + 使用人），加全局汇总。"""
     window = valid_window(window)
     store = get_store()
     now = int(time.time())
-    live_data = store.read_live(now)
+    web = load_settings().web
+    avg_list, global_avg = CACHES["overview_averages"].get(web, store.get_overview_averages, window, now=now)
+    live_data = run_bounded(web, store.read_live, now)
     topo, groups, cluster_meta, host_meta = merge_inventory(live_data.topology, load_inventory())
     snap = live_data.samples
-    avg_list, global_avg = CACHES["overview_averages"].get(
-        load_settings().web, store.get_overview_averages, window, now=now)
     avg_by_gpu = {a["gpu_id"]: a for a in avg_list}
     recent_by_gpu = live_data.recent
     status_by_host = live_data.statuses
@@ -214,7 +204,6 @@ def overview(window: str = Query("24h")):
 
 
 @router.get("/metrics/avg")
-@bounded_query
 def metrics_avg(window: str = Query("24h"),
                 scope: str = Query("gpu"),
                 metric: str = Query("util_gpu")):
@@ -223,11 +212,10 @@ def metrics_avg(window: str = Query("24h"),
     metric = valid_metric(metric)
     store = get_store()
     return {"window": window, "scope": scope, "metric": metric,
-            "items": _get_avg(store, window, scope, metric)}
+            "items": CACHES["avg"].get(load_settings().web, store.get_avg, window, scope, metric)}
 
 
 @router.get("/metrics/avg_multi")
-@bounded_query
 def metrics_avg_multi(scope: str = Query("host"),
                       metric: str = Query("util_gpu")):
     scope = valid_scope(scope)
@@ -238,7 +226,6 @@ def metrics_avg_multi(scope: str = Query("host"),
 
 
 @router.get("/metrics/series")
-@bounded_query
 def metrics_series(scope: str = Query("gpu"),
                    id: int | None = Query(None, ge=1),
                    metric: str = Query("util_gpu"),
@@ -253,7 +240,6 @@ def metrics_series(scope: str = Query("gpu"),
 
 
 @router.get("/users/top")
-@bounded_query
 def users_top(window: str = Query("24h"),
               by: str = Query("gpu_hours"),
               limit: int = Query(20, ge=1, le=100),
@@ -271,7 +257,6 @@ def users_top(window: str = Query("24h"),
 
 
 @router.get("/users/ranking")
-@bounded_query
 def users_ranking(window: str = Query("24h")):
     """全局用户占用排行：同 username 跨设备聚合，按设备拆分 gpu_hours（堆叠条用）。
     退役机器(status=retired)彻底移除，其 GPU·h 不计入合计。"""
