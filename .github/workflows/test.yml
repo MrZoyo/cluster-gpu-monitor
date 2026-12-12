@@ -48,6 +48,25 @@ jobs:
           bash -n src/gpumon/collector/remote_probe.sh
           bash -n scripts/probe_one.sh
           bash -n scripts/verify_e2e.sh
+          bash -n scripts/test-browser.sh
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+      - name: Install local fixture dependencies
+        run: uv sync --frozen --extra dev --python 3.12
+      - name: Install test-only Chromium and fonts
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - name: Run browser regressions against local fixtures
+        env:
+          NODE_PATH: ${{ runner.temp }}/browser/node_modules
+        run: bash scripts/test-browser.sh
 
   docker:
     runs-on: ubuntu-latest
