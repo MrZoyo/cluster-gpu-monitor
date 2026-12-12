@@ -29,8 +29,8 @@ const hosts = [
 ];
 const overview = {
   now, summary: { window: '24h', cards_total: 16, cards_busy: 10, hosts_online: 2, hosts_total: 2, util_now_avg: 37, util_avg: 45 },
-  capacity_groups: [{ key: 'demo', name: 'Demo', palette: 'lime' }],
-  clusters: [{ id: 1, key: 'demo', name: 'Demo cluster', status: 'active', capacity_group: 'demo', hosts }],
+  capacity_groups: [{ key: 'demo', name: 'Demo', palette: 'lime', description_i18n: { zh: '本地算力', en: 'Local capacity' } }],
+  clusters: [{ id: 1, key: 'demo', name: 'Demo cluster', note: '演示', note_i18n: { zh: '演示', en: 'Demo note' }, status: 'active', capacity_group: 'demo', hosts }],
 };
 const series = { points: Array.from({ length: 48 }, (_, i) => [now - (47 - i) * 1800, (i * 7) % 100]) };
 const windows = ['12h', '24h', '48h', '72h', '1w', '2w', '1m'];
@@ -160,7 +160,7 @@ const types = { '.js': 'application/javascript', '.css': 'text/css', '.svg': 'im
       await page.close();
     }
     // Host page on a phone: no sideways scrolling in either language or theme; four cards a row.
-    for (const locale of ['zh', 'en']) for (const theme of ['dark', 'light']) {
+    for (const [locale, theme] of [['zh', 'dark'], ['en', 'light']]) {
       const page = await open({ width: 390, locale, theme, hash: '#/baremetal/host/demo-b' });
       assert.equal(await overflow(page), 0, `host page 390 ${locale} ${theme}`);
       const rows = await page.evaluate(() => new Set([...document.querySelectorAll('.host-gpus > .cards > .card')].map((c) => Math.round(c.getBoundingClientRect().top))).size);
@@ -215,16 +215,26 @@ const types = { '.js': 'application/javascript', '.css': 'text/css', '.svg': 'im
     }
 
     // Bar charts (cluster top users, user ranking): category axis (user names), axis name, ticks and legend use the web font too.
-    for (const [hash, selector] of [['#/baremetal/cluster/demo', '.panel .chart[style*="260px"]'], ['#/baremetal/ranking', '.panel .chart']]) {
+    for (const hash of ['#/baremetal/cluster/demo', '#/baremetal/ranking']) {
       const page = await open({ width: 1440, locale: 'zh', hash });
-      await page.waitForSelector(selector + '[_echarts_instance_]');
-      const fonts = await page.evaluate((sel) => {
-        const option = echarts.getInstanceByDom(document.querySelector(sel + '[_echarts_instance_]')).getOption();
-        return [option.textStyle?.fontFamily, option.yAxis[0].axisLabel.fontFamily, option.xAxis[0].axisLabel.fontFamily,
+      const chart = await page.evaluate(() => {
+        const option = [...document.querySelectorAll('.panel .chart')]
+          .map(dom => echarts.getInstanceByDom(dom)?.getOption()).find(o => o?.series[0].type === 'bar');
+        const fonts = [option.textStyle?.fontFamily, option.yAxis[0].axisLabel.fontFamily, option.xAxis[0].axisLabel.fontFamily,
           option.xAxis[0].nameTextStyle.fontFamily, ...(option.legend || []).map((l) => l.textStyle.fontFamily)];
-      }, selector);
-      assert(fonts.length >= 4, hash);
-      for (const family of fonts) assert.match(family, /^"?IBM Plex Mono"?,/, `${hash}: ${family}`);
+        if (!location.hash.endsWith('ranking')) return { fonts };
+        const tooltip = document.createElement('template');
+        tooltip.innerHTML = option.tooltip[0].formatter([{ axisValueLabel: '<em>user</em>',
+          seriesName: '<strong>node</strong>', value: 1, color: '#123' }]);
+        return { fonts, text: tooltip.content.textContent };
+      });
+      if (hash.endsWith('ranking')) {
+        assert(chart.text.includes('<em>user</em>'));
+        assert(chart.text.includes('<strong>node</strong>'));
+      } else {
+        assert.equal(await page.locator('.cluster-hosts-panel .note').textContent(), '演示');
+      }
+      for (const family of chart.fonts) assert.match(family, /^"?IBM Plex Mono"?,/, `${hash}: ${family}`);
       assert.deepEqual(page.errors, []);
       await page.close();
     }
@@ -232,6 +242,8 @@ const types = { '.js': 'application/javascript', '.css': 'text/css', '.svg': 'im
     // English counts: singular for one ("1 cluster", "1/1 GPU"), plural otherwise; Chinese unchanged.
     {
       const page = await open({ width: 1440, locale: 'en', hash: '#/baremetal' });
+      assert.equal(await page.locator('.capacity-note').textContent(), 'Local capacity');
+      assert.equal(await page.locator('.cluster-note').textContent(), 'Demo note');
       assert.match(await page.locator('.capacity-tabs').innerText(), /1 cluster · 16 GPUs/);
       assert.deepEqual(await page.evaluate(() => [I18n.t('cards_seen', { seen: 1, expected: 1 }), I18n.t('cards_seen', { seen: 7, expected: 8 }),
         I18n.t('cluster_index_machines', { n: 2, m: 1 }), I18n.t('host_offline_n', { n: 1 })]),

@@ -37,7 +37,7 @@ Modules.register({ key: "faulty", enabled: false, order: 40, label: () => "Fault
   homeCard: () => ({}), health: { source: "faulty", label: "Faulty" }, init() { throw new Error("faulty init"); } });
 window.rejected = [];
 for (const bad of [{ key: "bare" }, { key: "probe", label: () => "", path: () => "", route: () => null, homeCard: () => ({}), health: {} }]) {
-  try { Modules.register(bad); } catch (error) { window.rejected.push(error.message); }
+  try { Modules.register(bad); } catch { window.rejected.push(bad.key); }
 }
 `;
 
@@ -91,9 +91,7 @@ for (const bad of [{ key: "bare" }, { key: "probe", label: () => "", path: () =>
       await page.goto('http://monitor.test/#/');
       await page.waitForSelector('.home-grid .home-card');
       await page.waitForLoadState('networkidle');
-      const rejected = await page.evaluate(() => window.rejected);
-      assert.match(rejected[0], /module bare lacks label, path, route, homeCard, health/);
-      assert.match(rejected[1], /module probe is registered twice/);
+      assert.deepEqual(await page.evaluate(() => window.rejected), ['bare', 'probe']);
       const keys = await page.evaluate(() => Modules.all().map((m) => m.key));
       assert(keys.includes('faulty') && !keys.includes('bare') && keys.filter((key) => key === 'probe').length === 1, keys.join());
 

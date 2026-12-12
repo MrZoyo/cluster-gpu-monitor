@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from gpumon.api import routes, public_summary
-from gpumon.db.store import Store
+from gpumon.db.store import SCHEMA_PATH, Store
 from gpumon.db.rollup import Rollup
 from gpumon.models import GpuSample, HostSample, ProbeResult, ProcSample
 from test_adaptive_probe import make_store
@@ -70,9 +70,13 @@ def test_recent_mean_uses_period_weights(tmp_path, configured):
 def test_metadata_only_upgrade_preserves_old_samples_and_is_idempotent(tmp_path):
     path = tmp_path / 'legacy.db'
     conn = sqlite3.connect(path)
-    schema = __import__('gpumon.db.store', fromlist=['SCHEMA_PATH']).SCHEMA_PATH.read_text()
-    # Reconstruct the old rollup layout, without the additive column.
-    conn.executescript('\n'.join(line for line in schema.splitlines() if not ('_weight_s REAL' in line or 'weight_s      REAL' in line)))
+    # Start with a pre-weight rollup. Whitespace in the current schema is immaterial.
+    conn.execute("""CREATE TABLE rollup_gpu_5m (
+        gpu_id INTEGER NOT NULL REFERENCES gpu_card(id), bucket_ts INTEGER NOT NULL, n INTEGER NOT NULL,
+        util_gpu_avg REAL, util_gpu_max INTEGER, util_mem_avg REAL, mem_used_avg REAL, mem_used_max INTEGER,
+        temp_avg REAL, temp_max INTEGER, power_avg REAL, PRIMARY KEY (gpu_id, bucket_ts)
+    )""")
+    conn.executescript(SCHEMA_PATH.read_text())
     conn.execute("INSERT INTO cluster VALUES(1,'c','C',0)")
     conn.execute("INSERT INTO host(id,cluster_id,key,ssh_alias,display_name,gpu_count) VALUES(1,1,'test','a','Test',1)")
     conn.execute("INSERT INTO gpu_card(id,host_id,gpu_index,uuid) VALUES(1,1,0,'GPU-test')")
