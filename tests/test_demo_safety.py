@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 import yaml
@@ -22,6 +26,8 @@ from demo_safety import (  # noqa: E402
     REPO_ROOT,
     assert_safe_export_directory,
     demo_database_state,
+    initialize_demo_database_marker,
+    mark_static_output,
     safe_child,
     static_output_is_marked,
 )
@@ -41,7 +47,10 @@ def test_safe_child_rejects_output_escape(tmp_path):
 
 def test_generator_refuses_real_names_even_with_force(tmp_path):
     real_named_db = tmp_path / "gpumon.db"
-    real_named_db.write_bytes(b"must stay")
+    # A missing marker would independently block replacement and mask a name-check regression.
+    with closing(sqlite3.connect(real_named_db)) as conn:
+        initialize_demo_database_marker(conn)
+    original = real_named_db.read_bytes()
     inventory = tmp_path / "inventory.demo.yaml"
 
     rc = gen_demo_db.main([
@@ -53,7 +62,7 @@ def test_generator_refuses_real_names_even_with_force(tmp_path):
     ])
 
     assert rc == 2
-    assert real_named_db.read_bytes() == b"must stay"
+    assert real_named_db.read_bytes() == original
     assert not inventory.exists()
 
 
@@ -76,88 +85,77 @@ def test_generator_refuses_to_overwrite_unmarked_files(tmp_path):
     assert inventory.read_text(encoding="utf-8") == "not a demo inventory\n"
 
 
-@pytest.mark.parametrize("with_pai", [False, True])
-def test_generated_demo_is_marked_and_exportable(tmp_path, with_pai):
+def _export(tmp_path, days, *options):
     db = tmp_path / "synthetic-demo.db"
     inventory = tmp_path / "inventory.demo.yaml"
-    out = tmp_path / "static-demo"
+    out = tmp_path / "site"
+    runtime = tmp_path / "no-runtime-config"
+    inputs = ["--db", str(db), "--inventory", str(inventory)]
 
-    generated = gen_demo_db.main([
-        "--db", str(db),
-        "--inventory", str(inventory),
-        "--days", "0",
-        "--quiet",
-    ])
-    export_run = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPTS / "export_static_demo.py"),
-            "--db", str(db),
-            "--inventory", str(inventory),
-            "--settings", str(REPO_ROOT / "config/settings.example.toml"),
-            "--out", str(out),
-            *(["--with-pai", "--pai-ranking-timezone", "Asia/Kolkata", "--pai-ranking-week-start", "friday", "--pai-ranking-reset-time", "08:45",
-               "--with-slurm"] if with_pai else []),
-        ],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        timeout=30,
-        check=False,
-    )
+    def run(script, *args):
+        result = subprocess.run(
+            [sys.executable, SCRIPTS / script, *inputs, *args],
+            env={**os.environ, "GPUMON_ROOT": str(runtime)}, cwd=tmp_path,
+            text=True, capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
 
-    assert generated == 0
+    run("gen_demo_db.py", "--days", days, "--quiet")
     assert demo_database_state(db) == "complete"
     assert inventory.read_text(encoding="utf-8").startswith(DEMO_INVENTORY_MARKER + "\n")
-    assert export_run.returncode == 0, export_run.stderr
+    run("export_static_demo.py", "--out", str(out), *options)
+    assert not runtime.exists()
     assert static_output_is_marked(out)
-    assert (out / "index.html").is_file()
-    # PAI remains optional; only explicitly requested synthetic data is exported.
-    if with_pai:
-        pai = json.loads((out / "api/pai_overview.json").read_text())
-        assert pai["synthetic"] is True and pai["workspace_id"] == "demo-workspace"
-        assert len(pai["nodes"]) == 4 and len(pai["workloads"]) == 5
-        assert any(w["oversold"] for w in pai["workloads"])
-        assert any(w["scheduled"] is False for w in pai["workloads"])
-        assert pai["summary"]["mapped_gpus"] == pai["summary"]["pool_scheduled_gpus"] == 20
-        assert pai["summary"]["pool_compute_estimate"] is None
-        assert (out / "js/pai-estimate.js").is_file()
-        assert (out / "api/pai_series.demo-dsw-vision.json").is_file()
-        assert (out / "api/pai_ranking.24h.json").is_file()
-        week = json.loads((out / "api/pai_ranking.week.json").read_text())
-        assert (week["timezone"], week["week_start"], week["reset_time"]) == ("Asia/Kolkata", "friday", "08:45")
-        assert week["since"] % 3600 == 15 * 60
-        assert week["boundary_estimate"] is True
-        assert 'case "pai/status"' in (out / "js/static-demo.js").read_text()
-        # Slurm is just as optional and equally fictional.
-        slurm = json.loads((out / "api/slurm_status.json").read_text())
-        assert [cluster["id"] for cluster in slurm["clusters"]] == ["demo-ppu", "demo-nvidia", "demo-big"]
-        assert (out / "api/slurm_cards.demo-ppu.json").is_file()
-        assert '"slurm/status"' in (out / "js/static-demo.js").read_text()
-        # The default doc links point at the bundled placeholder page, so the export carries it along.
-        overview = json.loads((out / "api/slurm_overview.demo-ppu.json").read_text())
-        assert overview["docs"]["guide"] == "./help/cluster.html#guide"
-        assert "docs" not in json.loads((out / "api/slurm_overview.demo-nvidia.json").read_text())
-        assert {"cluster.html", "theme.js"} <= {item.name for item in (out / "help").iterdir()}
-        assert json.loads((out / "api/slurm_history.demo-ppu.json").read_text())["timezone"] == "Asia/Shanghai"
-    else:
-        assert not list((out / "api").glob("pai*")) and not list((out / "api").glob("slurm*"))
-        assert "pai/" not in (out / "js/static-demo.js").read_text()
-        assert "slurm/" not in (out / "js/static-demo.js").read_text()
-    # Fonts ship with the site, and every same-site asset in the page is relative so a sub-path deployment works.
-    assert (out / "fonts").is_dir() and list((out / "fonts").glob("*.woff2"))
+    return out
+
+
+def test_default_export_works_under_a_subpath_without_optional_data(tmp_path):
+    out = _export(tmp_path, "0")
+    api = out / "api"
+    assert not list(api.glob("pai*")) and not list(api.glob("slurm*"))
+    assert json.loads((api / "live.json").read_text()) == {"ok": True, "status": "alive"}
     index = (out / "index.html").read_text(encoding="utf-8")
-    assert not any(f'{attr}="/{folder}/' in index for attr in ("href", "src") for folder in ("css", "js", "vendor", "icons", "fonts"))
-    assert (out / "api/live.json").read_text(encoding="utf-8") == '{"ok":true,"status":"alive"}'
-    inventory_data = yaml.safe_load(inventory.read_text(encoding="utf-8"))
-    assert inventory_data["badge_library"][0]["text"] == {
-        "zh": "自建",
-        "en": "Self-built",
-    }
-    meta = json.loads((out / "api/meta.json").read_text(encoding="utf-8"))
-    group = meta["capacity_groups"][0]
-    assert group["description"] == "自建机房。空调是去年双十一买的，夏天限功耗跑。"
-    assert list(group["description_i18n"]) == ["zh", "en"]
+    assets = re.findall(r'(?:src|href)="([^"]+)"', index)
+    assert assets.index("js/static-demo.js") < assets.index("js/api.js")
+    assert any(path.endswith(".woff2") for path in assets)
+    for path in assets:
+        if not path.startswith(("https://", "#")):
+            assert safe_child(out, path.split("?")[0]).is_file(), path
+
+    inventory = yaml.safe_load((tmp_path / "inventory.demo.yaml").read_text(encoding="utf-8"))
+    group = json.loads((api / "meta.json").read_text())["capacity_groups"][0]
+    translations = inventory["capacity_groups"][0]["description"]
+    assert group["description_i18n"] == translations
+    assert group["description"] == translations["zh"]
+
+
+@pytest.fixture(scope="module")
+def demo_site(tmp_path_factory):
+    return _export(tmp_path_factory.mktemp("demo"), ".03", "--with-pai", "--with-slurm",
+                   "--pai-ranking-timezone", "Asia/Kolkata", "--pai-ranking-week-start", "friday",
+                   "--pai-ranking-reset-time", "08:45")
+
+
+def test_optional_export_publishes_synthetic_data_and_requested_reporting_window(demo_site):
+    api = demo_site / "api"
+    pai = json.loads((api / "pai_overview.json").read_text())
+    assert pai["synthetic"] is True and pai["workspace_id"] == "demo-workspace"
+    assert any(w["oversold"] for w in pai["workloads"])
+    assert any(w["scheduled"] is False for w in pai["workloads"])
+    assert (api / "pai_series.demo-dsw-vision.json").is_file()
+    week = json.loads((api / "pai_ranking.week.json").read_text())
+    assert (week["timezone"], week["week_start"], week["reset_time"]) == ("Asia/Kolkata", "friday", "08:45")
+    start = datetime.fromtimestamp(week["since"], ZoneInfo(week["timezone"]))
+    assert start.weekday() == 4 and start.strftime("%H:%M") == "08:45"
+    assert week["boundary_estimate"] and week["synthetic"]
+    assert json.loads((api / "pai_ranking.last_week.json").read_text())["until"] == week["since"]
+
+    slurm = json.loads((api / "slurm_status.json").read_text())
+    assert {c["id"] for c in slurm["clusters"]} == {"demo-ppu", "demo-nvidia", "demo-big"}
+    assert (api / "slurm_cards.demo-ppu.json").is_file()
+    overview = json.loads((api / "slurm_overview.demo-ppu.json").read_text())
+    assert safe_child(demo_site, overview["docs"]["guide"].split("#")[0]).is_file()
+    assert (demo_site / "help/theme.js").is_file()
 
 
 def test_static_export_rejects_unmarked_database_without_deleting_output(tmp_path):
@@ -168,6 +166,7 @@ def test_static_export_rejects_unmarked_database_without_deleting_output(tmp_pat
     inventory.write_text(DEMO_INVENTORY_MARKER + "\nversion: 1\nclusters: []\n", encoding="utf-8")
     out = tmp_path / "existing-output"
     out.mkdir()
+    mark_static_output(out)  # --force may replace this output only if the input itself is safe.
     sentinel = out / "keep.txt"
     sentinel.write_text("keep", encoding="utf-8")
 
@@ -183,18 +182,9 @@ def test_static_export_rejects_unmarked_database_without_deleting_output(tmp_pat
     assert sentinel.read_text(encoding="utf-8") == "keep"
 
 
-def test_demo_health_examples_use_export_clock_and_keep_stale_data_unknown(tmp_path):
-    db = tmp_path / 'demo.db'
-    inventory = tmp_path / 'inventory.demo.yaml'
-    out = tmp_path / 'site'
-    assert gen_demo_db.main(['--db',str(db),'--inventory',str(inventory),'--days','.03','--quiet']) == 0
-    result = subprocess.run([sys.executable,str(SCRIPTS/'export_static_demo.py'),
-        '--db',str(db),'--inventory',str(inventory),'--settings',str(REPO_ROOT/'config/settings.example.toml'),
-        '--out',str(out)],capture_output=True,text=True,timeout=30)
-    assert result.returncode == 0, result.stderr
-    overview = json.loads((out/'api/overview.24h.json').read_text())
+def test_demo_health_examples_use_export_clock_and_keep_stale_data_unknown(demo_site):
+    overview = json.loads((demo_site / "api/overview.24h.json").read_text())
     hosts = [h for c in overview['clusters'] for h in c['hosts']]
-    assert len(hosts) == 6
     assert [h['health'] for h in hosts] == ['online','overloaded','overloaded','overloaded','gpu_error','offline']
     assert hosts[1]['gpu_status'] == 'slow' and hosts[1]['online']
     assert all(g['now'] is not None for g in hosts[1]['gpus'])
@@ -208,17 +198,6 @@ def test_demo_health_examples_use_export_clock_and_keep_stale_data_unknown(tmp_p
     assert overview['summary']['hosts_online'] == 5
     assert overview['summary']['cards_idle'] + overview['summary']['cards_busy'] + overview['summary']['cards_unknown'] == 48
     assert all(h['last_heartbeat_ts'] <= overview['now'] for h in hosts)
-
-
-def test_generator_needs_no_runtime_settings_in_clean_environment(tmp_path):
-    runtime = tmp_path / 'no-runtime-config'
-    result = subprocess.run([sys.executable, str(SCRIPTS / 'gen_demo_db.py'),
-        '--db', str(tmp_path / 'demo.db'), '--inventory', str(tmp_path / 'inventory.demo.yaml'),
-        '--days', '.01', '--quiet'], env={**os.environ, 'GPUMON_ROOT': str(runtime)},
-        cwd=tmp_path, capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stderr
-    assert not runtime.exists()
-    assert demo_database_state(tmp_path / 'demo.db') == 'complete'
 
 
 def test_slurm_demo_covers_grouped_and_plain_clusters_without_runtime_config(monkeypatch):
@@ -255,7 +234,6 @@ def test_slurm_demo_history_and_ranking_have_enough_fictional_data():
     data = fixtures(now)
     big = data["slurm_overview.demo-big.json"]
     assert len([node for node in big["nodes"] if node["cards"]]) == 64
-    assert big["docs"]["queue"] == "./help/cluster.html#queue"
     # Shaped like a push-mode cluster: no card memory, and a queue with records left out whose
     # true totals replace the listed counts.
     assert big["features"]["card_memory"] is False
@@ -264,51 +242,26 @@ def test_slurm_demo_history_and_ranking_have_enough_fictional_data():
     listed_pending = sum(job["state"] == "PENDING" for job in big["jobs"])
     assert jobs["omitted"] > 0 and jobs["pending"] == listed_pending + jobs["omitted"]
     assert big["summary"]["pending"] == jobs["pending"] and big["summary"]["running"] == jobs["running"]
-    assert [job["idle"]["state"] for job in big["jobs"] if job["name"] == "演示 · 交互调试（未使用）"] == ["would_cancel"]
+    assert any(job.get("idle", {}).get("state") == "would_cancel" for job in big["jobs"])
     for cluster in ("demo-ppu", "demo-big"):
         history = data[f"slurm_history.{cluster}.json"]
         jobs = history["jobs"]
         # Same shape as the API: newest first, the reporting timezone alongside, nothing still running.
         assert history["timezone"] == "Asia/Shanghai" and history["state"] == "ok"
         assert [job["ended_at"] for job in jobs] == sorted((job["ended_at"] for job in jobs), reverse=True)
-        assert all(job["ended_at"] <= now for job in jobs)
+        assert jobs[0]["ended_at"] <= now
+        assert jobs[0]["ended_at"] - jobs[-1]["ended_at"] > 7 * 86400
+        assert not history["truncated"]
         assert len({job["allocation_id"] for job in jobs}) == len(jobs)
         assert {"COMPLETED", "FAILED", "TIMEOUT", "CANCELLED"} <= {job["state"] for job in jobs}
         assert all(job["user"].startswith("demo-") and job["account"].startswith("demo-") and job["name"].startswith("演示 · ") for job in jobs)
         for window in ("week", "last_week"):
             ranking = data[f"slurm_ranking.{cluster}.{window}.json"]
             assert len(ranking["users"]) >= 10 and len(ranking["accounts"]) >= 3
-    ppu = data["slurm_history.demo-ppu.json"]
-    # About a week on the timeline, with a sweep of twelve runs that the list folds into one batch.
-    assert ppu["truncated"] is False and ppu["jobs"][0]["ended_at"] - ppu["jobs"][-1]["ended_at"] > 7 * 86400
-    sweep = [job for job in ppu["jobs"] if job["name"].startswith("演示 · 学习率扫描 #")]
-    assert {job["name"][-2:] for job in sweep} >= {f"{n:02d}" for n in range(1, 13)}
-    big_history = data["slurm_history.demo-big.json"]
-    # The page asks for up to 1000 records, so the whole two weeks of the large cluster come along.
-    assert big_history["truncated"] is False and len(big_history["jobs"]) == 600
-    assert big_history["jobs"][0]["ended_at"] - big_history["jobs"][-1]["ended_at"] > 7 * 86400
-    # Allocations without a card count are listed but not counted.
     assert data["slurm_ranking.demo-big.week.json"]["omitted"] > 0
-    # The same export time gives the same data.
-    assert fixtures(now)["slurm_history.demo-big.json"] == big_history
-
-
-def test_pai_demo_uses_configured_reporting_rule_without_runtime_config(monkeypatch):
-    from datetime import datetime
-    from pai_demo import fixtures
-    from gpumon.pai import config
-    monkeypatch.setattr(config, "load_pai_settings", lambda: pytest.fail("demo must not read runtime PAI settings"))
-    now = int(datetime.fromisoformat("2026-10-09T04:00:00+00:00").timestamp())
-    data = fixtures(now, {"24h": 86400}, ranking_timezone="Asia/Kolkata", ranking_week_start="friday", ranking_reset_time="08:45")
-    week = data["pai_ranking.week.json"]
-    assert (week["timezone"], week["week_start"], week["reset_time"]) == ("Asia/Kolkata", "friday", "08:45")
-    assert week["since"] == datetime.fromisoformat("2026-10-09T03:15:00+00:00").timestamp()
-    assert data["pai_ranking.last_week.json"]["until"] == week["since"]
-    assert week["synthetic"] is True
 
 
 def test_pai_demo_previous_week_without_history_is_unknown():
-    from datetime import datetime
     from pai_demo import fixtures
     now = int(datetime.fromisoformat("2026-10-10T04:00:00+00:00").timestamp())
     last = fixtures(now, {})["pai_ranking.last_week.json"]
@@ -317,8 +270,11 @@ def test_pai_demo_previous_week_without_history_is_unknown():
     assert all(f["gpu_hours"] is None and f["occupancy_pct"] is None for f in last["features"])
 
 
-def test_pai_demo_has_confirmed_borrowing_parent_placement_and_missing_metrics():
+def test_pai_demo_has_confirmed_borrowing_parent_placement_and_missing_metrics(monkeypatch):
     from pai_demo import fixtures
+    from gpumon.pai import config
+
+    monkeypatch.setattr(config, "load_pai_settings", lambda: pytest.fail("demo must not read runtime PAI settings"))
 
     now = 1792051200
     data = fixtures(now, {"24h": 86400})

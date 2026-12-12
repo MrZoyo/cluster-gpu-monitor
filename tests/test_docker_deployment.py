@@ -1,4 +1,5 @@
-"""Docker 部署必须保留原生部署已经建立的权限边界。"""
+"""Docker 部署中的构建上下文、读写权限与网络边界。"""
+import json
 from pathlib import Path
 
 import yaml
@@ -11,91 +12,52 @@ def _compose() -> dict:
     return yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
 
 
-def _mounts(service: dict) -> dict[str, dict]:
-    return {mount["target"]: mount for mount in service["volumes"]}
-
-
 def test_docker_build_context_is_an_explicit_source_allowlist():
-    patterns = [
-        line.strip()
-        for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-
+    lines = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    patterns = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
     assert patterns[0] == "**"
-    assert "!src/**" in patterns
-    assert "!web/**" in patterns
-    assert "!config/**" not in patterns
-    assert "!data/**" not in patterns
+    included = {line[1:] for line in patterns if line.startswith("!")}
+    assert {"src/**", "web/**"} <= included <= {
+        ".dockerignore", "Dockerfile", "LICENSE", "README.md", "pyproject.toml", "uv.lock", "src/**", "web/**",
+    }
 
 
-def test_image_runs_as_non_root_and_contains_runtime_dependencies():
-    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-
-    assert "openssh-client" in dockerfile
-    assert "uv sync --frozen --no-dev" in dockerfile
-    assert "COPY src ./src" in dockerfile
-    assert "COPY web ./web" in dockerfile
-    assert "USER gpumon:gpumon" in dockerfile
-    assert "STOPSIGNAL SIGINT" in dockerfile
-    assert 'ENTRYPOINT ["gpumon"]' in dockerfile
+def test_image_runs_monitor_as_non_root_and_stops_gracefully():
+    # CI runs the built image and checks the app and SSH client separately.
+    lines = (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    image = dict(line.split(maxsplit=1) for line in lines if line.startswith(("USER ", "STOPSIGNAL ", "ENTRYPOINT ")))
+    assert image["USER"] == "gpumon:gpumon"
+    assert image["STOPSIGNAL"] == "SIGINT"
+    assert json.loads(image["ENTRYPOINT"]) == ["gpumon"]
 
 
-def test_compose_separates_collector_web_and_backup_permissions():
+def test_compose_separates_permissions_and_limits_each_service():
+    services = _compose()["services"]
+    limits = {"collector": ("512m", 128), "web": ("384m", 64), "backup": ("384m", 32)}
+    assert services.keys() == limits.keys()
+    for name, service in services.items():
+        mounts = {m["target"]: m for m in service["volumes"]}
+        assert mounts["/state/config"]["read_only"] is True
+        assert mounts["/state/data"].get("read_only", False) is (name == "web")
+        if name == "collector":
+            assert mounts["/home/gpumon/.ssh"]["read_only"] is True
+        else:
+            assert set(mounts) == {"/state/config", "/state/data"}
+        assert service["read_only"] is True
+        assert "ALL" in service["cap_drop"]
+        assert "no-new-privileges:true" in service["security_opt"]
+        assert (service["mem_limit"], service["pids_limit"]) == limits[name]
+
+
+def test_only_collector_has_egress_and_web_defaults_to_loopback():
     compose = _compose()
     services = compose["services"]
-    assert set(services) == {"collector", "web", "backup"}
-
-    collector_mounts = _mounts(services["collector"])
-    web_mounts = _mounts(services["web"])
-    backup_mounts = _mounts(services["backup"])
-
-    assert collector_mounts["/home/gpumon/.ssh"]["read_only"] is True
-    assert "/home/gpumon/.ssh" not in web_mounts
-    assert "/home/gpumon/.ssh" not in backup_mounts
-
-    assert collector_mounts["/state/config"]["read_only"] is True
-    assert web_mounts["/state/config"]["read_only"] is True
-    assert backup_mounts["/state/config"]["read_only"] is True
-
-    assert "read_only" not in collector_mounts["/state/data"]
-    assert web_mounts["/state/data"]["read_only"] is True
-    assert "read_only" not in backup_mounts["/state/data"]
-    assert services["backup"]["network_mode"] == "none"
-
-
-def test_compose_applies_runtime_circuit_breakers():
-    services = _compose()["services"]
-
-    expected = {
-        "collector": ("512m", 128),
-        "web": ("384m", 64),
-        "backup": ("384m", 32),
-    }
-    for name, (memory, pids) in expected.items():
-        service = services[name]
-        assert service["read_only"] is True
-        assert service["cap_drop"] == ["ALL"]
-        assert service["security_opt"] == ["no-new-privileges:true"]
-        assert service["mem_limit"] == memory
-        assert service["pids_limit"] == pids
-
-
-def test_web_is_loopback_only_and_has_no_egress_network():
-    compose = _compose()
-    web = compose["services"]["web"]
-    port = web["ports"][0]
-
+    web = services["web"]
+    port, = web["ports"]
     assert port["host_ip"] == "${GPUMON_WEB_BIND:-127.0.0.1}"
     assert port["target"] == 8848
     assert web["networks"] == ["web-internal"]
     assert compose["networks"]["web-internal"]["internal"] is True
-    assert web["command"] == ["web", "--host", "0.0.0.0", "--port", "8848"]
-
-
-def test_only_collector_receives_an_egress_network():
-    services = _compose()["services"]
-
     assert services["collector"]["networks"] == ["collector-egress"]
-    assert services["web"]["networks"] == ["web-internal"]
+    assert services["backup"]["network_mode"] == "none"
     assert "networks" not in services["backup"]

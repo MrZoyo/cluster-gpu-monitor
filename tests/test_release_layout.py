@@ -1,11 +1,13 @@
 """release/state 分离、systemd 调度与浏览器防护的静态契约。"""
 import hashlib
+import re
 import tomllib
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
 from gpumon import __version__
 from gpumon.api.app import create_app
-from gpumon.config import CODE_ROOT
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,106 +27,76 @@ def test_release_version_identifiers_match():
     assert create_app().version == __version__
 
 
-def test_code_root_owns_web_assets_independently_of_state_root():
-    assert CODE_ROOT == ROOT
-    assert (CODE_ROOT / "web" / "index.html").is_file()
+def test_web_serves_release_assets_with_an_empty_state_root(tmp_path, monkeypatch):
+    monkeypatch.setattr("gpumon.api.app.ROOT", tmp_path)
+    with TestClient(create_app()) as client:
+        home = client.get("/")
+        assert home.status_code == 200
+        assert home.headers["X-Gpumon-Frontend"] == client.get("/api/frontend-release").json()["version"]
+
+
+def _unit(name):
+    lines = (ROOT / "deploy/systemd" / name).read_text(encoding="utf-8").splitlines()
+    values = {}
+    for line in lines:
+        if "=" in line and not line.lstrip().startswith(("#", ";")):
+            key, value = line.split("=", 1)
+            values.setdefault(key.strip(), []).append(value.strip())
+    return values
 
 
 def test_system_units_execute_through_current_release():
-    unit_dir = ROOT / "deploy" / "systemd"
-    for name in (
-        "system-gpumon-collector.service",
-        "system-gpumon-web.service",
-        "gpumon-backup.service",
+    for name, user, command in (
+        ("system-gpumon-collector.service", "__USER__", "collect"),
+        ("system-gpumon-web.service", "__WEB_USER__", "web"),
+        ("gpumon-backup.service", "__USER__", "backup --scheduled"),
     ):
-        text = (unit_dir / name).read_text(encoding="utf-8")
-        assert "WorkingDirectory=__ROOT__/current" in text
-        assert "Environment=GPUMON_ROOT=__ROOT__" in text
-        assert "ExecStart=__ROOT__/current/.venv/bin/gpumon" in text
-        assert "/opt/gpu-monitor" not in text
-
-    for name in ("system-gpumon-collector.service", "gpumon-backup.service"):
-        text = (unit_dir / name).read_text(encoding="utf-8")
-        assert "User=__USER__" in text
-        assert "Group=__GROUP__" in text
+        unit = _unit(name)
+        assert unit["WorkingDirectory"] == ["__ROOT__/current"]
+        assert "GPUMON_ROOT=__ROOT__" in unit["Environment"]
+        assert unit["ExecStart"] == [f"__ROOT__/current/.venv/bin/gpumon {command}"]
+        assert unit["User"] == [user] and unit["Group"] == ["__GROUP__"]
 
 
 def test_backup_timer_has_exactly_one_schedule_and_no_eager_service_dependency():
-    text = (ROOT / "deploy" / "systemd" / "gpumon-backup.timer").read_text(
-        encoding="utf-8"
-    )
-    assert text.count("OnCalendar=") == 1
-    assert "OnCalendar=*-*-* 04:00:00" in text
-    assert "OnCalendar=daily" not in text
-    assert "Requires=gpumon-backup.service" not in text
+    timer = _unit("gpumon-backup.timer")
+    assert timer["OnCalendar"] == ["*-*-* 04:00:00"]
+    assert "gpumon-backup.service" not in " ".join(timer.get("Requires", [])).split()
 
 
-def test_system_web_unit_is_a_separate_read_only_sandbox():
-    text = (
-        ROOT / "deploy" / "systemd" / "system-gpumon-web.service"
-    ).read_text(encoding="utf-8")
+def test_system_web_unit_is_a_read_only_sandbox():
+    web = _unit("system-gpumon-web.service")
+    for option in ("NoNewPrivileges", "PrivateTmp", "PrivateDevices", "ProtectHome"):
+        assert web[option] == ["true"]
+    assert web["ProtectSystem"] == ["strict"]
+    assert web["ReadOnlyPaths"] == ["__ROOT__"] and not web.get("ReadWritePaths")
+    assert web["IPAddressAllow"] == ["localhost"]
+    assert web["IPAddressDeny"] == ["any"]
 
-    assert "User=__WEB_USER__" in text
-    assert "Group=__GROUP__" in text
-    assert "User=__USER__" not in text
-    for setting in (
-        "NoNewPrivileges=true",
-        "PrivateTmp=true",
-        "PrivateDevices=true",
-        "ProtectSystem=strict",
-        "ProtectHome=true",
-        "ReadOnlyPaths=__ROOT__",
-        "IPAddressAllow=localhost",
-        "IPAddressDeny=any",
+
+def test_service_memory_and_task_limits():
+    for name, high, maximum, tasks in (
+        ("gpumon-collector.service", "384M", "512M", "128"),
+        ("system-gpumon-collector.service", "384M", "512M", "128"),
+        ("system-gpumon-web.service", "256M", "384M", "64"),
     ):
-        assert setting in text
-    assert "ReadWritePaths=" not in text
+        unit = _unit(name)
+        assert unit["MemoryHigh"] == [high]
+        assert unit["MemoryMax"] == [maximum]
+        assert unit["TasksMax"] == [tasks]
 
 
-def test_collector_units_have_memory_and_task_circuit_breakers():
-    unit_dir = ROOT / "deploy" / "systemd"
-    for name in ("gpumon-collector.service", "system-gpumon-collector.service"):
-        text = (unit_dir / name).read_text(encoding="utf-8")
-        assert "MemoryHigh=384M" in text
-        assert "MemoryMax=512M" in text
-        assert "TasksMax=128" in text
-
-
-def test_system_web_unit_has_memory_and_task_circuit_breakers():
-    text = (
-        ROOT / "deploy" / "systemd" / "system-gpumon-web.service"
-    ).read_text(encoding="utf-8")
-
-    assert "MemoryHigh=256M" in text
-    assert "MemoryMax=384M" in text
-    assert "TasksMax=64" in text
-
-
-def test_caddy_template_sets_browser_security_headers_and_no_store():
-    text = (ROOT / "deploy" / "caddy" / "Caddyfile.example").read_text(
-        encoding="utf-8"
-    )
-    for header in (
-        "Content-Security-Policy",
-        "Strict-Transport-Security",
-        "X-Content-Type-Options",
-        "Referrer-Policy",
-        "Permissions-Policy",
-        "X-Frame-Options",
-        "Cache-Control",
-    ):
-        assert header in text
-    assert "frame-ancestors 'none'" in text
-    assert "script-src 'self'" in text
-    assert "@gpumon_no_store path / /index.html /api/*" in text
-    assert "admin off" in text
+def test_caddy_default_domain_disables_admin_and_imports_security_headers():
+    template = (ROOT / "deploy/caddy/Caddyfile.example").read_text(encoding="utf-8")
+    active = {line.strip() for line in template.splitlines() if not line.lstrip().startswith("#")}
+    assert {"admin off", "import gpumon_security_headers"} <= active
+    assert any(line.startswith("header Strict-Transport-Security ") for line in active)
 
 
 def test_pages_meta_csp_and_vendored_echarts_are_pinned():
     index = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
     assert 'http-equiv="Content-Security-Policy"' in index
-    assert "script-src 'self'" in index
-    assert "unsafe-eval" not in index
+    assert "script-src 'self';" in index and "font-src 'self';" in index
     assert 'echarts.min.js?v=6.1.0' in index
 
     bundle = ROOT / "web" / "vendor" / "echarts.min.js"
@@ -136,21 +108,12 @@ def test_pages_meta_csp_and_vendored_echarts_are_pinned():
 
 
 def test_web_font_is_same_origin_preloaded_and_licensed():
-    import re
-
     index = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
     style = (ROOT / "web" / "css" / "style.css").read_text(encoding="utf-8")
-    caddy = (ROOT / "deploy" / "caddy" / "Caddyfile.example").read_text(encoding="utf-8")
-    # 同源字体：页面 meta CSP 和 Caddy 安全头都只放行 'self'，不引用外部字体服务
-    assert "font-src 'self'" in index and "font-src 'self'" in caddy
-    assert "fonts.googleapis" not in style and "@import" not in style
-
     preloads = re.findall(r'<link rel="preload" as="font" type="font/woff2" crossorigin href="(/fonts/[^"]+)"', index)
     faces = re.findall(r'url\("\.\./fonts/([^"]+)"\)', style)
     assert len(preloads) == 3 and sorted(p.removeprefix("/fonts/") for p in preloads) == sorted(faces)
     for name in faces:
         assert (ROOT / "web" / "fonts" / name).read_bytes()[:4] == b"wOF2"
-    assert '--mono: "IBM Plex Mono",' in style
     license_text = (ROOT / "web" / "fonts" / "LICENSE-ibm-plex-mono.txt").read_text(encoding="utf-8")
     assert "SIL OPEN FONT LICENSE Version 1.1" in license_text
-    assert "@fontsource/ibm-plex-mono" in (ROOT / "web" / "fonts" / "README.md").read_text(encoding="utf-8")

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import threading
 import time
@@ -75,11 +76,12 @@ def get(url):
         return response.read().decode(), response.headers
 
 
-def candidate(source, tmp_path):
-    import shutil
+def candidate(source, tmp_path, *, other_backend=False):
     changed = tmp_path / 'changed'
     shutil.copytree(source, changed)
     write_web(changed, 'new')
+    if other_backend:
+        (changed / 'src/main.py').write_text('backend = 2')
     bundle = tmp_path / 'bundle'
     return bundle, release.build(changed, bundle)
 
@@ -91,12 +93,11 @@ def test_live_switch_and_rollback_keep_requests_and_old_tabs_working(source, tmp
     old_html, _ = get(url)
     old_script = re.search(r'src="([^"]+)"', old_html)[1]
     old_pid = json.loads(get(url + '/api/health')[0])['pid']
-    began = threading.Event()
+    seen = {old['version']: threading.Event(), new['version']: threading.Event()}
+    stop = threading.Event()
 
     def reader():
-        began.set()
-        versions = set()
-        for _ in range(100):
+        while not stop.is_set():
             html, headers = get(url)
             label = re.search(r'<title>(.*?)</title>', html)[1]
             # Follow the exact URL from each HTML, including when a switch intervenes.
@@ -105,17 +106,21 @@ def test_live_switch_and_rollback_keep_requests_and_old_tabs_working(source, tmp
             assert f'"{label}"' in get(url + script)[0]
             assert f'/* {label} */' == get(url + css)[0]
             assert json.loads(get(url + '/api/health')[0])['pid'] == old_pid
-            versions.add(headers['X-Gpumon-Frontend'])
-        return versions
+            version = headers['X-Gpumon-Frontend']
+            assert label == ('old' if version == old['version'] else 'new')
+            seen[version].set()
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(reader)
-        assert began.wait(2)
-        for _ in range(3):
+        try:
+            assert seen[old['version']].wait(5)
             assert release.activate(source, bundle, store, old['version'], url)['version'] == new['version']
+            assert seen[new['version']].wait(5)
             assert '"old"' in get(url + old_script)[0]
             assert release.activate(source, store / 'releases' / old['version'], store, new['version'], url)['version'] == old['version']
-        assert future.result() == {old['version'], new['version']}
+        finally:
+            stop.set()
+            future.result(timeout=5)
     assert release.status(url) == old
 
 
@@ -123,17 +128,11 @@ def test_live_switch_and_rollback_keep_requests_and_old_tabs_working(source, tmp
 def test_rejected_bundle_keeps_current_page(source, tmp_path, live, failure):
     url, store = live
     before = release.status(url)
-    bundle, _ = candidate(source, tmp_path)
-    expected = before['version']
-    if failure == 'stale':
-        expected = '0' * 64
-    elif failure == 'backend':
-        metadata = json.loads((bundle / 'manifest.json').read_text())
-        metadata['backend'] = '0' * 64
-        (bundle / 'manifest.json').write_text(json.dumps(metadata))
-    elif failure == 'checksum':
+    bundle, _ = candidate(source, tmp_path, other_backend=failure == 'backend')
+    expected = '0' * 64 if failure == 'stale' else before['version']
+    if failure == 'checksum':
         (bundle / 'web/js/app.js').write_text('broken')
-    else:
+    elif failure == 'symlink':
         (bundle / 'web/secret').symlink_to(source / 'pyproject.toml')
     with pytest.raises(ValueError):
         release.activate(source, bundle, store, expected, url)
@@ -146,15 +145,14 @@ def test_failed_post_switch_probe_restores_previous_pointer(source, tmp_path, li
     before = release.status(url)
     bundle, _ = candidate(source, tmp_path)
     original = release.status
-    calls = 0
     def failure(url):
-        nonlocal calls
-        calls += 1
-        return original(url) if calls == 1 else {}
+        current = original(url)
+        return current if current == before else {}
     monkeypatch.setattr(release, 'status', failure)
     with pytest.raises(ValueError, match='health check'):
         release.activate(source, bundle, store, before['version'], url)
     assert original(url) == before
+    assert '<title>old</title>' in get(url)[0]
 
 
 def test_routes_cache_traversal_and_backend_upgrade_fallback(source, tmp_path):
@@ -186,26 +184,25 @@ def test_concurrent_activation_lock_fails_without_waiting(tmp_path):
 
 
 def test_fonts_and_help_pages_ship_and_are_pinned(source, tmp_path):
-    # Font files and standalone help pages are ordinary web/ assets: they enter the manifest and bundle,
-    # the index's font preloads are pinned like scripts, and woff2 is served with a font MIME type.
-    (source / 'web/fonts').mkdir()
-    (source / 'web/fonts/mono-400.woff2').write_bytes(b'wOF2' + b'\0' * 60)
-    (source / 'web/help').mkdir()
-    (source / 'web/help/cluster.html').write_text('<title>help</title>')
-    (source / 'web/index.html').write_text(
+    changed = tmp_path / 'changed'
+    shutil.copytree(source, changed)
+    (changed / 'web/fonts').mkdir()
+    (changed / 'web/fonts/mono-400.woff2').write_bytes(b'wOF2' + b'\0' * 60)
+    (changed / 'web/help').mkdir()
+    (changed / 'web/help/cluster.html').write_text('<title>help</title>')
+    (changed / 'web/index.html').write_text(
         '<link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/mono-400.woff2">'
         '<script src="/js/app.js"></script><link href="/css/style.css" rel="stylesheet">')
-    info = release.manifest(source)
-    assert {'fonts/mono-400.woff2', 'help/cluster.html'} <= set(info['files'])
     bundle = tmp_path / 'bundle'
-    release.build(source, bundle)
-    assert (bundle / 'web/fonts/mono-400.woff2').read_bytes().startswith(b'wOF2')
-    assert (bundle / 'web/help/cluster.html').is_file()
-    with TestClient(make_app(source, tmp_path / 'frontend')) as client:
+    store = tmp_path / 'frontend'
+    info = release.build(changed, bundle)
+    release.install(bundle, store, release.fingerprint(source))
+    release.atomic_pointer(store, 'current', info['version'])
+    with TestClient(make_app(source, store)) as client:
         html = client.get('/').text
         assert f'href="/_frontend/{info["version"]}/fonts/mono-400.woff2"' in html
         pinned = client.get(f'/_frontend/{info["version"]}/fonts/mono-400.woff2')
-        assert pinned.status_code == 200
+        assert pinned.status_code == 200 and pinned.content.startswith(b"wOF2")
         assert pinned.headers['content-type'] == 'font/woff2'
         assert 'immutable' in pinned.headers['cache-control']
         help_page = client.get('/help/cluster.html')

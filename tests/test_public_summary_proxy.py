@@ -3,6 +3,7 @@ import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -17,9 +18,17 @@ import pytest
 CADDY = os.environ.get("GPUMON_TEST_CADDY") or shutil.which("caddy")
 
 
+@pytest.fixture(scope="module")
+def password_hash():
+    return subprocess.run(
+        [CADDY, "hash-password", "--plaintext", "test-only-password"],
+        check=True, text=True, capture_output=True, timeout=15,
+    ).stdout.strip()
+
+
 @pytest.mark.skipif(not CADDY, reason="set GPUMON_TEST_CADDY to run real proxy integration")
 @pytest.mark.parametrize("cloudflare_peer", [False, True])
-def test_anonymous_path_and_canonical_forwarded_ip(tmp_path, cloudflare_peer):
+def test_anonymous_path_and_canonical_forwarded_ip(tmp_path, cloudflare_peer, password_hash):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             body = json.dumps({
@@ -40,7 +49,10 @@ def test_anonymous_path_and_canonical_forwarded_ip(tmp_path, cloudflare_peer):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    snippet = (Path(__file__).parents[1] / "deploy/caddy/public-summary.caddy").read_text()
+    templates = Path(__file__).parents[1] / "deploy/caddy"
+    snippet = (templates / "public-summary.caddy").read_text()
+    example = (templates / "Caddyfile.example").read_text()
+    security = re.search(r"(?ms)^\(gpumon_security_headers\)\s*\{.+?^\}", example)[0]
     snippet = snippet.replace("127.0.0.1:8848", f"127.0.0.1:{backend.server_port}")
     if cloudflare_peer:
         # Simulate a trusted edge connection, without spoofing an actual source IP.
@@ -49,16 +61,13 @@ def test_anonymous_path_and_canonical_forwarded_ip(tmp_path, cloudflare_peer):
                  if line.strip().startswith("@gpumon_cloudflare remote_ip") else line
                  for line in lines]
         snippet = "\n".join(lines)
-    hashed = subprocess.run(
-        [CADDY, "hash-password", "--plaintext", "test-only-password"],
-        check=True, text=True, capture_output=True, timeout=15,
-    ).stdout.strip()
     config = tmp_path / "Caddyfile"
-    config.write_text("{\n admin off\n auto_https off\n}\n" + snippet + f"""
+    config.write_text("{\n admin off\n auto_https off\n}\n" + security + "\n" + snippet + f"""
 http://127.0.0.1:{port} {{
+    import gpumon_security_headers
     import gpumon_summary_access
     basicauth @gpumon_private {{
-        test {hashed}
+        test {password_hash}
     }}
     import gpumon_summary_proxy
 }}
@@ -84,12 +93,12 @@ http://127.0.0.1:{port} {{
         except urllib.error.HTTPError as error:
             response = error
         with response:
-            return response.code, response.read()
+            return response.code, response.read(), response.headers
 
     try:
         for _ in range(60):
             try:
-                status, _ = request("/api/overview")
+                status = request("/api/overview")[0]
                 break
             except urllib.error.URLError:
                 if process.poll() is not None:
@@ -99,7 +108,7 @@ http://127.0.0.1:{port} {{
         else:
             pytest.fail("Caddy did not start")
         assert status == 401
-        status, raw = request("/api/v1/gpu-summary", headers={
+        status, raw, headers = request("/api/v1/gpu-summary", headers={
             "X-Forwarded-For": "198.51.100.99",
             "CF-Connecting-IP": "203.0.113.5",
             "X-Gpumon-Client-IP": "198.51.100.88",
@@ -111,9 +120,16 @@ http://127.0.0.1:{port} {{
         }
         assert request("/api/v1/gpu-summary", method="POST")[0] == 401
         assert request("/api/v1/gpu-summary/")[0] == 401
-        assert request("/api/overview")[0] == 401
+        assert headers["Cache-Control"] == "no-store"
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["Referrer-Policy"] == "no-referrer"
+        assert headers["X-Frame-Options"] == "DENY"
+        assert headers["Permissions-Policy"]
+        policy = {rule.strip() for rule in headers["Content-Security-Policy"].split(";")}
+        assert {"frame-ancestors 'none'", "script-src 'self'", "font-src 'self'"} <= policy
         auth = base64.b64encode(b"test:test-only-password").decode()
-        assert request("/api/overview", headers={"Authorization": "Basic " + auth})[0] == 200
+        status, _, page_headers = request("/", headers={"Authorization": "Basic " + auth})
+        assert status == 200 and page_headers["Cache-Control"] == "no-store"
     finally:
         process.terminate()
         try:
