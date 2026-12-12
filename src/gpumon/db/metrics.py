@@ -134,7 +134,7 @@ def _bands(conn, table, windows, now, metric, interval, hosts):
 
 def averages(conn: sqlite3.Connection, windows: list[str], scopes: list[str], metric: str,
              now: int, interval: int, capacity: tuple[dict, dict]) -> dict:
-    """Combine unrounded sums by entity. Empty windows stay empty, even in a batch."""
+    """Combine unrounded sums by entity. Global always reports active capacity."""
     for window in windows:
         for scope in scopes:
             _validate(window, scope, metric)
@@ -149,6 +149,11 @@ def averages(conn: sqlite3.Connection, windows: list[str], scopes: list[str], me
     for (table, _), group in groupby(sorted(windows, key=WINDOWS.get), lambda w: pick_table(WINDOWS[w])):
         batch = list(group)
         totals = {s: {window: {} for window in batch} for s in scopes}
+        # Before batching, a global SELECT without GROUP BY yielded one row
+        # on empty input. Preserve null mean, zero coverage and known capacity.
+        if "global" in totals:
+            for window in batch:
+                totals["global"][window][0] = (_Total(), capacity_total, {})
         for row in _bands(conn, table, batch, now, metric, interval, hosts):
             # A row in the 12..24h band belongs only to 24h. A row in
             # 0..12h contributes to both windows. No zero-filled entities.

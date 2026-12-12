@@ -257,3 +257,26 @@ def test_overview_and_series_use_same_active_weighted_population(tmp_path, monke
     inv.clusters[0].status = "planned"
     assert store.get_series("global", None, "util_gpu", "12h", now) == []
     assert store.get_overview_averages("12h", now) == ([], {"avg": None, "coverage": 0.0})
+
+
+def test_empty_global_window_keeps_active_inventory_capacity(tmp_path):
+    store = _setup(tmp_path)
+    expected = [{"n_gpus": 2, "avg": None, "max": None, "coverage": 0.0}]
+    assert store.get_avg("12h", "global", "util_gpu", 10800) == expected
+    assert all(items == expected for items in store.get_avg_multi("global", "util_gpu", 10800).values())
+    assert store.get_avg("12h", "host", "util_gpu", 10800) == []
+
+
+def test_pre_weight_rollups_cannot_give_missing_values_an_hourly_weight(tmp_path):
+    store = _setup(tmp_path)
+    with store.write_conn() as db:
+        db.executemany("""INSERT INTO rollup_gpu_5m
+            (gpu_id, bucket_ts, n, util_gpu_avg, util_mem_avg, mem_used_avg, temp_avg, power_avg)
+            VALUES(1, ?, 10, ?, ?, ?, ?, ?)""",
+            [(ts, *([v] * 5)) for ts, v in [(3600, 100), (3900, None), (7200, 0)]])
+    Rollup(store, sample_interval_s=30).roll_gpu_1h(10800)
+    for metric in ("util_gpu", "util_mem", "mem_used", "temp", "power"):
+        for window, hours in (("12h", 12), ("48h", 48)):
+            result = store.get_avg(window, "gpu", metric, 10800)[0]
+            assert result["avg"] == 50
+            assert result["coverage"] == round(600 / (hours * 3600), 3)

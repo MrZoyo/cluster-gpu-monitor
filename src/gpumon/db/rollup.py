@@ -85,8 +85,11 @@ class Rollup:
                        SUM(mem_used_avg*COALESCE(mem_used_weight_s,w))/SUM(CASE WHEN mem_used_avg IS NOT NULL THEN COALESCE(mem_used_weight_s,w) END),MAX(mem_used_max),
                        SUM(temp_avg*COALESCE(temp_weight_s,w))/SUM(CASE WHEN temp_avg IS NOT NULL THEN COALESCE(temp_weight_s,w) END),MAX(temp_max),
                        SUM(power_avg*COALESCE(power_weight_s,w))/SUM(CASE WHEN power_avg IS NOT NULL THEN COALESCE(power_weight_s,w) END),SUM(w),
-                       SUM(COALESCE(util_gpu_weight_s,w)),SUM(COALESCE(util_mem_weight_s,w)),
-                       SUM(COALESCE(mem_used_weight_s,w)),SUM(COALESCE(temp_weight_s,w)),SUM(COALESCE(power_weight_s,w))
+                       SUM(CASE WHEN util_gpu_avg IS NOT NULL THEN COALESCE(util_gpu_weight_s,w) ELSE 0 END),
+                       SUM(CASE WHEN util_mem_avg IS NOT NULL THEN COALESCE(util_mem_weight_s,w) ELSE 0 END),
+                       SUM(CASE WHEN mem_used_avg IS NOT NULL THEN COALESCE(mem_used_weight_s,w) ELSE 0 END),
+                       SUM(CASE WHEN temp_avg IS NOT NULL THEN COALESCE(temp_weight_s,w) ELSE 0 END),
+                       SUM(CASE WHEN power_avg IS NOT NULL THEN COALESCE(power_weight_s,w) ELSE 0 END)
                 FROM (
                     SELECT *,COALESCE(weight_s,n*{interval}) AS w FROM rollup_gpu_5m
                     WHERE bucket_ts>=? AND bucket_ts<?
