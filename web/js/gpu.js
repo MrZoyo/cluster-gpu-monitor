@@ -87,6 +87,7 @@ window.Views.gpu = (function () {
       chart.resize();  // 修复超宽屏初始化时尺寸计算错误
       GM.onResize(chart);
       status.hidden = true;
+      status.textContent = "";
       for (const button of switcher.children) {
         const selected = button.dataset.k === m.key;
         button.classList.toggle("active", selected);
