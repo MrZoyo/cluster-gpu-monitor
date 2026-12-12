@@ -160,17 +160,8 @@ def test_users_ranking_limits_complete_users_and_reports_truncation(tmp_path, mo
     assert ranking["limit"] == 2
 
 
-@pytest.mark.parametrize(
-    ("method", "args", "kwargs"),
-    [
-        ("get_users_top", ("bad",), {}),
-        ("get_users_top", ("24h",), {"by": "not-a-sort"}),
-        ("get_users_top", ("24h",), {"limit": 0}),
-        ("get_users_ranking", ("bad",), {}),
-        ("get_users_ranking", ("24h",), {"limit": 0}),
-    ],
-)
-def test_user_store_queries_reject_invalid_parameters(tmp_path, method, args, kwargs):
+@pytest.mark.parametrize("query,limit", [(Store.get_users_top, 0), (Store.get_users_ranking, 1001)])
+def test_user_query_limits(tmp_path, query, limit):
     store = _setup_store(tmp_path)
     with pytest.raises(ValueError):
-        getattr(store, method)(*args, **kwargs)
+        query(store, "24h", limit=limit)

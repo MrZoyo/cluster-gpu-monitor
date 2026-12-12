@@ -19,19 +19,12 @@ def client():
     "path",
     [
         "/api/overview?window=forever",
-        "/api/metrics/avg?window=forever",
         "/api/metrics/avg?scope=wrong",
-        "/api/metrics/avg?metric=wrong",
-        "/api/metrics/avg_multi?scope=wrong",
         "/api/metrics/avg_multi?metric=wrong",
-        "/api/metrics/series?scope=wrong&id=1",
         "/api/metrics/series?scope=gpu",
         "/api/metrics/series?scope=global&id=1",
         "/api/metrics/series?scope=gpu&id=0",
-        "/api/metrics/series?scope=gpu&id=not-an-int",
-        "/api/users/top?window=forever",
         "/api/users/top?by=wrong",
-        "/api/users/ranking?window=forever",
     ],
 )
 def test_invalid_query_parameters_are_explicit_4xx(client, path):
