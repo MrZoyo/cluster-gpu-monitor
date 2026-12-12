@@ -201,6 +201,8 @@ def run_once(cfg, store, client=None):
     nodes = fetch("nodes", all_nodes, cache=True) or []
     workloads = fetch("workloads", client.workloads,
                       lambda result: [workload_row(w) for w in result[0]], empty_ok=True) or []
+    # Later pod and metric requests may take longer than a short job.
+    workloads_at = time.time()
     fetch("users", client.users, lambda result: [{
         **select(u, "UserId Username WorkloadCount"),
         "used_gpu": number((u.get("Resources", {}).get("Used") or {}).get("GPU")),
@@ -321,7 +323,7 @@ def run_once(cfg, store, client=None):
         observed = [] if "workloads" in errors else running.values()
         store.record_usage([{**w, "gpus": w.get("scheduled_gpu") if w.get("scheduled_gpu") is not None else w.get("requested_gpu"),
                              "cpu": w.get("requested_cpu"), "mem_gib": w.get("requested_mem_gib")}
-                            for w in observed], now, 2 * cfg.degraded_interval_s,
+                            for w in observed], workloads_at, 2 * cfg.degraded_interval_s,
                            workload_snapshot=False if "workloads" in errors else workloads)
         store.record_quota_usage([] if "quotas" in errors else quota_rows, now, 2 * cfg.degraded_interval_s,
                                  snapshot_complete="quotas" not in errors)

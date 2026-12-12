@@ -1179,6 +1179,13 @@ def observed_usage(store, cfg, monkeypatch):
         monkeypatch.setattr(collector.time, "time", lambda: now)
         client = SyntheticPool(cfg)
         client.rows = rows
+
+        def slow_users():
+            # The workload list predates the rest of the round by 40 seconds.
+            monkeypatch.setattr(collector.time, "time", lambda: now + 40)
+            return [], 0
+
+        client.users = slow_users
         result = collector.run_once(cfg, store, client)
         assert result["complete"] is (rows is not None)
         return {r["user_id"]: r for r in store.ranking(now, 3600)["rows"]}
@@ -1187,7 +1194,7 @@ def observed_usage(store, cfg, monkeypatch):
 
 def test_collector_resumes_missing_workloads_only_after_new_evidence(cfg, observed_usage):
     job = {**running_job(cfg, "u", 4, 900), "UseOversoldResource": True}
-    peer = running_job(cfg, "v", 1, 1300)
+    peer = running_job(cfg, "v", 1, 1260)
 
     def usage(now, *rows):
         return {uid: row["gpu_s"] for uid, row in observed_usage(now, rows).items()}
@@ -1195,13 +1202,13 @@ def test_collector_resumes_missing_workloads_only_after_new_evidence(cfg, observ
     assert usage(1000, job) == {"u": 400}
     usage(1120)
     usage(1240)
-    assert usage(1360, job, peer) == {"u": 400, "v": 60}
+    assert usage(1360, job, peer) == {"u": 400, "v": 100}
     usage(1480, peer)
     usage(1600, peer)
     # A dequeue between two observed absences cannot justify a later resumption.
-    assert usage(1720, running_job(cfg, "u", 4, 1500), peer) == {"u": 400, "v": 420}
+    assert usage(1720, running_job(cfg, "u", 4, 1500), peer) == {"u": 400, "v": 460}
     usage(1840, peer)
-    assert usage(1960, running_job(cfg, "u", 4, 1900), peer) == {"u": 640, "v": 660}
+    assert usage(1960, running_job(cfg, "u", 4, 1900), peer) == {"u": 640, "v": 700}
 
 
 def test_paused_or_failed_rounds_do_not_accrue_usage(cfg, observed_usage):
