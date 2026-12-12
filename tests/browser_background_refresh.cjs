@@ -33,6 +33,7 @@ const loaded='a'.repeat(64);
     else if(p==='/api/pai/metrics/series')body=data['pai_series.'+u.searchParams.get('workload_id')+'.json'];
     else if(p==='/api/overview')body=overview;
     else if(p==='/api/metrics/avg_multi')body={windows:{'24h':[{host:'host',avg:10,coverage:1}]}};
+    else if(p==='/api/metrics/series')body={points:[[1792015200,10]]};
     else if(p==='/api/collector/status')body={hosts:[]};
     else if(p==='/api/health')body={last_sample_age_s:0,last_sample_ts:1792015200};
     else return route.fulfill({status:404,body:'unknown fixture endpoint'});
@@ -100,6 +101,38 @@ const loaded='a'.repeat(64);
   await page.locator('.cluster-block > summary').click();await page.evaluate(()=>{window.clusterNode=document.querySelector('.cluster-block');window.gpuNode=document.querySelector('.host-row .card');});
   overview.clusters[0].hosts[0].gpus[0].util_recent=57;await refresh();
   assert(await page.evaluate(()=>clusterNode===document.querySelector('.cluster-block')&&!clusterNode.open&&gpuNode===document.querySelector('.host-row .card')&&gpuNode.querySelector('.now').textContent==='57'));
+  // Resolve metrics in reverse order. A late success or failure must not change the selected series.
+  await page.evaluate(()=>{location.hash='#/gpu/1';});
+  await page.waitForSelector('.metric-switch button.active');
+  const metrics = await page.evaluate(async () => {
+    const saved = API.series, pending = {};
+    API.series = (_, id, key) => new Promise((resolve, reject) => {
+      pending[key] = { ok: () => resolve({ points: [[1792015200, 20]] }), fail: () => reject(new Error('unavailable')) };
+    });
+    const click = key => document.querySelector('.metric-switch [data-k="' + key + '"]').click();
+    const state = () => ({
+      button: document.querySelector('.metric-switch .active').dataset.k,
+      axis: echarts.getInstanceByDom(document.querySelector('#view .chart')).getOption().yAxis[0].name,
+      notice: !document.querySelector('.metric-status').hidden,
+    });
+    try {
+      click('temp'); click('mem_used'); click('power');
+      pending.power.ok(); await Promise.resolve();
+      pending.temp.ok(); pending.mem_used.fail(); await Promise.resolve();
+      const afterRace = state();
+      click('temp'); pending.temp.fail(); await Promise.resolve();
+      const afterFailure = state();
+      click('temp'); pending.temp.ok(); await Promise.resolve();
+      return [afterRace, afterFailure, state()];
+    } finally { API.series = saved; }
+  });
+  assert.deepEqual(metrics, [
+    { button: 'power', axis: 'W', notice: false },
+    { button: 'power', axis: 'W', notice: true },
+    { button: 'temp', axis: '℃', notice: false },
+  ]);
+  await page.evaluate(()=>{location.hash='#/baremetal';});
+  await page.waitForSelector('.cluster-block');
   // Real version detection is independent of data polling and never auto-reloads.
   version='b'.repeat(64);await page.evaluate(()=>{const now=Date.now;Date.now=()=>now()+61000;});await page.evaluate(()=>PageRecovery.checkVersion());
   assert.equal(await page.locator('#frontend-update').count(),1);assert.equal(await page.locator('#frontend-update button').textContent(),'重载刷新');

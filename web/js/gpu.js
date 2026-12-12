@@ -58,22 +58,40 @@ window.Views.gpu = (function () {
     // 指标切换 + 时序
     const chartPanel = el("div", { class: "panel" });
     const switcher = el("div", { class: "win-switch metric-switch", style: "margin-bottom:10px" });
+    const status = el("div", { class: "note metric-status", role: "status" });
     const dom = el("div", { class: "chart" });
     chartPanel.appendChild(el("h3", {}, [I18n.t('gpu_series_title', { window: w })]));
     chartPanel.appendChild(switcher);
+    chartPanel.appendChild(status);
     chartPanel.appendChild(dom);
     root.appendChild(chartPanel);
 
-    let chart = null;
+    let chart = null, request = 0;
     async function draw(m) {
-      Array.from(switcher.children).forEach((b) => b.classList.toggle("active", b.dataset.k === m.key));
-      const s = await API.series("gpu", g.gpu_id, m.key, w);
-      if (!root.isConnected) return;
+      // The active button always describes the visible chart, even while a new request is pending.
+      const current = ++request;
+      const metric = I18n.t(m.label_key);
+      status.textContent = metric + " · " + I18n.t("loading");
+      status.hidden = false;
+      let s;
+      try {
+        s = await API.series("gpu", g.gpu_id, m.key, w);
+      } catch {
+        if (current === request && root.isConnected) status.textContent = metric + " · " + I18n.t("load_failed");
+        return;
+      }
+      if (current !== request || !root.isConnected) return;
       if (chart) chart.dispose();
-      chart = lineChart(dom, [{ name: I18n.t(m.label_key), points: s.points, color: m.color }],
+      chart = lineChart(dom, [{ name: metric, points: s.points, color: m.color }],
         { max: m.max, yName: m.yName });
       chart.resize();  // 修复超宽屏初始化时尺寸计算错误
       GM.onResize(chart);
+      status.hidden = true;
+      for (const button of switcher.children) {
+        const selected = button.dataset.k === m.key;
+        button.classList.toggle("active", selected);
+        button.setAttribute("aria-pressed", String(selected));
+      }
     }
     METRICS.forEach((m) => {
       const b = el("button", { "data-k": m.key, onclick: () => draw(m) }, [I18n.t(m.label_key)]);
