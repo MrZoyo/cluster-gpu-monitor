@@ -4,6 +4,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { scripts } = require("./frontend_scripts.cjs");
+assert.deepEqual([...scripts].sort(), fs.readdirSync(path.join(__dirname, "..", "web", "js"))
+  .filter(name => name.endsWith(".js")).sort(), "web/index.html must include each frontend script exactly once");
 require("./frontend_recovery.js");
 require("./frontend_pai_estimate.js");
 require("./frontend_pai_quota_quality.js");
