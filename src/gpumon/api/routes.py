@@ -174,6 +174,11 @@ def _cached_avg(store, window: str, scope: str, metric: str, as_of: int):
     return store.get_avg(window, scope, metric, now=as_of)
 
 
+@lru_cache(maxsize=16)
+def _cached_overview_averages(store, window: str, as_of: int):
+    return store.get_overview_averages(window, now=as_of)
+
+
 @lru_cache(maxsize=32)
 def _cached_avg_multi(store, scope: str, metric: str, as_of: int):
     return store.get_avg_multi(scope, metric, now=as_of)
@@ -262,6 +267,7 @@ def _clear_stats_caches_for_tests() -> None:
     for cached in (
         _cached_avg,
         _cached_avg_multi,
+        _cached_overview_averages,
         _cached_series,
         _cached_users_top,
         _cached_users_ranking,
@@ -362,13 +368,15 @@ def overview(window: str = Query("24h")):
     now = int(time.time())
     topo, groups, cluster_meta, host_meta = _topology_with_inventory_placeholders()
     snap = store.get_snapshot()
-    avg_list = _get_avg(store, window, "gpu", "util_gpu", now=now)
+    as_of = _cache_as_of(now)
+    avg_list, global_avg = (store.get_overview_averages(window, now=now) if as_of is None
+                            else _cached_overview_averages(store, window, as_of))
     avg_by_gpu = {a["gpu_id"]: a for a in avg_list}
     recent_by_gpu = store.get_util_recent(now=now)   # 卡片大字/底色用的近期(10min)平滑值
     status_by_host = {s["key"]: s for s in store.get_collector_status(now=now)}
     sample_max_age_s = current_sample_max_age_s()
 
-    util_now_vals, util_avg_vals = [], []
+    util_now_vals = []
     cards_total = cards_busy = cards_idle = 0
     clusters_out = []
     for c in topo:
@@ -411,8 +419,6 @@ def overview(window: str = Query("24h")):
                     cards_busy += 1
                 elif util_recent is not None:
                     cards_idle += 1
-                if a.get("avg") is not None:
-                    util_avg_vals.append(a["avg"])
                 gpus_out.append({
                     "gpu_id": gid, "index": g["gpu_index"], "name": g["name"],
                     "mem_total_mib": g["mem_total_mib"],
@@ -473,7 +479,7 @@ def overview(window: str = Query("24h")):
         "cards_unknown": cards_total - cards_busy - cards_idle,
         "cards_expected": cards_expected,
         "util_now_avg": round(sum(util_now_vals) / len(util_now_vals), 1) if util_now_vals else None,
-        "util_avg": round(sum(util_avg_vals) / len(util_avg_vals), 1) if util_avg_vals else None,
+        "util_avg": global_avg["avg"], "util_coverage": global_avg["coverage"],
         "hosts_online": hosts_online, "hosts_total": hosts_total,
         "hosts_overloaded": sum(s.get("health") == "overloaded" for key, s in status_by_host.items() if key in active_host_keys),
         "hosts_unknown": sum(s.get("health") == "unknown" for key, s in status_by_host.items() if key in active_host_keys),

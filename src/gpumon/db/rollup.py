@@ -2,7 +2,7 @@
 
 三层：sample_gpu(原始~30s) → rollup_gpu_5m → rollup_gpu_1h；sample_host → rollup_host_1h。
 只处理“已封口”的桶（now 已越过桶尾），用 rollup_state 水位增量推进，避免每次全表扫。
-1h 表从 5m 表按 n 加权聚合（不是对均值再平均），保证与原始 AVG 一致。
+1h 表对 5m 表按各指标有效采样秒数加权，旧记录回退到 n × 采样周期。
 """
 from __future__ import annotations
 
@@ -49,11 +49,11 @@ class Rollup:
                   (gpu_id,bucket_ts,n,util_gpu_avg,util_gpu_max,util_mem_avg,
                    mem_used_avg,mem_used_max,temp_avg,temp_max,power_avg,weight_s,util_gpu_weight_s,util_mem_weight_s,mem_used_weight_s,temp_weight_s,power_weight_s)
                 SELECT gpu_id,(ts/300)*300 AS b,COUNT(*),
-                       SUM(util_gpu*w)/SUM(CASE WHEN util_gpu IS NOT NULL THEN w END),MAX(util_gpu),
-                       SUM(util_mem*w)/SUM(CASE WHEN util_mem IS NOT NULL THEN w END),
-                       SUM(mem_used_mib*w)/SUM(CASE WHEN mem_used_mib IS NOT NULL THEN w END),MAX(mem_used_mib),
-                       SUM(temp_c*w)/SUM(CASE WHEN temp_c IS NOT NULL THEN w END),MAX(temp_c),
-                       SUM(power_w*w)/SUM(CASE WHEN power_w IS NOT NULL THEN w END),SUM(w),
+                       1.0*SUM(util_gpu*w)/SUM(CASE WHEN util_gpu IS NOT NULL THEN w END),MAX(util_gpu),
+                       1.0*SUM(util_mem*w)/SUM(CASE WHEN util_mem IS NOT NULL THEN w END),
+                       1.0*SUM(mem_used_mib*w)/SUM(CASE WHEN mem_used_mib IS NOT NULL THEN w END),MAX(mem_used_mib),
+                       1.0*SUM(temp_c*w)/SUM(CASE WHEN temp_c IS NOT NULL THEN w END),MAX(temp_c),
+                       1.0*SUM(power_w*w)/SUM(CASE WHEN power_w IS NOT NULL THEN w END),SUM(w),
                        SUM(CASE WHEN util_gpu IS NOT NULL THEN w ELSE 0 END),
                        SUM(CASE WHEN util_mem IS NOT NULL THEN w ELSE 0 END),
                        SUM(CASE WHEN mem_used_mib IS NOT NULL THEN w ELSE 0 END),

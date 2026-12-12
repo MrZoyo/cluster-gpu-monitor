@@ -96,7 +96,6 @@ def test_overview_summary_and_users_agree_when_gpu_fails(tmp_path, monkeypatch, 
     meta = {'test': {'status':'active', 'note':None, 'note_i18n':None, 'meta':{}}}
     topology = lambda: (store.get_topology(), [], {'c':{'status':'active'}}, meta)
     monkeypatch.setattr(routes, '_topology_with_inventory_placeholders', topology)
-    monkeypatch.setattr(routes, '_get_avg', lambda *a, **kw: [])
     data = routes.overview('12h')
     host = data['clusters'][0]['hosts'][0]
     assert host['online'] and host['health'] == 'overloaded'
@@ -133,7 +132,6 @@ def test_previous_display_expires_without_promoting_old_metrics(
     monkeypatch.setattr(routes.time, 'time', lambda: now)
     monkeypatch.setattr(routes, '_topology_with_inventory_placeholders', lambda: (
         store.get_topology(), [], {'c': {'status': 'active'}}, {'test': {'status': 'active', 'note': None, 'note_i18n': None, 'meta': {}}}))
-    monkeypatch.setattr(routes, '_get_avg', lambda *a, **kw: [])
     data = routes.overview('12h')
     gpu = data['clusters'][0]['hosts'][0]['gpus'][0]
     assert gpu['last_sample']['util_recent'] == expected
@@ -154,7 +152,6 @@ def test_previous_display_does_not_resurrect_a_missing_card(tmp_path, monkeypatc
     monkeypatch.setattr(routes.time, 'time', lambda: 1031)
     monkeypatch.setattr(routes, '_topology_with_inventory_placeholders', lambda: (
         store.get_topology(), [], {'c': {'status': 'active'}}, {'test': {'status': 'active', 'note': None, 'note_i18n': None, 'meta': {}}}))
-    monkeypatch.setattr(routes, '_get_avg', lambda *a, **kw: [])
     gpus = routes.overview('12h')['clusters'][0]['hosts'][0]['gpus']
     assert gpus[0]['now'] is None and gpus[0]['last_sample']['util_recent'] is None
     assert gpus[1]['now']['util_gpu'] == 80 and gpus[1]['last_sample'] is None

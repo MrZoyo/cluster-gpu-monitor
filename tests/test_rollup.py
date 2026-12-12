@@ -177,3 +177,83 @@ def test_series_rejects_invalid_scope_id_combinations(tmp_path, scope, entity_id
     s = _setup(tmp_path)
     with pytest.raises(ValueError):
         s.get_series(scope, entity_id, "util_gpu", "12h", now=1_700_000_000)
+
+
+def test_legacy_integer_samples_do_not_truncate_fractional_means(tmp_path):
+    store = _setup(tmp_path)
+    for i, value in enumerate((0, 1)):
+        _ins(store, 1, 3600 + i * 30, value)
+    store.write_conn().commit()
+    Rollup(store).roll_all(7200)
+    for window in ("12h", "72h"):
+        assert store.get_avg(window, "global", "util_gpu", 7200)[0]["avg"] == 0.5
+
+
+@pytest.mark.parametrize("scope", ["gpu", "host", "cluster", "global"])
+@pytest.mark.parametrize("metric", ["util_gpu", "util_mem", "mem_used", "power", "temp"])
+def test_batch_reads_largest_window_per_table_and_preserves_every_statistic(
+        tmp_path, monkeypatch, scope, metric):
+    from gpumon.db.store import WINDOWS
+
+    store = _setup(tmp_path)
+    now = 1800000000
+    with store.write_conn() as db:
+        for table, step in (("5m", 300), ("1h", 3600)):
+            for hours in (12, 24, 48, 72, 168, 336, 720):
+                for i, dt in enumerate((-step, 0, step)):
+                    # The second card only appears in older ranges. Include explicit
+                    # zero, NULL, unequal weights and a legacy row without weights.
+                    gid = 1 if hours in (12, 48) else 2
+                    db.execute(f"""INSERT INTO rollup_gpu_{table}
+                        (gpu_id,bucket_ts,n,util_gpu_avg,util_gpu_max,util_mem_avg,power_avg,
+                         mem_used_avg,mem_used_max,temp_avg,temp_max,weight_s,util_gpu_weight_s)
+                        VALUES (?,?,?, ?,?, ?,?, ?,?, ?,?, ?,?)""",
+                        (gid, now - hours * 3600 + dt, i + 1,
+                         [0, None, 90][i], 80 + i, 20, None, 200, 300, 41, 52,
+                         [None, 50, 90][i], [None, 0, 70][i]))
+    expected = {w: store.get_avg(w, scope, metric, now) for w in WINDOWS}
+    connect = store.connect
+    statements = []
+
+    def traced():
+        conn = connect()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(store, "connect", traced)
+    assert store.get_avg_multi(scope, metric, now) == expected
+    assert sum("FROM rollup_gpu_" in sql for sql in statements) == 2
+    if metric == "power":
+        assert all(item["avg"] is None and item["coverage"] == 0
+                   for items in expected.values() for item in items)
+
+
+def test_overview_and_series_use_same_active_weighted_population(tmp_path, monkeypatch):
+    from gpumon.api import routes
+    from gpumon.models import ClusterCfg, HostCfg, Inventory
+
+    store = _setup(tmp_path)
+    inv = Inventory(clusters=[ClusterCfg(key="cx", name="CX", hosts=[
+        HostCfg(key="hx", display_name="HX", ssh_alias="a", gpu_count=2),
+        HostCfg(key="old", display_name="Old", ssh_alias="b", gpu_count=1, status="retired"),
+    ])])
+    monkeypatch.setattr("gpumon.db.store.load_inventory", lambda: inv)
+    monkeypatch.setattr(routes, "load_inventory", lambda: inv)
+    monkeypatch.setattr(routes, "get_store", lambda: store)
+    now = 1800000000
+    monkeypatch.setattr(routes.time, "time", lambda: now)
+    store.sync_topology()
+    with store.write_conn() as db:
+        db.execute("INSERT INTO gpu_card(id,host_id,gpu_index,uuid) VALUES(3,2,0,'old')")
+        db.executemany("INSERT INTO rollup_gpu_5m(gpu_id,bucket_ts,n,util_gpu_avg) VALUES (?,?,?,?)",
+                       [(1, now - 300, 10, 100), (2, now - 300, 1, 0), (3, now - 300, 10, 0)])
+    summary = routes.overview("12h")["summary"]
+    avg = routes.metrics_avg("12h", "global", "util_gpu")["items"][0]
+    assert summary["util_avg"] == avg["avg"] == 90.9
+    assert summary["util_coverage"] == avg["coverage"] == round(330 / 86400, 3)
+    assert store.get_series("cluster", 1, "util_gpu", "12h", now) == [[now - 300, 90.9]]
+    assert store.get_series("global", None, "util_gpu", "12h", now) == [[now - 300, 90.9]]
+    assert store.get_series("host", 2, "util_gpu", "12h", now) == []
+    inv.clusters[0].status = "planned"
+    assert store.get_series("global", None, "util_gpu", "12h", now) == []
+    assert store.get_overview_averages("12h", now) == ([], {"avg": None, "coverage": 0.0})

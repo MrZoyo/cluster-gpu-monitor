@@ -13,35 +13,11 @@ from pathlib import Path
 
 from ..config import db_path, load_inventory, load_settings
 from ..models import ProbeResult
-from . import snapshot, usage
-from .metrics import WINDOWS
+from . import metrics, snapshot, usage
+from .metrics import METRICS, SCOPES, WINDOWS, pick_table
 from .usage import USER_TOP_SORTS
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-
-# metric → (rollup 表的均值列, 最大值列或 None)
-_METRIC_COLS: dict[str, tuple[str, str | None]] = {
-    "util_gpu": ("util_gpu_avg", "util_gpu_max"),
-    "util_mem": ("util_mem_avg", None),
-    "mem_used": ("mem_used_avg", "mem_used_max"),
-    "temp": ("temp_avg", "temp_max"),
-    "power": ("power_avg", None),
-}
-
-# scope → (聚合分组键 SQL, 该键的标签列)
-# 都基于 rollup_gpu_* join gpu_card→host→cluster
-_SCOPE_GROUP: dict[str, str | None] = {
-    "gpu": "g.id",
-    "host": "h.id",
-    "cluster": "c.id",
-    "global": None,
-}
-
-# HTTP 层和存储层共用同一组白名单。路由会把非法输入转换成明确的 4xx，
-# Store 仍保留独立校验，避免脚本或将来的非 HTTP 调用绕过边界。
-METRICS = tuple(_METRIC_COLS)
-SCOPES = tuple(_SCOPE_GROUP)
-
 
 class _ClosingConnection(sqlite3.Connection):
     """完成事务上下文后关闭临时查询连接。"""
@@ -51,13 +27,6 @@ class _ClosingConnection(sqlite3.Connection):
             return super().__exit__(exc_type, exc_value, traceback)
         finally:
             self.close()
-
-
-def pick_table(window_seconds: int) -> tuple[str, int]:
-    """按窗口选聚合表：≤24h 用 5 分钟桶，否则用 1 小时桶。返回 (表名, 桶宽秒)。"""
-    if window_seconds <= 24 * 3600:
-        return "rollup_gpu_5m", 300
-    return "rollup_gpu_1h", 3600
 
 
 def current_sample_max_age_s() -> int:
@@ -151,7 +120,7 @@ class Store:
         # Metadata-only additions: no historical scan, backfill or index rebuild.
         for table in ("rollup_gpu_5m", "rollup_gpu_1h"):
             columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-            for name in ("weight_s", *(f"{metric}_weight_s" for metric in _METRIC_COLS)):
+            for name in ("weight_s", *(f"{metric}_weight_s" for metric in METRICS)):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} REAL")
         conn.commit()
@@ -329,135 +298,29 @@ class Store:
             return snapshot.get_collector_status(conn, load_settings().collector.poll_interval_s,
                                                  online_window_s, now)
 
-    # ---- 查询：时间窗加权平均 ----------------------------------------------
-    def get_avg(self, window: str, scope: str, metric: str, now: int | None = None) -> list[dict]:
-        """返回 scope 下每个实体在 window 内的加权平均/最大/coverage。"""
-        if window not in WINDOWS:
-            raise ValueError(f"未知窗口: {window}")
-        if metric not in _METRIC_COLS:
-            raise ValueError(f"未知指标: {metric}")
-        if scope not in _SCOPE_GROUP:
-            raise ValueError(f"未知 scope: {scope}")
-        now = int(now or time.time())
-        win = WINDOWS[window]
-        since = now - win
-        table, _ = pick_table(win)
-        avg_col, max_col = _METRIC_COLS[metric]
-        interval = load_settings().collector.poll_interval_s
-        expected_per_gpu = win
-        expected_by_host, expected_by_cluster = _active_inventory_capacity()
-        active_host_keys = list(expected_by_host)
-        if not active_host_keys:
-            return []
-
-        group = _SCOPE_GROUP[scope]
-        max_expr = f"MAX(r.{max_col})" if max_col else "NULL"
-        select_id = f"{group} AS gid," if group else ""
-        group_by = f"GROUP BY {group}" if group else ""
-        host_placeholders = ",".join("?" for _ in active_host_keys)
-        sql = f"""
-            SELECT {select_id}
-                   SUM(r.{avg_col}*COALESCE(r.{metric}_weight_s,r.weight_s,r.n*{interval}))/NULLIF(SUM(CASE WHEN r.{avg_col} IS NOT NULL THEN COALESCE(r.{metric}_weight_s,r.weight_s,r.n*{interval}) END),0) AS avg,
-                   {max_expr} AS mx,
-                   SUM(COALESCE(r.{metric}_weight_s,r.weight_s,r.n*{interval})) AS sum_n,
-                   h.key AS host_key, h.display_name AS host_name,
-                   c.key AS cluster_key, c.name AS cluster_name, g.gpu_index AS gpu_index
-            FROM {table} r
-            JOIN gpu_card g ON g.id=r.gpu_id
-            JOIN host h ON h.id=g.host_id
-            JOIN cluster c ON c.id=h.cluster_id
-            WHERE r.bucket_ts >= ? AND r.bucket_ts < ?
-                  AND h.key IN ({host_placeholders})
-            {group_by}
-        """
+    def _averages(self, windows, scopes, metric, now):
         with self.connect() as conn:
-            rows = conn.execute(sql, (since, now, *active_host_keys)).fetchall()
-        out = []
-        for r in rows:
-            if scope == "gpu":
-                n_gpus = 1
-            elif scope == "host":
-                n_gpus = expected_by_host.get(r["host_key"], 0)
-            elif scope == "cluster":
-                n_gpus = expected_by_cluster.get(r["cluster_key"], 0)
-            else:
-                n_gpus = sum(expected_by_host.values())
-            if n_gpus <= 0:
-                continue
-            expected = n_gpus * expected_per_gpu
-            cov = min(1.0, (r["sum_n"] or 0) / expected) if expected else 0.0
-            item = {
-                "avg": round(r["avg"], 1) if r["avg"] is not None else None,
-                "max": r["mx"],
-                "coverage": round(cov, 3),
-                "n_gpus": n_gpus,
-            }
-            if scope == "gpu":
-                item.update(gpu_id=r["gid"], gpu_index=r["gpu_index"],
-                            host=r["host_key"], cluster=r["cluster_key"])
-            elif scope == "host":
-                item.update(host_id=r["gid"], host=r["host_key"],
-                            host_name=r["host_name"], cluster=r["cluster_key"])
-            elif scope == "cluster":
-                item.update(cluster_id=r["gid"], cluster=r["cluster_key"], cluster_name=r["cluster_name"])
-            out.append(item)
-        return out
+            return metrics.averages(conn, windows, scopes, metric, int(time.time() if now is None else now),
+                                    load_settings().collector.poll_interval_s, _active_inventory_capacity())
+
+    def get_avg(self, window: str, scope: str, metric: str, now: int | None = None) -> list[dict]:
+        return self._averages([window], [scope], metric, now)[scope][window]
+
+    def get_overview_averages(self, window: str, now: int) -> tuple[list[dict], dict]:
+        # One scan feeds both granularities, before per-card rounding.
+        data = self._averages([window], ["gpu", "global"], "util_gpu", now)
+        total = data["global"][window]
+        return data["gpu"][window], total[0] if total else {"avg": None, "coverage": 0.0}
 
     def get_avg_multi(self, scope: str, metric: str, now: int | None = None) -> dict:
-        """每实体一次性返回全部 7 个窗口的平均，供总览对比表。"""
-        if scope not in _SCOPE_GROUP:
-            raise ValueError(f"未知 scope: {scope}")
-        if metric not in _METRIC_COLS:
-            raise ValueError(f"未知指标: {metric}")
-        now = int(now or time.time())
-        result: dict[str, list[dict]] = {}
-        for w in WINDOWS:
-            result[w] = self.get_avg(w, scope, metric, now=now)
-        return result
+        return self._averages(list(WINDOWS), [scope], metric, now)[scope]
 
-    # ---- 查询：时序 ---------------------------------------------------------
     def get_series(self, scope: str, entity_id: int | None, metric: str,
                    window: str, now: int | None = None) -> list[list]:
-        """返回 [[bucket_ts, avg], ...]，断档桶不出现（前端 connectNulls=false 自然断开）。"""
-        if window not in WINDOWS:
-            raise ValueError(f"未知窗口: {window}")
-        if metric not in _METRIC_COLS:
-            raise ValueError(f"未知指标: {metric}")
-        if scope not in _SCOPE_GROUP:
-            raise ValueError(f"未知 scope: {scope}")
-        if scope == "global":
-            if entity_id is not None:
-                raise ValueError("global scope 不接受 entity_id")
-        elif not isinstance(entity_id, int) or isinstance(entity_id, bool) or entity_id < 1:
-            raise ValueError(f"{scope} scope 需要正整数 entity_id")
-        now = int(now or time.time())
-        win = WINDOWS[window]
-        since = now - win
-        table, _ = pick_table(win)
-        avg_col, _ = _METRIC_COLS[metric]
-        interval = load_settings().collector.poll_interval_s
-        filt, params = "", [since, now]
-        if scope == "gpu":
-            filt = "AND g.id=?"
-            params.append(entity_id)
-        elif scope == "host":
-            filt = "AND h.id=?"
-            params.append(entity_id)
-        elif scope == "cluster":
-            filt = "AND c.id=?"
-            params.append(entity_id)
-        sql = f"""
-            SELECT r.bucket_ts AS b, SUM(r.{avg_col}*COALESCE(r.{metric}_weight_s,r.weight_s,r.n*{interval}))/NULLIF(SUM(CASE WHEN r.{avg_col} IS NOT NULL THEN COALESCE(r.{metric}_weight_s,r.weight_s,r.n*{interval}) END),0) AS v
-            FROM {table} r
-            JOIN gpu_card g ON g.id=r.gpu_id
-            JOIN host h ON h.id=g.host_id
-            JOIN cluster c ON c.id=h.cluster_id
-            WHERE r.bucket_ts >= ? AND r.bucket_ts < ? {filt}
-            GROUP BY r.bucket_ts ORDER BY r.bucket_ts
-        """
         with self.connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
-        return [[r["b"], round(r["v"], 1) if r["v"] is not None else None] for r in rows]
+            return metrics.series(conn, scope, entity_id, metric, window,
+                                  int(time.time() if now is None else now),
+                                  load_settings().collector.poll_interval_s, _active_inventory_capacity()[0])
 
     def get_users_top(self, window: str, by: str = "gpu_hours", limit: int = 20,
                       cluster_key: str | None = None, now: int | None = None,
