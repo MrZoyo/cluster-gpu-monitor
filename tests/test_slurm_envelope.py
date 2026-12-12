@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from gpumon.slurm import source as source_module
+from gpumon.slurm import parsing, source as source_module
 from gpumon.slurm.config import ClusterSettings, SlurmSettings
 from gpumon.slurm.envelope import Envelope, normalize
 from gpumon.slurm.model import Snapshot
@@ -268,8 +268,8 @@ def test_card_claims_beyond_the_card_budget_are_rejected_before_attribution(monk
 
     claimed, expanded = [], [0]
     monkeypatch.setattr(envelope_module, "_claimed_places", lambda *args: claimed.append(args) or {})
-    original = source_module._device_indices
-    monkeypatch.setattr(source_module, "_device_indices",
+    original = parsing._device_indices
+    monkeypatch.setattr(parsing, "_device_indices",
                         lambda value: (found := original(value), expanded.__setitem__(0, expanded[0] + len(found)))[0])
     # 64 jobs, each claiming every card of the same 32 nodes: within the node-name budget, but
     # 524,288 card claims for 8,192 cards.
@@ -614,8 +614,8 @@ def test_long_raw_strings_are_never_split(monkeypatch, field):
     from gpumon.slurm.source import MAX_FIELD_CHARS
 
     split = []
-    original = source_module._split_outside
-    monkeypatch.setattr(source_module, "_split_outside", lambda value, *args: split.append(len(value)) or original(value, *args))
+    original = parsing._split_outside
+    monkeypatch.setattr(parsing, "_split_outside", lambda value, *args: split.append(len(value)) or original(value, *args))
     long = ",".join(["ppu:1"] * (MAX_FIELD_CHARS // 6 + 1))
     job = _job(**{field: [long] if field == "gres_detail" else long})
     if field == "nodes":

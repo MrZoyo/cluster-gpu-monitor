@@ -13,12 +13,20 @@ import tomllib
 import pytest
 from fastapi.testclient import TestClient
 
-from gpumon.slurm import source as source_module
+from gpumon.slurm import parsing, source as source_module, telemetry
 from gpumon.slurm.source import (
     NVIDIA_COMMAND, PPU_COMMAND, SLURM_COMMANDS, SlurmSource, SourceConfig, SourceError,
     normalize_jobs, normalize_nodes, normalize_partitions, parse_nvidia_sample, parse_ppu_sample, run_command,
 )
 from gpumon.slurm.source_cli import TOKEN_ENV, create_app, main
+
+
+def test_source_reexports_the_shared_parsers_and_adapters():
+    for name in ("normalize_nodes", "normalize_partitions", "normalize_jobs", "normalize_section",
+                 "slurm_section", "validate_rows", "NameBudget", "SourceError", "SnapshotTooLarge"):
+        assert getattr(source_module, name) is getattr(parsing, name)
+    for name in ("parse_nvidia_sample", "parse_ppu_sample", "ADAPTERS", "claim_cards", "telemetry_state"):
+        assert getattr(source_module, name) is getattr(telemetry, name)
 
 
 def _slurm_value(value):
@@ -110,7 +118,7 @@ def test_normalizes_real_26_05_parser_shape_and_preserves_cpu_jobs():
 
 
 def test_host_memory_is_read_in_mib_and_doubtful_amounts_stay_unknown():
-    from gpumon.slurm.source import _tres_memory
+    from gpumon.slurm.parsing import _tres_memory
 
     assert [_tres_memory(f"cpu=2,mem={amount},node=1") for amount in ("512", "1024M", "1.50G", "2T", "4096K")] == [
         512, 1024, 1536, 2097152, 4]
@@ -154,14 +162,14 @@ def test_missing_custom_gres_record_stays_unknown_and_hostlist_is_bounded():
 
 def _counting_hostlist(monkeypatch):
     expanded = [0]
-    original = source_module._hostlist
+    original = parsing._hostlist
 
     def counted(*args, **kwargs):
         names = original(*args, **kwargs)
         expanded[0] += len(names)
         return names
 
-    monkeypatch.setattr(source_module, "_hostlist", counted)
+    monkeypatch.setattr(parsing, "_hostlist", counted)
     return expanded
 
 
@@ -214,14 +222,14 @@ def test_a_realistic_queue_fits_the_expansion_budget():
 
 def _counting_devices(monkeypatch):
     expanded = [0]
-    original = source_module._device_indices
+    original = parsing._device_indices
 
     def counted(value):
         indices = original(value)
         expanded[0] += len(indices)
         return indices
 
-    monkeypatch.setattr(source_module, "_device_indices", counted)
+    monkeypatch.setattr(parsing, "_device_indices", counted)
     return expanded
 
 
@@ -237,7 +245,7 @@ def test_repeated_gres_entries_for_one_node_stop_accumulating(monkeypatch):
 
 
 def test_job_card_indices_share_one_budget(monkeypatch):
-    monkeypatch.setattr(source_module, "MAX_JOB_CARDS", 4)
+    monkeypatch.setattr(parsing, "MAX_JOB_CARDS", 4)
     _, locations = normalize_jobs([_job(gres_detail=["ppu:2(IDX:0,3)"]), _job(42, gres_detail=["ppu:2(IDX:1,2)"])],
                                   _config(), source_module.NameBudget())
     assert locations == {"41": {"node001": {"ppu": [0, 3]}}, "42": {"node001": {"ppu": [1, 2]}}}
@@ -248,14 +256,14 @@ def test_job_card_indices_share_one_budget(monkeypatch):
 
 def test_device_lists_stop_expanding_past_one_node_of_cards(monkeypatch):
     expanded = [0]
-    original = source_module._index_range
+    original = parsing._index_range
 
     def counted(value, limit):
         indices = original(value, limit)
         expanded[0] += len(indices)
         return indices
 
-    monkeypatch.setattr(source_module, "_index_range", counted)
+    monkeypatch.setattr(parsing, "_index_range", counted)
     repeated = ",".join(["0-255"] * 2000)
     jobs, locations = normalize_jobs([_job(gres_detail=[f"ppu(IDX:{repeated})"], tres_alloc_str="cpu=16")], _config())
     assert jobs[0]["allocated_gpus"] is None and locations == {"41": {}}
