@@ -174,6 +174,10 @@ If a round has finished and the state is `partial`, check `round.errors` for fai
 - GPU hours use workloads successfully read in the current round with status Running. Long gaps count at
   most twice the degraded interval; known zero scheduled GPUs remain zero. UTC-hour buckets retain 32 days;
   fractional boundaries are estimated by hourly overlap. These are observed estimates, not billing records.
+  Usage is measured when the workload list is read. A job missing from a complete list, including
+  an empty one, stops accruing usage. When the job returns, counting resumes at a new dequeue time
+  after the last confirmed absence, or at the next running observation if no such time is known.
+  This can undercount by one polling interval. The upgrade cannot reconstruct past absences.
   History accumulates known GPU-seconds. Existing hourly records cannot recover how long both the
   scheduled and requested GPU counts were missing.
 
