@@ -116,7 +116,7 @@ def pai_ranking(response: Response, window: str = Query("week")):
         since, until = reporting_period(now, cfg, previous=window == "last_week")
     else:
         window = valid_window(window)
-        since, until = int(now - WINDOWS[window]) // 3600 * 3600, now
+        since, until = now - WINDOWS[window], now
     try:
         store = PaiStore(cfg.db_path, read_only=True)
         data = store.ranking(until, until - since, since=since, observed_until=now)

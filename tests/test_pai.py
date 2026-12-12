@@ -607,6 +607,40 @@ def test_unallocated_cluster_is_zero_but_empty_or_stale_cluster_unknown(store, c
     assert overview(store, cfg, 1000)["summary"]["cluster_compute_mean"] is None
 
 
+def test_complete_empty_workloads_preserve_idle_time_but_failed_reads_do_not(store, cfg, monkeypatch):
+    from gpumon.pai import collector
+
+    class EmptyPool(PaiClient):
+        def identity(self): return {"AccountId": cfg.account_id}
+        def quota(self, qid): return {"quota_id": qid, "gpu_capacity": 8, "gpu_used": 0}
+        def nodes(self, qid): return [{"NodeName": "node", "GPU": 8, "RequestGPU": 0}], 1
+        def pods(self, node, group, *, borrowed=False): return [], 0
+        def workloads(self): return [], 0
+        def users(self): return [], 0
+        def members(self): return [], 0
+        def quota_roles(self): return [], 0
+
+    for now in (3600, 3720):
+        monkeypatch.setattr(collector.time, "time", lambda: now)
+        assert collector.run_once(cfg, store, EmptyPool(cfg))["complete"]
+    summary = overview(store, cfg, 3720)["summary"]
+    assert summary["cluster_unallocated_gpus"] == 8
+    assert summary["cluster_compute_mean"] == summary["pool_compute_estimate"] == 0
+    history = store.cluster_ranking(3600, 3720)
+    assert history["observed_hours"] == 120 / 3600
+    assert history["task_estimate_coverage_pct"] == 100
+    assert history["physical_utilization_pct"] == history["task_utilization_estimate_pct"] == 0
+
+    class FailedRead(EmptyPool):
+        def workloads(self): raise CollectionError("incomplete")
+
+    now = 3840
+    assert collector.run_once(cfg, store, FailedRead(cfg))["errors"]["workloads"] == "incomplete"
+    summary = overview(store, cfg, now)["summary"]
+    assert summary["pool_compute_estimate"] is None and summary["cluster_compute_mean"] is None
+    assert store.cluster_ranking(3600, now)["observed_hours"] == 120 / 3600
+
+
 def test_oversold_queue_health_and_allocation_fields_are_kept():
     w = workload_row({"WorkloadId": "job", "Resource": {"GPU": "8"}, "ScheduledResource": {"GPU": "8"},
                       "UseOversoldResource": True, "IsScheduled": "false", "Position": 3, "Priority": 4})
@@ -761,6 +795,48 @@ def test_ranking_api_aggregates_users(store, cfg, monkeypatch):
     u = result["users"][0]
     assert (u["username"], round(u["gpu_hours"], 4), round(u["cpu_core_hours"], 4)) == ("Alice", round(240 / 3600, 4), round(480 / 3600, 4))
     assert u["quotas"][0]["quota_name"] == "research" and u["compute_mean"] is None
+
+
+@pytest.mark.parametrize("retention", [1, 2])
+def test_metric_expiry_cannot_rewrite_hourly_coverage(store, retention):
+    with store.connect() as c:
+        c.execute("INSERT INTO usage_hour(hour,workload_id,gpu_s) VALUES (0,'job',3600)")
+    store.put_metrics([("sid", ts, 100 if ts < 1800 else 0, "job", "pod", "0", "compute", ts)
+                       for ts in range(0, 3600, 60)])
+    now = retention * 3600
+    store.refresh_utilization(now, cutoff=0)
+    # Same-count late correction before the first raw sample expires.
+    store.put_metrics([("sid", 3540, 60, "job", "pod", "0", "compute", now)])
+    store.refresh_utilization(now + 120, cutoff=120)
+    store.close()
+    store.initialize()
+    for cutoff in (1800, 3480, 3600):
+        store.refresh_utilization(now + cutoff, cutoff=cutoff)
+        row = store.ranking(3600, 3600)["rows"][0]
+        assert row["compute_n"] == 60 and row["compute_sum"] == 3060
+        assert row["measured_gpu_s"] == 3600 and row["effective_gpu_s"] == 1836
+    with store.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM metric").fetchone()[0] == 0
+
+
+def test_rolling_window_starts_exactly_at_requested_boundary(store, cfg, monkeypatch):
+    from gpumon.pai import api as pai
+    cfg.db_path = str(store.path)
+    now = 12 * 3600 + 2700
+    with store.connect() as c:
+        for hour in range(0, now, 3600):
+            elapsed = min(3600, now - hour)
+            c.execute("INSERT INTO usage_hour(hour,workload_id,quota_id,gpu_s) VALUES (?,'job','q',?)",
+                      (hour, elapsed))
+            c.execute("INSERT INTO quota_hour VALUES (?,'q','q',?,?,?)", (hour, elapsed, elapsed, elapsed))
+            c.execute("INSERT INTO cluster_hour VALUES (?,?,?,?,?,?,?,?,?)", (hour, *([elapsed] * 8)))
+    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
+    monkeypatch.setattr(pai.time, "time", lambda: now)
+    data = pai.pai_ranking(Response(), "12h")
+    assert data["since"] == 2700 and data["until"] == now and data["boundary_estimate"] is True
+    assert data["totals"]["gpu_hours"] == data["features"][0]["observed_quota_hours"] == 12
+    assert data["cluster"]["observed_hours"] == 12
+    assert store.ranking(now, 12 * 3600)["rows"][0]["gpu_s"] == 12 * 3600
 
 
 def test_cached_job_detail_is_not_stale_within_its_refresh(store, cfg):

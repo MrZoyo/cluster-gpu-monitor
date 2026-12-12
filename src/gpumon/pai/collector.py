@@ -153,7 +153,7 @@ def run_once(cfg, store, client=None):
             return old["payload"]
         try:
             data = normalize(function())
-            # An empty list is a real answer for pods ("no pods on this node"); for metrics it means no data.
+            # Complete empty inventory lists are observations. Empty metric series are gaps.
             store.save(name, data, len(data) if isinstance(data, list) else None,
                        state="no_data" if data == [] and not empty_ok else "ok")
             return data
@@ -199,12 +199,13 @@ def run_once(cfg, store, client=None):
                     raise CollectionError("node_limit")
         return list(merged.values())
     nodes = fetch("nodes", all_nodes, cache=True) or []
-    workloads = fetch("workloads", client.workloads, lambda result: [workload_row(w) for w in result[0]]) or []
+    workloads = fetch("workloads", client.workloads,
+                      lambda result: [workload_row(w) for w in result[0]], empty_ok=True) or []
     fetch("users", client.users, lambda result: [{
         **select(u, "UserId Username WorkloadCount"),
         "used_gpu": number((u.get("Resources", {}).get("Used") or {}).get("GPU")),
         "submitted_gpu": number((u.get("Resources", {}).get("Submitted") or {}).get("GPU")),
-    } for u in result[0]])
+    } for u in result[0]], empty_ok=True)
 
     def collect_pods(node):
         # Default ListNodePods omits borrowed allocations. Keep both views independently:
@@ -236,7 +237,7 @@ def run_once(cfg, store, client=None):
                 rows = normalize_metrics(raw, cfg, wid, key, now)
                 if raw and not rows:
                     raise CollectionError("invalid_dimensions")
-                store.put_metrics(rows, now - cfg.retention_hours * 3600)
+                store.put_metrics(rows)
                 return [{"sampled_at": max(r[1] for r in rows), "points": len(rows)}] if rows else []
             fetch("metric:" + wid + ":" + key, collect_metric)
     with ThreadPoolExecutor(max_workers=cfg.concurrency) as executor:
@@ -277,7 +278,7 @@ def run_once(cfg, store, client=None):
                 rows = normalize_metrics(raw, cfg, wid, key, now, per_gpu=False)
                 if raw and not rows:
                     raise CollectionError("invalid_dimensions")
-                store.put_metrics(rows, now - cfg.retention_hours * 3600)
+                store.put_metrics(rows)
                 return [{"sampled_at": max(r[1] for r in rows), "points": len(rows)}] if rows else []
             queue_optional("metric:" + wid + ":" + key, collect_metric, interval=host_interval)
 
@@ -324,7 +325,7 @@ def run_once(cfg, store, client=None):
                            workload_snapshot=False if "workloads" in errors else workloads)
         store.record_quota_usage([] if "quotas" in errors else quota_rows, now, 2 * cfg.degraded_interval_s,
                                  snapshot_complete="quotas" not in errors)
-        store.refresh_utilization(now)
+        store.refresh_utilization(now, cutoff=now - cfg.retention_hours * 3600)
     except sqlite3.Error:
         errors["usage"] = "store_error"
     summary = {"ok": not errors, "complete": not errors and not deferred,

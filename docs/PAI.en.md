@@ -135,6 +135,12 @@ If a round has finished and the state is `partial`, check `round.errors` for fai
 - Charts retain workload/pod/GPU dimensions and source timestamps in fixed 120-second buckets. Late points
   can revise buckets; gaps are not zero. Metrics remain available without a physical-node mapping, and
   current physical ownership is not backfilled into history.
+  Each round updates hourly totals before expiring raw points according to `retention_hours`.
+  The collector records the cutoff in `metric_retention`. Once any part of an hour has expired,
+  its totals stay fixed across restarts and retention increases.
+- A complete empty workload list confirms that the workspace has no workloads. If the nodes and
+  both Pod views confirm zero allocations, this period contributes observed time at 0% physical
+  utilization. Failed reads and incomplete pagination remain gaps.
 - “Compute mean (tasks)” on home and overview averages the latest fresh compute metrics across GPUs in
   running tasks, with equal weight per GPU, including unmapped idle-time tasks. Unallocated GPUs and missing
   or stale values are excluded. This is not an equal-weight average of task averages.
@@ -211,6 +217,7 @@ If the configured wall time does not exist during a spring-forward transition, i
 if repeated during fall-back, its first occurrence is used. API fields `timezone`, `week_start`, `reset_time`
 and CSV metadata state the rule; page dates and CSV local timestamps use that timezone.
 
+Rolling windows count back from the request time. For example, the last 12 hours at 15:45 start at 03:45.
 History remains in UTC-hour buckets. If a boundary is not aligned to a UTC hour (including fractional-offset
 zones), resource-seconds and metric sums/counts in that boundary bucket are apportioned by overlap duration.
 This preserves additive totals between adjacent windows but cannot reconstruct within-hour starts, stops or

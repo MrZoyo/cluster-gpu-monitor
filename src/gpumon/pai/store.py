@@ -92,6 +92,8 @@ class PaiStore:
                     PRIMARY KEY(series_id, ts));
                 CREATE INDEX IF NOT EXISTS metric_expiry ON metric(ts);
                 CREATE INDEX IF NOT EXISTS metric_workload ON metric(workload_id, ts);
+                CREATE TABLE IF NOT EXISTS metric_retention (
+                    id INTEGER PRIMARY KEY CHECK(id=1), pruned_before REAL NOT NULL);
                 -- Bounded history for rankings: one row per workload per UTC hour, kept 32 days.
                 -- *_s are resource-seconds observed by the collector; *_sum/*_n are metric
                 -- sums and sample counts recomputed from raw points, so averages stay weighted.
@@ -177,13 +179,22 @@ class PaiStore:
             sources.update(_read_sources(c, details.difference(FIXED_SOURCES)))
             return sources
 
-    def put_metrics(self, rows, cutoff):
+    def put_metrics(self, rows, cutoff=None):
         with self.connect() as c:
             c.executemany("""INSERT INTO metric VALUES (?,?,?,?,?,?,?,?)
                 ON CONFLICT(series_id,ts) DO UPDATE SET value=excluded.value,
                 fetched_at=excluded.fetched_at""", rows)
-            c.execute("DELETE FROM metric WHERE ts < ?", (cutoff,))
-            c.execute("DELETE FROM source WHERE (name LIKE 'metric:%' OR name LIKE 'pods:%' OR name LIKE 'job:%') AND attempted_at < ?", (cutoff,))
+            if cutoff is not None:
+                self._prune_metrics(c, cutoff)
+
+    @staticmethod
+    def _prune_metrics(c, cutoff):
+        c.execute("DELETE FROM metric WHERE ts < ?", (cutoff,))
+        c.execute("""INSERT INTO metric_retention VALUES (1,?)
+            ON CONFLICT(id) DO UPDATE SET pruned_before=MAX(pruned_before,excluded.pruned_before)""", (cutoff,))
+        c.execute("""DELETE FROM source WHERE attempted_at < ?
+            AND (name LIKE 'metric:%' OR name LIKE 'pods:%' OR name LIKE 'pods-borrowed:%' OR name LIKE 'job:%')""",
+                  (cutoff,))
 
     def series(self, workload_id, now, hours=1):
         # At most 128 cards * 2 metrics * 60 points in the default one-hour view.
@@ -279,17 +290,29 @@ class PaiStore:
             c.execute("DELETE FROM usage_cursor WHERE observed_at < ?", (now - 7 * 86400,))
             c.execute("DELETE FROM usage_hour WHERE hour < ?", (now - USAGE_RETENTION_S,))
 
-    def refresh_utilization(self, now, hours=3):
-        """Recompute metric sums for recent hours from raw points (idempotent; late points included)."""
+    def refresh_utilization(self, now, hours=3, *, cutoff=None):
+        """Recompute only hours whose raw points have never been partially expired."""
         since = (int(now) // 3600 - hours + 1) * 3600
         with self.connect() as c:
+            # Keep the high-water mark across restarts and retention increases. Once the
+            # start of an hour has expired, its remaining samples cannot replace its total.
+            previous = c.execute("SELECT pruned_before FROM metric_retention WHERE id=1").fetchone()
+            if previous:
+                since = max(since, math.ceil(previous[0] / 3600) * 3600)
             rows = c.execute("""SELECT workload_id, metric, ts / 3600 * 3600 AS hour, SUM(value) s, COUNT(*) n
                 FROM metric WHERE ts >= ? GROUP BY workload_id, metric, hour LIMIT 20000""", (since,)).fetchall()
             for r in rows:
                 col = UTIL_COLUMNS.get(r["metric"])
                 if col:
-                    c.execute(f"UPDATE usage_hour SET {col}_sum=?, {col}_n=? WHERE hour=? AND workload_id=?",
-                              (r["s"], r["n"], r["hour"], r["workload_id"]))
+                    # Pre-upgrade databases have no pruning marker yet. Upserts can
+                    # revise values, but retained point counts must never shrink.
+                    c.execute(f"""UPDATE usage_hour SET {col}_sum=?, {col}_n=?
+                        WHERE hour=? AND workload_id=? AND {col}_n<=?""",
+                              (r["s"], r["n"], r["hour"], r["workload_id"], r["n"]))
+            # Run once after all metric batches, including during idle rounds. Finalize
+            # an expiring hour before dropping its first sample.
+            if cutoff is not None:
+                self._prune_metrics(c, cutoff)
 
     def record_quota_usage(self, quotas, now, max_gap, *, snapshot_complete=False):
         """Integrate the previous observed quota values; never backfill before first sight.
@@ -455,7 +478,7 @@ class PaiStore:
 
     def ranking(self, now, window_s, *, since=None, group_by="user", observed_until=None):
         observed_until = now if observed_until is None else observed_until
-        since = int(now - window_s) // 3600 * 3600 if since is None else since
+        since = now - window_s if since is None else since
         grouping = "user_id, quota_id" if group_by == "user" else "quota_id"
         with self.connect() as c:
             cte, params = _window_cte("usage_hour", since, now, observed_until)
