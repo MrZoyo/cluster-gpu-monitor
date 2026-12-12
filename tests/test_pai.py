@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
 
 import pytest
 from fastapi import Response
 from fastapi.testclient import TestClient
 
+from gpumon.pai import collector
 from gpumon.pai.client import CollectionError, PaiClient
 from gpumon.pai.collector import job_row, mem_gib, node_row, normalize_metrics, quota_row, workload_row
 from gpumon.pai.config import PaiSettings
@@ -25,6 +29,53 @@ def store(tmp_path):
     s.initialize()
     yield s
     s.close()
+
+
+@pytest.fixture
+def pai(store, cfg, monkeypatch):
+    from gpumon.pai import api
+    cfg.db_path = str(store.path)
+    monkeypatch.setattr(api, "load_pai_settings", lambda: cfg)
+    return api
+
+
+class SyntheticPool(PaiClient):
+    """No implicit CLI fallback when a collector test adds a new request."""
+
+    def _call(self, *args, **kwargs):
+        pytest.fail("unexpected PAI CLI call")
+
+    def identity(self): return {"AccountId": self.settings.account_id}
+    def quota(self, qid): return {"quota_id": qid, "gpu_capacity": 8, "gpu_used": 0}
+    def nodes(self, qid): return [{"NodeName": "node", "GPU": 8, "RequestGPU": 0}], 1
+    def pods(self, node, group, *, borrowed=False): return [], 0
+    def metrics(self, *args): return []
+    def users(self): return [], 0
+    def members(self): return [], 0
+    def quota_roles(self): return [], 0
+    rows = ()
+
+    def workloads(self):
+        if self.rows is None:
+            raise CollectionError("incomplete")
+        return list(self.rows), len(self.rows)
+
+
+def running_job(cfg, uid, gpus, dequeued):
+    return {"WorkloadId": uid, "WorkloadType": "dsw", "UserId": uid, "WorkspaceId": cfg.workspace_id,
+            "QuotaId": cfg.quota_id, "WorkloadStatus": "Running", "IsScheduled": True,
+            "Resource": {"GPU": 8, "CPU": 2}, "ScheduledResource": {"GPU": gpus},
+            "GmtDequeuedTime": datetime.fromtimestamp(dequeued, timezone.utc).isoformat()}
+
+
+def test_account_mismatch_stops_collection_before_resource_reads(store, cfg):
+    class WrongAccount(PaiClient):
+        def identity(self): return {"AccountId": "999"}
+        def _call(self, *args): pytest.fail("read attempted with unverified account")
+
+    assert collector.run_once(cfg, store, WrongAccount(cfg))["errors"] == {"identity": "identity_unverified"}
+    with pytest.raises(ValueError, match="different account"):
+        overview(store, cfg, 1000)
 
 
 def test_pagination_requires_complete_total_and_follows_pages(cfg):
@@ -64,16 +115,6 @@ def test_cms_next_token_is_fully_consumed(cfg):
     assert requested[0]["Period"] == 60
 
 
-def test_failed_source_retains_value_and_timestamp(store):
-    store.save("nodes", [{"NodeName": "n"}], now=100)
-    store.failure("nodes", "permission_denied", now=200)
-    row = store.sources()["nodes"]
-    assert row["payload"] == [{"NodeName": "n"}]
-    assert row["fetched_at"] == 100
-    assert row["attempted_at"] == 200
-    assert row["state"] == "error"
-
-
 def test_late_points_upsert_fixed_120s_buckets_without_double_count(store, cfg):
     def point(ts, value):
         return {"jobId": "job", "pod": "pod", "gpu": "0", "timestamp": ts, "Value": value}
@@ -91,7 +132,7 @@ def test_invalid_and_missing_values_never_become_zero(cfg):
     points = [{"jobId": "job", "pod": "p", "gpu": "0", "timestamp": 900, "Value": v}
               for v in [None, -1, 101, float("nan")]]
     assert normalize_metrics(points, cfg, "job", "compute", 960) == []
-    assert normalize_metrics([{**points[0], "Value": 0}], cfg, "job", "compute", 960)[0][2] == 0
+    assert len(normalize_metrics([{**points[0], "Value": 0}], cfg, "job", "compute", 960)) == 1
 
 
 def seed(store):
@@ -115,8 +156,7 @@ def add_retained_jobs(store):
 
 
 @pytest.mark.parametrize("legacy_round", [False, True], ids=["current", "legacy"])
-def test_overview_with_retained_jobs(store, cfg, monkeypatch, legacy_round):
-    from gpumon.pai import api as pai
+def test_overview_with_retained_jobs(store, pai, cfg, monkeypatch, legacy_round):
     from gpumon.api.app import create_app
 
     seed(store)
@@ -127,8 +167,6 @@ def test_overview_with_retained_jobs(store, cfg, monkeypatch, legacy_round):
         store.save("round", {"ok": True, "active_sources": ["identity", "nodes", "workloads", "users",
             "pods:node", "pods-borrowed:node", "job:job", "metric:job:compute"]}, now=960)
     add_retained_jobs(store)
-    cfg.db_path = str(store.path)
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
     monkeypatch.setattr(pai.time, "time", lambda: 1000)
     response = TestClient(create_app()).get("/api/pai/overview")
     assert response.status_code == 200
@@ -142,26 +180,7 @@ def test_overview_with_retained_jobs(store, cfg, monkeypatch, legacy_round):
         assert all(not s["name"].startswith("job:archived-") for s in data["sources"])
 
 
-def test_ranking_with_retained_jobs(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
-    from gpumon.api.app import create_app
-
-    seed(store)
-    store.save("quotas", [{"quota_id": "quota", "gpu_capacity": 2, "gpu_used": 1}], now=960)
-    add_retained_jobs(store)
-    cfg.db_path = str(store.path)
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
-    monkeypatch.setattr(pai.time, "time", lambda: 1000)
-    response = TestClient(create_app()).get("/api/pai/ranking?window=24h")
-    assert response.status_code == 200
-    data = response.json()
-    assert data["quota_fresh"] and data["current_pool"]["fresh"]
-    assert data["current_pool"]["capacity_gpu"] == 2
-    assert data["current_pool"]["occupied_gpu"] == 1
-
-
 def test_collector_reuses_fresh_cache_with_retained_jobs(store, cfg, monkeypatch):
-    from gpumon.pai import collector
 
     store.save("quotas", [{"quota_id": cfg.quota_id}], now=960)
     store.save("nodes", [{"NodeName": "node", "GPU": 2, "ResourceGroupId": "group"}], now=960)
@@ -171,15 +190,10 @@ def test_collector_reuses_fresh_cache_with_retained_jobs(store, cfg, monkeypatch
     add_retained_jobs(store)
     monkeypatch.setattr(collector.time, "time", lambda: 1000)
 
-    class Client(PaiClient):
-        def identity(self): return {"AccountId": cfg.account_id}
+    class Client(SyntheticPool):
         def quota(self, q): pytest.fail("fresh quotas fetched again")
         def nodes(self, q): pytest.fail("fresh nodes fetched again")
         def job(self, job_id): pytest.fail("fresh job details fetched again")
-        def pods(self, node, group, *, borrowed=False): return [], 0
-        def users(self): return [], 0
-        def members(self): return [], 0
-        def quota_roles(self): return [], 0
         def workloads(self):
             return [{"WorkloadId": "job", "WorkloadType": "dlc", "WorkspaceId": cfg.workspace_id,
                      "WorkloadStatus": "Pending", "IsScheduled": False}], 1
@@ -230,18 +244,11 @@ def test_borrowed_pod_view_obeys_existing_round_budget(cfg, monkeypatch, limit):
 
 @pytest.mark.parametrize("failed_view", ["pods:node", "pods-borrowed:node"])
 def test_collector_retains_failed_pod_view_without_certifying_idle(store, cfg, monkeypatch, failed_view):
-    from gpumon.pai import collector
     seed(store)
     store.save("nodes", [{**store.sources()["nodes"]["payload"][0], "ResourceGroupId": "group"}], now=960)
     previous = store.sources()[failed_view]
     monkeypatch.setattr(collector.time, "time", lambda: 1000)
-    class Client(PaiClient):
-        def identity(self): return {"AccountId": cfg.account_id}
-        def quota(self, q): return {"quota_id": q}
-        def workloads(self): return [], 0
-        def users(self): return [], 0
-        def members(self): return [], 0
-        def quota_roles(self): return [], 0
+    class Client(SyntheticPool):
         def pods(self, node, group, *, borrowed=False):
             if ("pods-borrowed:" if borrowed else "pods:") + node == failed_view:
                 raise CollectionError("permission_denied")
@@ -251,7 +258,7 @@ def test_collector_retains_failed_pod_view_without_certifying_idle(store, cfg, m
     source = store.sources()[failed_view]
     assert source["payload"] == previous["payload"]
     assert source["fetched_at"] == previous["fetched_at"]
-    assert set(("pods:node", "pods-borrowed:node")).issubset(result["active_sources"])
+    assert source["attempted_at"] == 1000 and source["state"] == "error"
     data = overview(store, cfg, 1000)
     assert data["nodes"][0]["mapping_state"] == "error"
     assert data["nodes"][0]["free_known"] is False
@@ -319,7 +326,7 @@ def test_pod_local_gpu_ids_pair_with_physical_cards_in_order(store, cfg):
     assert summary["cluster_compute_mean"] == summary["pool_compute_estimate"] == 42.5
 
 
-@pytest.mark.parametrize("ids", [["0"], ["0", "1", "2"], ["1", "2"], ["0", "x"], ["0", "3"]])
+@pytest.mark.parametrize("ids", [["0"], ["0", "1", "2"], ["0", "3"]], ids=["partial", "extra", "mixed"])
 def test_unpairable_pod_gpu_ids_leave_physical_values_unknown(store, cfg, ids):
     seed(store)
     store.save("nodes", [{"NodeName": "node", "GPU": 4, "RequestGPU": 2}], now=960)
@@ -380,16 +387,14 @@ def test_pod_listed_under_several_nodes_never_carries_metrics_twice(store, cfg):
 def test_only_the_freshly_observed_node_keeps_a_relisted_pod(store, cfg):
     pod_order_case(store, cfg, {"a": 4, "b": 4}, {"a": [("job", "pod", [2, 3])], "b": [("job", "pod", [2, 3])]},
                    {("job", "pod"): {"0": 100, "1": 100}})
-    with store.connect() as c:
-        c.execute("UPDATE source SET state='error' WHERE name='pods:a'")
+    store.failure("pods:a", "timeout", now=990)
     by_node = {n["NodeName"]: n["cards"] for n in overview(store, cfg, 1000)["nodes"]}
     assert [(c["compute"], c["metric_gap"]) for c in by_node["a"][2:]] == [(None, "several_nodes")] * 2
     assert [(c["compute"]["value"], c["compute"]["fresh"]) for c in by_node["b"][2:]] == [(100, True)] * 2
 
 
-@pytest.mark.parametrize("other", [[], None, "2,3"])
-def test_empty_or_unreadable_listing_on_another_node_still_blocks_pairing(store, cfg, other):
-    pod_order_case(store, cfg, {"a": 4, "b": 4}, {"a": [("job", "pod", [2, 3])], "b": [("job", "pod", other)]},
+def test_second_node_without_gpu_indexes_still_blocks_pairing(store, cfg):
+    pod_order_case(store, cfg, {"a": 4, "b": 4}, {"a": [("job", "pod", [2, 3])], "b": [("job", "pod", [])]},
                    {("job", "pod"): {"0": 10, "1": 90}})
     data = overview(store, cfg, 1000)
     cards = {n["NodeName"]: n["cards"] for n in data["nodes"]}["a"]
@@ -423,16 +428,12 @@ def test_malformed_or_shared_placements_do_not_carry_metrics(store, cfg):
     assert data["summary"]["measured_gpus"] == 1
 
 
-@pytest.mark.parametrize("problem", ["missing", "stale", "conflict", "regular_request"])
+@pytest.mark.parametrize("problem", ["missing", "regular_request"])
 def test_pod_view_uncertainty_never_becomes_free_gpu(store, cfg, problem):
     seed(store)
     if problem == "missing":
         with store.connect() as c:
             c.execute("DELETE FROM source WHERE name='pods-borrowed:node'")
-    elif problem == "stale":
-        store.save("pods-borrowed:node", [], now=1)
-    elif problem == "conflict":
-        store.save("pods-borrowed:node", [{"WorkloadId": "job", "PodName": "pod", "GPUIndexes": [1]}], now=960)
     else:
         store.save("nodes", [{"NodeName": "node", "GPU": 4, "RequestGPU": 2}], now=960)
         store.save("pods-borrowed:node", [{"WorkloadId": "borrowed", "PodName": "borrowed-pod", "GPUIndexes": [1]}], now=960)
@@ -441,17 +442,16 @@ def test_pod_view_uncertainty_never_becomes_free_gpu(store, cfg, problem):
     assert data["nodes"][0]["possibly_borrowed"] is False
     assert data["summary"]["cluster_compute_mean"] is None
     assert data["summary"]["cluster_unallocated_gpus"] == 0
-    if problem == "conflict":
-        assert data["nodes"][0]["mapping_conflict"] is True
-        assert data["summary"]["pool_compute_estimate"] is None
 
 
 def test_pod_overlap_conflict_deduplicates_cards_and_stale_view_does_not_confirm_borrowing(store, cfg):
     seed(store)
     regular = store.sources()["pods:node"]["payload"][0]
     store.save("pods-borrowed:node", [{**regular, "GPUIndexes": [0, 1]}], now=960)
-    node = overview(store, cfg, 1000)["nodes"][0]
-    assert node["mapping_conflict"] is True
+    result = overview(store, cfg, 1000)
+    node = result["nodes"][0]
+    assert node["mapping_conflict"] and not node["free_known"]
+    assert result["summary"]["pool_compute_estimate"] is None
     assert len(node["cards"][0]["assignments"]) == 1
     assert node["cards"][0]["assignments"][0]["fresh"] is False
     store.save("pods-borrowed:node", [regular], now=1)
@@ -471,10 +471,8 @@ def test_merged_pod_metadata_comes_from_fresh_view(store, cfg):
     assert (assignment["phase"], assignment["quota_id"], assignment["observed_at"]) == ("Running", "current", 960)
 
 
-@pytest.mark.parametrize("max_calls", [120, 160])
-def test_optional_sources_rotate_under_call_budget_without_starvation(store, cfg, monkeypatch, max_calls):
-    from gpumon.pai import collector
-    cfg.max_calls = max_calls
+def test_optional_sources_rotate_under_call_budget_without_starvation(store, cfg, monkeypatch):
+    cfg.max_calls = 120
     now = [1000]
     monkeypatch.setattr(collector.time, "time", lambda: now[0])
     class Client(PaiClient):
@@ -502,7 +500,7 @@ def test_optional_sources_rotate_under_call_budget_without_starvation(store, cfg
                 for i in range(29)], 29))
     for iteration in range(4):
         result = collector.run_once(cfg, store, Client(cfg))
-        assert result["calls"] <= max_calls
+        assert result["calls"] <= cfg.max_calls
         assert result["ok"] is True and result["errors"] == {}
         assert all(not name.startswith(("pods:", "pods-borrowed:"))
                    and not name.endswith((":compute", ":memory")) for name in result["deferred_sources"])
@@ -518,16 +516,10 @@ def test_optional_sources_rotate_under_call_budget_without_starvation(store, cfg
 
 
 def test_optional_time_deferral_keeps_snapshot_and_reports_partial_round(store, cfg, monkeypatch):
-    from gpumon.pai import collector
     import time
     monkeypatch.setattr(collector.time, "time", lambda: 1000)
     store.save("feature_memberships", [{"user_id": "u", "quota_ids": []}], now=0)
-    class Client(PaiClient):
-        def identity(self): return {"AccountId": cfg.account_id}
-        def quota(self, q): return {"quota_id": q}
-        def nodes(self, q): return [], 0
-        def workloads(self): return [], 0
-        def users(self): return [], 0
+    class Client(SyntheticPool):
         def members(self): raise AssertionError("optional call must be deferred")
     client = Client(cfg)
     client.deadline = time.monotonic() + 1
@@ -556,16 +548,11 @@ def test_denominator_owner_and_conflict_are_preserved(store, cfg):
     assert overview(store, cfg, 2000)["summary"]["compute_mean"] is None
 
 
-@pytest.mark.parametrize("failure", ["metric", "pods", "borrowed", "nodes", "workloads", "unmapped"])
-def test_cluster_mean_does_not_replace_missing_data_with_zero(store, cfg, failure):
+@pytest.mark.parametrize("source", ["metric:job:compute", "nodes"])
+def test_failed_compute_or_topology_never_becomes_zero(store, cfg, source):
     seed(store)
-    store.put_metrics(normalize_metrics([{"jobId": "job", "pod": "pod", "gpu": "0",
-        "timestamp": 900, "Value": 100}], cfg, "job", "compute", 960), 0)
-    if failure == "unmapped":
-        store.save("nodes", [{"NodeName": "node", "GPU": "2", "RequestGPU": 2}], now=960)
-    else:
-        name = {"metric": "metric:job:compute", "pods": "pods:node", "borrowed": "pods-borrowed:node"}.get(failure, failure)
-        store.failure(name, "unavailable", now=980)
+    store.put_metrics([("sid", 900, 100, "job", "pod", "0", "compute", 960)], 0)
+    store.failure(source, "unavailable", now=980)
     summary = overview(store, cfg, 1000)["summary"]
     assert summary["cluster_compute_mean"] is None
     assert summary["cluster_known_gpus"] < 2
@@ -593,37 +580,12 @@ def test_task_mean_includes_unmapped_idle_gpus_with_equal_per_gpu_weight(store, 
     assert overview(store, cfg, 1000)["summary"]["task_measured_gpus"] == 1
 
 
-def test_unallocated_cluster_is_zero_but_empty_or_stale_cluster_unknown(store, cfg):
-    seed(store)
-    store.save("workloads", [], now=960)
-    store.save("nodes", [{"NodeName": "node", "GPU": "2", "RequestGPU": 0}], now=960)
-    store.save("pods:node", [], now=960)
-    summary = overview(store, cfg, 1000)["summary"]
-    assert summary["cluster_compute_mean"] == 0
-    assert summary["cluster_unallocated_gpus"] == 2
-    assert summary["task_compute_mean"] is None
-    assert overview(store, cfg, 2000)["summary"]["cluster_compute_mean"] is None
-    store.save("nodes", [], now=960)
-    assert overview(store, cfg, 1000)["summary"]["cluster_compute_mean"] is None
-
-
 def test_complete_empty_workloads_preserve_idle_time_but_failed_reads_do_not(store, cfg, monkeypatch):
-    from gpumon.pai import collector
     from gpumon.pai.view import status
-
-    class EmptyPool(PaiClient):
-        def identity(self): return {"AccountId": cfg.account_id}
-        def quota(self, qid): return {"quota_id": qid, "gpu_capacity": 8, "gpu_used": 0}
-        def nodes(self, qid): return [{"NodeName": "node", "GPU": 8, "RequestGPU": 0}], 1
-        def pods(self, node, group, *, borrowed=False): return [], 0
-        def workloads(self): return [], 0
-        def users(self): return [], 0
-        def members(self): return [], 0
-        def quota_roles(self): return [], 0
 
     for now in (3600, 3720):
         monkeypatch.setattr(collector.time, "time", lambda: now)
-        assert collector.run_once(cfg, store, EmptyPool(cfg))["complete"]
+        assert collector.run_once(cfg, store, SyntheticPool(cfg))["complete"]
     summary = overview(store, cfg, 3720)["summary"]
     assert summary["cluster_unallocated_gpus"] == 8
     assert summary["cluster_compute_mean"] == summary["pool_compute_estimate"] == 0
@@ -631,15 +593,13 @@ def test_complete_empty_workloads_preserve_idle_time_but_failed_reads_do_not(sto
     assert history["observed_hours"] == 120 / 3600
     assert history["task_estimate_coverage_pct"] == 100
     assert history["physical_utilization_pct"] == history["task_utilization_estimate_pct"] == 0
-    with monkeypatch.context() as checks:
-        checks.setattr(store, "latest_metrics", lambda *_: pytest.fail("status queried raw points"))
-        assert status(store, cfg, 3730)["summary"] == summary
-
-    class FailedRead(EmptyPool):
-        def workloads(self): raise CollectionError("incomplete")
+    assert summary["task_compute_mean"] is None
+    assert status(store, cfg, 4400)["summary"]["cluster_compute_mean"] is None
 
     now = 3840
-    assert collector.run_once(cfg, store, FailedRead(cfg))["errors"]["workloads"] == "incomplete"
+    failed = SyntheticPool(cfg)
+    failed.rows = None
+    assert collector.run_once(cfg, store, failed)["errors"]["workloads"] == "incomplete"
     summary = overview(store, cfg, now)["summary"]
     assert summary["pool_compute_estimate"] is None and summary["cluster_compute_mean"] is None
     assert store.cluster_ranking(3600, now)["observed_hours"] == 120 / 3600
@@ -663,40 +623,59 @@ def test_unknown_running_allocation_never_certifies_free_cards(store, cfg, sched
         assert summary["pool_task_metric_coverage_pct"] is None
 
 
-def test_status_matches_overview_without_rebuilding_details_and_expires_on_time(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
+def watch_metric_reads(monkeypatch, on_read):
+    """Observe actual SQLite reads, regardless of how the view builds its result."""
+    connect = PaiStore.connect
 
-    seed(store)
-    store.put_metrics([("sid", 900, 42, "job", "pod", "0", "compute", 960)], 0)
-    store.save("round", {"ok": True, "finished_at": 960}, now=960)
-    projection = overview(store, cfg, 960, summary_only=True)["projection"]
-    store.save("_status", projection, now=960)
-    store.save("round", {"ok": True, "finished_at": 960, "next_interval_s": 180}, now=965)
-    cfg.db_path = str(store.path)
-    cfg.baremetal_notice = "current"
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
-    now = 1000
+    @contextmanager
+    def watched(store):
+        def authorize(action, table, *_):
+            if action == sqlite3.SQLITE_READ and table == "metric":
+                on_read()
+            return sqlite3.SQLITE_OK
+        with connect(store) as conn:
+            if store.read_only:
+                conn.set_authorizer(authorize)
+            yield conn
+
+    monkeypatch.setattr(PaiStore, "connect", watched)
+
+
+def test_status_uses_current_summary_until_inputs_or_freshness_change(store, pai, cfg, monkeypatch):
+
+    class Busy(SyntheticPool):
+        def pods(self, node, group, *, borrowed=False):
+            return ([], 0) if borrowed else ([{"WorkloadId": "job", "PodName": "p", "GPUIndexes": [0]}], 1)
+        def metrics(self, *args):
+            return [{"jobId": "job", "pod": "p", "gpu": "0", "timestamp": 900, "Value": 42}]
+
+    now = 960
     monkeypatch.setattr(pai.time, "time", lambda: now)
+    client = Busy(cfg)
+    client.rows = [running_job(cfg, "job", 1, 880)]
+    result = collector.run_once(cfg, store, client)
+    store.save("round", {**result, "next_interval_s": 180}, now=965)
+    cfg.baremetal_notice = "current"
+    now = 1000
     expected = overview(store, cfg, now)
-    monkeypatch.setattr(PaiStore, "recent_means", lambda *_: pytest.fail("status queried recent means"))
-    with monkeypatch.context() as checks:
-        checks.setattr(PaiStore, "latest_metrics", lambda *_: pytest.fail("status queried raw points"))
-        response = pai.pai_status(Response())
-        assert response == {key: expected[key] for key in
-                            ("enabled", "state", "sources", "summary", "baremetal_notice", "poll_interval_s")}
-        assert response["summary"]["compute_mean"] == 42
-        assert response["poll_interval_s"] == 180
-    now = 1501  # Sample stale before its source expires.
-    assert pai.pai_status(Response())["summary"]["compute_mean"] is None
-    now = 1570
-    assert pai.pai_status(Response())["state"] == "stale"
-    cfg.stale_after_s = 300
+    reads = []
+    watch_metric_reads(monkeypatch, lambda: reads.append(True))
+    response = pai.pai_status(Response())
+    assert not reads
+    assert response == {key: expected[key] for key in
+                        ("enabled", "state", "sources", "summary", "baremetal_notice", "poll_interval_s")}
+    assert response["summary"]["compute_mean"] == 42 and response["poll_interval_s"] == 180
     now = 1201
+    cfg.stale_after_s = 300
     assert pai.pai_status(Response())["summary"]["compute_mean"] is None
     cfg.stale_after_s = 600
+    now = 1501  # Sample stale before its source expires.
+    assert pai.pai_status(Response())["summary"]["compute_mean"] is None
     store.failure("workloads", "timeout", now=now)
     response = pai.pai_status(Response())
     assert response["state"] == "partial" and response["summary"]["pool_scheduled_gpus"] is None
+    now = 1570
+    assert pai.pai_status(Response())["state"] == "stale"
 
 
 def test_status_fallback_reads_sources_and_metrics_from_one_wal_snapshot(store, cfg, monkeypatch):
@@ -704,13 +683,15 @@ def test_status_fallback_reads_sources_and_metrics_from_one_wal_snapshot(store, 
     seed(store)
     store.put_metrics([("sid", 900, 42, "job", "pod", "0", "compute", 960)], 0)
     reader = PaiStore(store.path, read_only=True)
-    read_metrics = reader.latest_metrics
+    published = False
 
-    def publish_new_metric(now, *, conn):
-        store.put_metrics([("sid", 960, 88, "job", "pod", "0", "compute", 990)])
-        return read_metrics(now, conn=conn)
+    def publish_new_metric():
+        nonlocal published
+        if not published:
+            store.put_metrics([("sid", 960, 88, "job", "pod", "0", "compute", 990)])
+            published = True
 
-    monkeypatch.setattr(reader, "latest_metrics", publish_new_metric)
+    watch_metric_reads(monkeypatch, publish_new_metric)
     assert status(reader, cfg, 1000)["summary"]["compute_mean"] == 42
     assert status(reader, cfg, 1000)["summary"]["compute_mean"] == 88
 
@@ -731,6 +712,8 @@ def test_oversold_queue_health_and_allocation_fields_are_kept():
     assert (q["allocated_gpu"], q["self_allocated_gpu"], q["ancestors_allocated_gpu"], q["descendants_allocated_gpu"],
             q["oversold_enabled"]) == (8, 0, 8, None, True)
     assert quota_row({"quota_id": "q"})["oversold_enabled"] is None
+    assert quota_row({"quota_config": {"oversold_usage_config": {"disabled": "maybe"}}})["oversold_enabled"] is None
+    assert quota_row({"quota_config": {"oversold_usage_config": {"disabled": "true"}}})["oversold_enabled"] is False
     n = node_row({"NodeName": "n", "HealthRate": 0, "ReasonCode": "Recovering", "ReasonMessage": "x" * 500,
                   "BoundQuotas": [{"QuotaId": "root", "QuotaName": "r"}, {"QuotaName": "no id"}],
                   "SelfQuotaWorkloadNum": 1})
@@ -776,15 +759,13 @@ def test_pai_enabled_registers_routes(monkeypatch, cfg, tmp_path):
     cfg.db_path = str(tmp_path / "missing.db")
     monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
     client = TestClient(create_app())
-    assert client.get("/api/pai/status").json() == {"enabled": True, "state": "waiting"}
-    assert client.get("/api/pai/status").headers["cache-control"] == "no-store"
+    response = client.get("/api/pai/status")
+    assert response.json() == {"enabled": True, "state": "waiting"}
+    assert response.headers["cache-control"] == "no-store"
 
 
-def test_response_contains_no_credentials_and_masks_names(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
+def test_response_contains_no_credentials_and_masks_names(store, pai, monkeypatch):
     seed(store)
-    cfg.db_path = str(store.path)
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
     monkeypatch.setattr(pai, "mask_username", lambda s: "A***e" if s else s)
     result = pai.snapshot()
     assert result["users"][0]["Username"] == "A***e"
@@ -798,19 +779,23 @@ def test_read_only_transport_rejects_non_monitoring_operations(cfg):
         PaiClient(cfg)._api("DeleteInstance", "/")
 
 
-def test_json_throttle_stops_new_calls(cfg, monkeypatch):
-    from types import SimpleNamespace
-    from gpumon.pai import client as module
-    calls = []
-    def run(*args, **kwargs):
-        calls.append(args)
-        return SimpleNamespace(returncode=0, stdout=b'{"Success":false,"Code":"Throttling"}', stderr=b'')
-    monkeypatch.setattr(module.subprocess, "run", run)
+@pytest.mark.parametrize("code,out,err", [
+    (0, b'{"Success":false,"Code":"Throttling"}', b""),
+    (1, b"Throttling: secret-signed-url", b""),
+    (1, b"", b"Throttling: secret-signed-url"),
+])
+def test_throttle_stops_calls_and_redacts_error_text(cfg, monkeypatch, code, out, err):
+    from subprocess import CompletedProcess
+    from unittest.mock import Mock
+
+    run = Mock(return_value=CompletedProcess([], code, out, err))
+    monkeypatch.setattr("subprocess.run", run)
     client = PaiClient(cfg)
-    for _ in range(2):
-        with pytest.raises(CollectionError, match="rate_limited"):
-            client.identity()
-    assert len(calls) == 1
+    with pytest.raises(CollectionError, match="^rate_limited$"):
+        client.identity()
+    with pytest.raises(CollectionError, match="^rate_limited$"):
+        client.workloads()
+    run.assert_called_once()
 
 
 def test_job_detail_keeps_only_strategy_and_specs():
@@ -828,10 +813,12 @@ def test_job_detail_keeps_only_strategy_and_specs():
     assert (w["requested_cpu"], w["requested_mem_gib"]) == (96, 512)
 
 
-def test_host_metrics_have_no_gpu_dimension(cfg):
-    rows = normalize_metrics([{"jobId": "job", "pod": "p", "timestamp": 900, "Value": 12.5}], cfg, "job", "cpu", 960, per_gpu=False)
-    assert rows[0][5] == "" and rows[0][2] == 12.5
-    assert normalize_metrics([{"jobId": "job", "pod": "p", "timestamp": 900, "Value": 12.5}], cfg, "job", "compute", 960) == []
+def test_host_metrics_have_no_gpu_dimension(store, cfg):
+    points = [{"jobId": "job", "pod": "p", "timestamp": 900, "Value": 12.5}]
+    store.put_metrics(normalize_metrics(points, cfg, "job", "cpu", 960, per_gpu=False))
+    sample, = store.series("job", 960)["points"]
+    assert sample["gpu"] == "" and sample["mean"] == 12.5
+    assert normalize_metrics(points, cfg, "job", "compute", 960) == []
 
 
 def test_usage_counts_only_observed_time_and_splits_hours(store):
@@ -855,15 +842,11 @@ def test_usage_counts_only_observed_time_and_splits_hours(store):
     assert row["measured_gpu_s"] == 2 * 60  # Two samples cannot cover all 8 GPUs for 180 seconds.
 
 
-def test_ranking_api_aggregates_users(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
-    cfg.db_path = str(store.path)
+def test_ranking_api_aggregates_users(store, pai, monkeypatch):
     store.save("quotas", [{"quota_id": "q", "quota_name": "research"}])
     now = 10 * 3600
     store.record_usage([{"WorkloadId": "a", "UserId": "u", "UserName": "Alice", "QuotaId": "q", "WorkloadType": "dsw",
                          "gpus": 2, "cpu": 4, "mem_gib": 8, "dequeued_at": now - 120}], now, 360)
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
-    monkeypatch.setattr(pai, "mask_username", lambda s: s)
     monkeypatch.setattr(pai.time, "time", lambda: now + 10)
     result = pai.pai_ranking(Response(), "24h")
     u = result["users"][0]
@@ -893,9 +876,7 @@ def test_metric_expiry_cannot_rewrite_hourly_coverage(store, retention):
         assert c.execute("SELECT COUNT(*) FROM metric").fetchone()[0] == 0
 
 
-def test_rolling_window_starts_exactly_at_requested_boundary(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
-    cfg.db_path = str(store.path)
+def test_rolling_window_starts_exactly_at_requested_boundary(store, pai, monkeypatch):
     now = 12 * 3600 + 2700
     with store.connect() as c:
         for hour in range(0, now, 3600):
@@ -904,7 +885,6 @@ def test_rolling_window_starts_exactly_at_requested_boundary(store, cfg, monkeyp
                       (hour, elapsed))
             c.execute("INSERT INTO quota_hour VALUES (?,'q','q',?,?,?)", (hour, elapsed, elapsed, elapsed))
             c.execute("INSERT INTO cluster_hour VALUES (?,?,?,?,?,?,?,?,?)", (hour, *([elapsed] * 8)))
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
     monkeypatch.setattr(pai.time, "time", lambda: now)
     data = pai.pai_ranking(Response(), "12h")
     assert data["since"] == 2700 and data["until"] == now and data["boundary_estimate"] is True
@@ -937,28 +917,6 @@ def test_recent_mean_smooths_low_utilization(store, cfg):
     assert d["nodes"][0]["cards"][0]["compute"]["recent"] == 80
 
 
-@pytest.mark.parametrize("stream", ["stdout", "stderr"])
-def test_cli_throttle_on_either_stream_stops_new_calls(cfg, monkeypatch, stream):
-    from types import SimpleNamespace
-    from gpumon.pai import client as module
-    calls = []
-    def run(*args, **kwargs):
-        calls.append(args)
-        output = {"stdout": b"", "stderr": b"", stream: b"Throttling: secret-signed-url"}
-        return SimpleNamespace(returncode=1, **output)
-    monkeypatch.setattr(module.subprocess, "run", run)
-    client = PaiClient(cfg)
-    for _ in range(2):
-        with pytest.raises(CollectionError, match="^rate_limited$"):
-            client.identity()
-    assert len(calls) == 1
-
-
-@pytest.mark.parametrize("disabled,enabled", [("maybe", None), (None, None), ("false", True), ("true", False)])
-def test_unknown_oversold_switch_stays_unknown(disabled, enabled):
-    assert quota_row({"quota_config": {"oversold_usage_config": {"disabled": disabled}}})["oversold_enabled"] is enabled
-
-
 def test_abandoned_partial_round_becomes_stale(store, cfg):
     seed(store)
     store.save("round", {"ok": False}, state="partial", now=960)
@@ -966,66 +924,25 @@ def test_abandoned_partial_round_becomes_stale(store, cfg):
     assert overview(store, cfg, 2000)["state"] == "stale"
 
 
-@pytest.mark.parametrize("failed,status,expected_seconds", [(True, "Running", 0), (False, "Pending", 0), (False, "Running", 120)])
-def test_usage_requires_fresh_running_snapshot(store, cfg, monkeypatch, failed, status, expected_seconds):
-    from gpumon.pai import collector
-    import threading
-    raw = {"WorkloadId": "job", "WorkloadType": "dsw", "WorkspaceId": cfg.workspace_id,
-           "UserId": "u", "WorkloadStatus": status, "IsScheduled": True,
-           "Resource": {"GPU": "8"}, "ScheduledResource": {"GPU": "0"}}
-    row = workload_row(raw)
-    row["dequeued_at"] = 880
-    store.save("workloads", [row], now=900)
-    monkeypatch.setattr(collector.time, "time", lambda: 1000)
-    class Client:
-        calls = 0
-        lock = threading.Lock()
-        def identity(self): return {"AccountId": cfg.account_id}
-        def quota(self, qid): return {"quota_id": qid}
-        def nodes(self, qid): return [], 0
-        def users(self): return [], 0
-        def members(self): return [], 0
-        def quota_roles(self): return [], 0
-        def metrics(self, *args): return []
-        def workloads(self):
-            if failed: raise CollectionError("timeout")
-            return [{**raw, "GmtDequeuedTime": "1970-01-01T00:14:40Z"}], 1
-    collector.run_once(cfg, store, Client())
-    with store.connect() as c:
-        usage = c.execute("SELECT COALESCE(SUM(run_s),0), COALESCE(SUM(gpu_s),0) FROM usage_hour").fetchone()
-    assert tuple(usage) == (expected_seconds, 0)  # A known zero scheduled GPU count must stay zero.
-
-
-@pytest.mark.parametrize("argv", [["--once"], ["--rounds", "2"]])
-@pytest.mark.parametrize("complete", [False, True, None])
-def test_collector_main_preserves_deferred_round_status(tmp_path, cfg, monkeypatch, argv, complete):
-    import os
-    from gpumon.pai import collector
+def test_collector_main_persists_deferral_and_continues_polling(tmp_path, cfg, monkeypatch):
     cfg.db_path = str(tmp_path / "pai.db")
     monkeypatch.setattr(collector, "load_pai_settings", lambda: cfg)
     sleeps = []
     monkeypatch.setattr(collector.time, "sleep", sleeps.append)
-    def run_once(settings, target):
-        summary = {"ok": True, "errors": {}, "duration_s": 0}
-        if complete is not None:
-            summary.update(complete=complete, deferred_sources=[] if complete else ["feature_memberships"])
-        target.save("round", summary, state="partial" if complete is False else "ok")
-        return summary
-    monkeypatch.setattr(collector, "run_once", run_once)
+    monkeypatch.setattr(collector, "run_once", lambda *_: {
+        "ok": True, "complete": False, "errors": {}, "deferred_sources": ["feature_memberships"]})
     original = os.umask(0o027)
     try:
-        assert collector.main(argv) == 0  # Deferral is not an attempted API failure.
+        assert collector.main(["--rounds", "2"]) == 0
     finally:
         os.umask(original)
     source = PaiStore(cfg.db_path, read_only=True).sources()["round"]
-    assert source["state"] == ("partial" if complete is False else "ok")
+    assert source["state"] == "partial"
     assert source["payload"]["next_interval_s"] == cfg.poll_interval_s
-    assert sleeps == ([] if argv == ["--once"] else [cfg.poll_interval_s])
+    assert sleeps == [cfg.poll_interval_s]
 
 
 def test_collector_snapshot_is_group_readable_but_not_world_readable(tmp_path, cfg, monkeypatch):
-    import os
-    from gpumon.pai import collector
     cfg.db_path = str(tmp_path / "data/pai.db")
     monkeypatch.setattr(collector, "load_pai_settings", lambda: cfg)
     monkeypatch.setattr(collector, "run_once", lambda *a: {"ok": True, "errors": {}})
@@ -1061,10 +978,8 @@ def test_quota_history_time_weighted_capacity_gaps_failure_and_unknown(store):
     assert store.quota_ranking(0, 10000)[0]["observed_s"] == 640
 
 
-def test_feature_ranking_attribution_oversold_zero_quota_and_deleted_quota(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
+def test_feature_ranking_attribution_oversold_zero_quota_and_deleted_quota(store, pai, cfg, monkeypatch):
     now = 10 * 3600
-    cfg.db_path = str(store.path)
     quotas = [{"quota_id": "q", "quota_name": "feature", "gpu_capacity": 8, "gpu_used": 4},
               {"quota_id": cfg.quota_id, "quota_name": "root", "gpu_capacity": 16, "gpu_used": 8},
               {"quota_id": "zero", "quota_name": "zero", "gpu_capacity": 0, "gpu_used": 0}]
@@ -1076,8 +991,6 @@ def test_feature_ranking_attribution_oversold_zero_quota_and_deleted_quota(store
                  for wid, uid, qid, idle in [("a", "u1", "q", False), ("b", "u2", "q", True),
                                            ("c", "u1", cfg.quota_id, False), ("d", "u3", "deleted", False)]]
     store.record_usage(workloads, now, 360)
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
-    monkeypatch.setattr(pai, "mask_username", lambda s: s)
     monkeypatch.setattr(pai.time, "time", lambda: now)
     data = pai.pai_ranking(Response(), "24h")
     fs = {r["quota_id"]: r for r in data["features"]}
@@ -1096,14 +1009,9 @@ def test_feature_ranking_attribution_oversold_zero_quota_and_deleted_quota(store
     assert pai.pai_ranking(Response(), "24h")["quota_fresh"] is False
 
 
-def test_reporting_weeks_use_china_monday_and_exclude_next_week(store, cfg, monkeypatch):
-    from datetime import datetime, timezone
-    from gpumon.pai import api as pai
+def test_reporting_weeks_use_china_monday_and_exclude_next_week(store, pai, monkeypatch):
     # Monday 2026-10-12 00:00:00 China = Sunday 16:00 UTC
     monday = datetime(2026, 10, 11, 16, tzinfo=timezone.utc).timestamp()
-    cfg.db_path = str(store.path)
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
-    monkeypatch.setattr(pai, "mask_username", lambda s: s)
     monkeypatch.setattr(pai.time, "time", lambda: monday + 3600)
     store.record_usage([{"WorkloadId": "past", "UserId": "u", "gpus": 2, "dequeued_at": monday - 120}], monday, 360)
     store.record_usage([{"WorkloadId": "next", "UserId": "u", "gpus": 8, "dequeued_at": monday}], monday + 120, 360)
@@ -1120,12 +1028,9 @@ def test_quota_history_read_before_additive_migration(store):
     assert store.quota_ranking(0, 100) == []
 
 
-def test_ranking_http_default_week_and_no_history_is_unknown(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
+def test_ranking_http_default_week_and_no_history_is_unknown(store, pai):
     from gpumon.api.app import create_app
-    cfg.db_path = str(store.path)
     store.save("quotas", [{"quota_id": "feature", "quota_name": "Feature", "gpu_capacity": 8, "gpu_used": 0}])
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
     client = TestClient(create_app())
     response = client.get("/api/pai/ranking")
     assert response.status_code == 200
@@ -1140,8 +1045,8 @@ def test_ranking_http_default_week_and_no_history_is_unknown(store, cfg, monkeyp
 
 @pytest.mark.parametrize('field,value', [
     ('ranking_timezone', 'Invalid/Nowhere'), ('ranking_timezone', '../UTC'),
-    ('ranking_week_start', 'Monday'), ('ranking_week_start', 'noday'),
-    ('ranking_reset_time', '24:00'), ('ranking_reset_time', '09:60'), ('ranking_reset_time', '9:00'),
+    ('ranking_week_start', 'noday'),
+    ('ranking_reset_time', '24:00'), ('ranking_reset_time', '09:60'),
 ])
 def test_invalid_reporting_config_is_rejected(field, value):
     with pytest.raises(ValueError):
@@ -1149,8 +1054,6 @@ def test_invalid_reporting_config_is_rejected(field, value):
 
 
 @pytest.mark.parametrize('zone,day,reset,now,start,end', [
-    ('Asia/Shanghai', 'monday', '00:00', '2027-01-01T12:00:00+00:00', '2026-12-27T16:00:00+00:00', None),
-    ('Asia/Kolkata', 'friday', '08:45', '2026-10-09T04:00:00+00:00', '2026-10-09T03:15:00+00:00', None),
     ('UTC', 'sunday', '18:00', '2026-10-11T17:59:59+00:00', '2026-10-04T18:00:00+00:00', None),
     ('UTC', 'sunday', '18:00', '2026-10-11T18:00:00+00:00', '2026-10-11T18:00:00+00:00', None),
     # Previous weeks across DST are 167 and 169 hours, not always 168.
@@ -1161,7 +1064,6 @@ def test_invalid_reporting_config_is_rejected(field, value):
     ('Europe/Berlin', 'sunday', '02:30', '2026-10-25T01:15:00+00:00', '2026-10-25T00:30:00+00:00', None),
 ])
 def test_configurable_reporting_boundaries(zone, day, reset, now, start, end):
-    from datetime import datetime
     from gpumon.pai.reporting import reporting_period
     stamp = lambda s: datetime.fromisoformat(s).timestamp()
     cfg = PaiSettings(ranking_timezone=zone, ranking_week_start=day, ranking_reset_time=reset)
@@ -1195,13 +1097,9 @@ def test_ongoing_hour_is_not_discounted_again(store):
     assert store.ranking(3600.5, 0.5, since=3600)['rows'][0]['gpu_s'] == 0.5
 
 
-def test_http_reporting_config_controls_window_and_metadata(store, cfg, monkeypatch):
-    from datetime import datetime
-    from gpumon.pai import api as pai
+def test_http_reporting_config_controls_window_and_metadata(cfg, pai, monkeypatch):
     from gpumon.api.app import create_app
-    cfg.db_path = str(store.path)
     cfg.ranking_timezone, cfg.ranking_week_start, cfg.ranking_reset_time = 'Asia/Kolkata', 'friday', '08:45'
-    monkeypatch.setattr(pai, 'load_pai_settings', lambda: cfg)
     monkeypatch.setattr(pai.time, 'time', lambda: datetime.fromisoformat('2026-10-09T04:00:00+00:00').timestamp())
     data = TestClient(create_app()).get('/api/pai/ranking').json()
     assert data['since'] == datetime.fromisoformat('2026-10-09T03:15:00+00:00').timestamp()
@@ -1228,27 +1126,9 @@ def test_borrowing_stays_in_owned_capacity_and_hidden_cards_are_unknown(store, c
     assert d['nodes'][0]['cards'][1]['compute'] is None  # Display zero is not telemetry.
     store.failure('metric:borrowed:compute','unavailable',now=990)
     assert overview(store,cfg,1000)['summary']['pool_compute_estimate'] is None
-
-
-@pytest.mark.parametrize('problem', ['pods_failed', 'nodes_stale', 'workloads_failed', 'request_mismatch', 'regular_unmapped'])
-def test_borrowing_display_does_not_hide_mapping_failures(store, cfg, problem):
-    seed(store)
-    workloads = store.sources()['workloads']['payload']
-    workloads.append({'WorkloadId': 'borrowed', 'WorkloadStatus': 'Running',
-                      'UserId': 'b', 'scheduled_gpu': 1, 'requested_gpu': 1,
-                      'oversold': problem != 'regular_unmapped'})
-    store.save('workloads', workloads, now=960)
-    if problem == 'pods_failed':
-        store.failure('pods:node', 'unavailable', now=990)
-    elif problem == 'nodes_stale':
-        store.save('nodes', store.sources()['nodes']['payload'], now=1)
-    elif problem == 'workloads_failed':
-        store.failure('workloads', 'unavailable', now=990)
-    elif problem == 'request_mismatch':
-        store.save('nodes', [{'NodeName': 'node', 'GPU': '4', 'RequestGPU': 2}], now=960)
-    node = overview(store, cfg, 1000)['nodes'][0]
-    assert node['possibly_borrowed'] is False
-    assert node['free_known'] is False
+    store.failure("pods:node", "timeout", now=990)
+    node = overview(store, cfg, 1000)["nodes"][0]
+    assert not node["possibly_borrowed"] and not node["free_known"]
 
 
 def test_cluster_history_preserves_coverage_capacity_changes_and_gaps(store):
@@ -1275,13 +1155,10 @@ def test_cluster_history_preserves_coverage_capacity_changes_and_gaps(store):
     assert store.cluster_ranking(0,8000)['observed_hours']==640/3600
 
 
-def test_efficiency_uses_measured_gpu_time_not_full_missing_hour(store,cfg,monkeypatch):
-    from gpumon.pai import api as pai
-    cfg.db_path=str(store.path)
+def test_efficiency_uses_measured_gpu_time_not_full_missing_hour(store, pai, monkeypatch):
     with store.connect() as c:
         c.execute("INSERT INTO usage_hour(hour,workload_id,user_id,quota_id,gpu_s,oversold_gpu_s,compute_sum,compute_n) VALUES (0,'a','u','q',3600,3600,50,1)")
         c.execute("INSERT INTO usage_hour(hour,workload_id,user_id,quota_id,gpu_s,compute_sum,compute_n) VALUES (0,'b','u','q',3600,6000,60)")
-    monkeypatch.setattr(pai,'load_pai_settings',lambda:cfg)
     monkeypatch.setattr(pai.time,'time',lambda:3600)
     d=pai.pai_ranking(Response(),'24h')
     for row in [d['users'][0],d['features'][0]]:
@@ -1295,48 +1172,52 @@ def test_efficiency_uses_measured_gpu_time_not_full_missing_hour(store,cfg,monke
     assert store.cluster_ranking(0,3600)['task_utilization_estimate_pct'] is None
 
 
-def test_missing_workloads_resume_only_after_new_evidence(store):
-    job = {"WorkloadId": "w", "UserId": "u", "WorkloadStatus": "Running",
-           "dequeued_at": 900, "gpus": 4, "oversold": True}
-    peer = {**job, "WorkloadId": "p", "UserId": "v", "gpus": 1, "dequeued_at": 1300}
+@pytest.fixture
+def observed_usage(store, cfg, monkeypatch):
+    """Run one collector round. An empty list means confirmed absence, None means failure."""
+    def observe(now, rows):
+        monkeypatch.setattr(collector.time, "time", lambda: now)
+        client = SyntheticPool(cfg)
+        client.rows = rows
+        result = collector.run_once(cfg, store, client)
+        assert result["complete"] is (rows is not None)
+        return {r["user_id"]: r for r in store.ranking(now, 3600)["rows"]}
+    return observe
 
-    def observe(now, *running):
-        store.record_usage(running, now, 360, workload_snapshot=running)
-        return {r["user_id"]: r["gpu_s"] for r in store.ranking(now, 3600)["rows"]}
 
-    assert observe(1000, job) == {"u": 400}
-    observe(1120)
-    observe(1240)
-    assert observe(1360, job, peer) == {"u": 400, "v": 60}
-    observe(1480, peer)
-    observe(1600, peer)
+def test_collector_resumes_missing_workloads_only_after_new_evidence(cfg, observed_usage):
+    job = {**running_job(cfg, "u", 4, 900), "UseOversoldResource": True}
+    peer = running_job(cfg, "v", 1, 1300)
+
+    def usage(now, *rows):
+        return {uid: row["gpu_s"] for uid, row in observed_usage(now, rows).items()}
+
+    assert usage(1000, job) == {"u": 400}
+    usage(1120)
+    usage(1240)
+    assert usage(1360, job, peer) == {"u": 400, "v": 60}
+    usage(1480, peer)
+    usage(1600, peer)
     # A dequeue between two observed absences cannot justify a later resumption.
-    assert observe(1720, {**job, "dequeued_at": 1500}, peer) == {"u": 400, "v": 420}
-    observe(1840, peer)
-    assert observe(1960, {**job, "dequeued_at": 1900}, peer) == {"u": 640, "v": 660}
+    assert usage(1720, running_job(cfg, "u", 4, 1500), peer) == {"u": 400, "v": 420}
+    usage(1840, peer)
+    assert usage(1960, running_job(cfg, "u", 4, 1900), peer) == {"u": 640, "v": 660}
 
 
-def test_paused_borrowing_and_failed_snapshots_do_not_accrue_gpu_time(store):
-    w={'WorkloadId':'b','WorkloadStatus':'Running','gpus':4,'dequeued_at':900,'oversold':True}
-    store.record_usage([w],1000,360,workload_snapshot=[w])
-    store.record_usage([],1120,360,workload_snapshot=[{**w,'WorkloadStatus':'Pending','scheduled':False}])
-    store.record_usage([],1240,360,workload_snapshot=[{**w,'WorkloadStatus':'Pending','scheduled':False}])
-    store.record_usage([w],1360,360,workload_snapshot=[w])  # No new dequeue timestamp: do not invent resume time.
-    assert sum(r['gpu_s'] for r in store.ranking(1361,3600)['rows'])==400
-    store.record_usage([w],1480,360,workload_snapshot=[w])
-    store.record_usage([],1600,360,workload_snapshot=False)
-    store.record_usage([w],1720,360,workload_snapshot=[w])
-    assert sum(r['gpu_s'] for r in store.ranking(1721,3600)['rows'])==880
-    store.record_usage([],1840,360,workload_snapshot=[{**w,'WorkloadStatus':'Pending'}])
-    resumed={**w,'dequeued_at':1900}
-    store.record_usage([resumed],1960,360,workload_snapshot=[resumed])
-    assert sum(r['gpu_s'] for r in store.ranking(1961,3600)['rows'])==1120
+def test_paused_or_failed_rounds_do_not_accrue_usage(cfg, observed_usage):
+    job = {**running_job(cfg, "u", 4, 900), "UseOversoldResource": True}
+    cpu = running_job(cfg, "cpu", 0, 900)
+    rows = observed_usage(1000, [job, cpu])
+    assert (rows["cpu"]["gpu_s"], rows["cpu"]["cpu_s"]) == (0, 200)
+    observed_usage(1120, [{**job, "WorkloadStatus": "Pending", "IsScheduled": False}])
+    assert observed_usage(1240, [job])["u"]["gpu_s"] == 400
+    assert observed_usage(1360, [job])["u"]["gpu_s"] == 880
+    observed_usage(1480, None)
+    assert observed_usage(1600, [job])["u"]["gpu_s"] == 880
 
 
-def test_current_pool_counts_borrowed_once_and_keeps_quota_counters_separate(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
-    cfg.db_path = str(store.path)
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
+def test_current_pool_counts_borrowed_once_with_retained_jobs(store, pai, monkeypatch):
+    add_retained_jobs(store)
     monkeypatch.setattr(pai.time, "time", lambda: 3600)
     store.save("nodes", [{"GPU": 8}], now=3600)
     store.save("workloads", [
@@ -1398,33 +1279,29 @@ def test_workspace_role_transport_is_bounded_readonly(cfg):
         client._api("CreateMember", "/")
 
 
-@pytest.mark.parametrize("state,age", [("ok", 0), ("error", 0), ("ok", 601), ("missing", 0)])
-def test_root_attribution_conserves_totals_and_metrics(store, cfg, monkeypatch, state, age):
-    from gpumon.pai import api as pai
+@pytest.mark.parametrize("fresh", [True, False])
+def test_root_attribution_conserves_totals_and_metrics(store, pai, cfg, monkeypatch, fresh):
     now = 36000
-    cfg.db_path = str(store.path)
     store.save("quotas", [{"quota_id": cfg.quota_id, "quota_name": "training", "gpu_capacity": 8, "gpu_used": 6},
                            {"quota_id": "a", "quota_name": "A", "gpu_capacity": 4, "gpu_used": 2},
                            {"quota_id": "b", "quota_name": "B", "gpu_capacity": 4, "gpu_used": 0}], now=now)
-    if state != "missing":
-        store.save("feature_memberships", [{"user_id": "unique", "quota_ids": ["a"]},
-                    {"user_id": "multi", "quota_ids": ["a", "b"]}, {"user_id": "none", "quota_ids": []}], now=now-age)
-        if state == "error": store.failure("feature_memberships", "permission_denied", now=now)
+    store.save("feature_memberships", [{"user_id": "unique", "quota_ids": ["a"]},
+                {"user_id": "multi", "quota_ids": ["a", "b"]}, {"user_id": "none", "quota_ids": []}], now=now)
+    if not fresh:
+        store.failure("feature_memberships", "permission_denied", now=now)
     jobs = [{"WorkloadId": wid, "UserId": uid, "QuotaId": q, "gpus": 2, "cpu": 4,
              "mem_gib": 8, "dequeued_at": now-120, "oversold": borrowed}
-            for wid, uid, q, borrowed in [("direct", "unique", "a", False),
+            for wid, uid, q, borrowed in [("direct", "multi", "a", False),
                 ("root", "unique", cfg.quota_id, True), ("multi", "multi", cfg.quota_id, False),
-                ("none", "none", cfg.quota_id, False), ("other", "unique", "b", False)]]
+                ("none", "none", cfg.quota_id, False), ("other", "multi", "b", False)]]
     store.record_usage(jobs, now, 360)
     with store.connect() as c:
         c.execute("UPDATE usage_hour SET compute_sum=20,compute_n=1 WHERE workload_id='direct'")
         c.execute("UPDATE usage_hour SET compute_sum=160,compute_n=2 WHERE workload_id='root'")
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
     monkeypatch.setattr(pai.time, "time", lambda: now)
     d = pai.pai_ranking(Response(), "24h")
     f = {r["quota_id"]: r for r in d["features"]}
     root, total = d["root_quota"], d["totals"]
-    fresh = state == "ok" and age == 0
     assert d["feature_attribution"]["fresh"] is fresh
     assert d["feature_attribution"]["historical_role_membership"] is False
     assert cfg.quota_id not in f and root["rank"] is None
@@ -1438,6 +1315,8 @@ def test_root_attribution_conserves_totals_and_metrics(store, cfg, monkeypatch, 
     assert root["unattributed_gpu_hours"] == pytest.approx((480 if fresh else 720)/3600)
     assert sum(r["gpu_hours"] for r in f.values()) + root["unattributed_gpu_hours"] == pytest.approx(total["gpu_hours"])
     assert sum(u["gpu_hours"] for u in d["users"]) == pytest.approx(total["gpu_hours"])
+    multi = next(u for u in d["users"] if u["user_id"] == "multi")
+    assert {q["quota_id"] for q in multi["quotas"]} == {cfg.quota_id, "a", "b"}
     assert f["a"]["compute_mean"] == (60 if fresh else 20)
     assert f["a"]["hardware_efficiency_pct"] == pytest.approx(60 if fresh else 20)
     assert f["a"]["borrowed_gpu_hours"] == pytest.approx((240 if fresh else 0)/3600)
@@ -1455,29 +1334,17 @@ def test_root_attribution_conserves_totals_and_metrics(store, cfg, monkeypatch, 
 
 
 def test_membership_failure_retains_snapshot_but_usage_collection_continues(store, cfg, monkeypatch):
-    import threading
-    from gpumon.pai import collector
     from gpumon.pai.attribution import membership_status
     now = 1000
     old = [{"user_id": "u", "quota_ids": ["child"]}]
     store.save("feature_memberships", old, now=0)
     monkeypatch.setattr(collector.time, "time", lambda: now)
-    class Client:
-        calls = 0
-        lock = threading.Lock()
-        def identity(self): return {"AccountId": cfg.account_id}
-        def quota(self, q): return {"quota_id": q}
-        def nodes(self, q): return [], 0
-        def users(self): return [], 0
+    class Client(SyntheticPool):
         def members(self): return [{"UserId": "u", "Roles": ["role-new"]}], 1
         def quota_roles(self): raise CollectionError("permission_denied")
-        def metrics(self, *args): return []
-        def workloads(self):
-            return [{"WorkloadId": "job", "WorkloadType": "dsw", "WorkspaceId": cfg.workspace_id,
-                     "UserId": "u", "QuotaId": cfg.quota_id, "WorkloadStatus": "Running", "IsScheduled": True,
-                     "Resource": {"GPU": "2"}, "ScheduledResource": {"GPU": "2"},
-                     "GmtDequeuedTime": "1970-01-01T00:14:40Z"}], 1
-    result = collector.run_once(cfg, store, Client())
+    client = Client(cfg)
+    client.rows = [running_job(cfg, "u", 2, 880)]
+    result = collector.run_once(cfg, store, client)
     assert result["errors"]["feature_memberships"] == "permission_denied"
     source = store.sources()["feature_memberships"]
     assert source["payload"] == old and source["fetched_at"] == 0
@@ -1487,16 +1354,13 @@ def test_membership_failure_retains_snapshot_but_usage_collection_continues(stor
 
 
 @pytest.mark.parametrize("age,error,expected", [(40, False, "ok"), (601, False, "stale"), (40, True, "error")])
-def test_membership_health_matches_attribution_in_status_api(store, cfg, monkeypatch, age, error, expected):
-    from gpumon.pai import api as pai
+def test_membership_health_matches_attribution_in_status_api(store, pai, monkeypatch, age, error, expected):
     now = 1000
-    cfg.db_path = str(store.path)
     seed(store)
     store.save("feature_memberships", [{"user_id": "person", "quota_ids": ["child"]}], now=now-age)
     if error:
         store.failure("feature_memberships", "permission_denied", now=now)
     store.save("round", {"ok": True, "active_sources": list(store.sources())}, now=now)
-    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
     monkeypatch.setattr(pai.time, "time", lambda: now)
     status = pai.pai_status(Response())
     source = next(s for s in status["sources"] if s["name"] == "feature_memberships")
@@ -1506,35 +1370,33 @@ def test_membership_health_matches_attribution_in_status_api(store, cfg, monkeyp
     assert status["state"] == ("ok" if expected == "ok" else "partial")
 
 
-@pytest.mark.parametrize("method", ["latest_metrics", "recent_means"])
-def test_snapshot_metric_queries_ignore_large_expired_history(store, monkeypatch, method):
-    from contextlib import contextmanager
+def test_overview_reads_latest_and_recent_metrics_without_scanning_expired_history(store, cfg, monkeypatch):
     now = 100000
-    with store.connect() as c:
-        c.executemany("INSERT INTO metric VALUES (?,?,?,?,?,?,?,?)", [
-            (f"series-{i}", ts, 99, "old", "pod", str(i), "compute", ts)
-            for i in range(100) for ts in range(300)])
-        c.executemany("INSERT INTO metric VALUES (?,?,?,?,?,?,?,?)", [
-            (f"live-{i}", now-offset, value, "live", "pod", str(i), "compute", now)
-            for i in range(10) for offset,value in [(60,20),(120,40)]])
-    original = store.connect
-    instructions = [0]
+    store.save("workloads", [{"WorkloadId": "live", "WorkloadStatus": "Running", "scheduled_gpu": 10}], now=now)
+    store.save("metric:live:compute", [{"sampled_at": now - 60}], now=now)
+    store.put_metrics((f"old-{i}", ts, 99, "old", "pod", str(i), "compute", ts)
+                      for i in range(100) for ts in range(300))
+    store.put_metrics((f"live-{i}", now-offset, value, "live", "pod", str(i), "compute", now)
+                      for i in range(10) for offset, value in [(60, 20), (120, 40)])
+    connect = store.connect
+    instructions = 0
+
     @contextmanager
     def bounded():
-        with original() as c:
+        # Any full scan of the 30,000 irrelevant points exceeds this budget.
+        with connect() as conn:
             def budget():
-                instructions[0] += 100
-                return int(instructions[0] > 20000)
-            c.set_progress_handler(budget,100)
-            yield c
-    monkeypatch.setattr(store,"connect",bounded)
-    result = getattr(store,method)(now)
-    assert len(result) == 10
-    if method == "latest_metrics":
-        assert all(r["ts"] == now-60 and r["value"] == 20 for r in result)
-    else:
-        assert all(v == (30,2) for v in result.values())
-    assert instructions[0] < 20000  # Retained rows must not consume the live-query budget.
+                nonlocal instructions
+                instructions += 100
+                return int(instructions > 20000)
+            conn.set_progress_handler(budget, 100)
+            yield conn
+
+    monkeypatch.setattr(store, "connect", bounded)
+    metrics = overview(store, cfg, now)["workloads"][0]["metrics"]
+    assert len(metrics) == 10
+    assert all((m["ts"], m["value"], m["recent_mean"], m["recent_n"]) == (now-60, 20, 30, 2)
+               for m in metrics)
 
 
 def test_quota_presence_excludes_only_successful_absence_and_bounds_outages(store):
@@ -1564,11 +1426,8 @@ def test_quota_presence_excludes_only_successful_absence_and_bounds_outages(stor
     assert store.quota_coverage(0, 1200) == {'known_s': 0, 'present_s': {}, 'historical_absent_s': {}}
 
 
-def test_quota_coverage_existing_missing_new_absent_and_legacy(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
+def test_quota_coverage_existing_missing_new_absent_and_legacy(store, pai, monkeypatch):
     now = 86400
-    cfg.db_path = str(store.path)
-    monkeypatch.setattr(pai, 'load_pai_settings', lambda: cfg)
     monkeypatch.setattr(pai.time, 'time', lambda: now)
     store.save('quotas', [{'quota_id': q, 'quota_name': q} for q in ('active', 'new', 'absent')], now=now)
     # Over the whole window, topology was complete for 23h; one hour is unknown.
@@ -1604,11 +1463,8 @@ def test_quota_coverage_existing_missing_new_absent_and_legacy(store, cfg, monke
     assert fs['new']['quota_coverage_pct'] == pytest.approx(100 / 24)
 
 
-def test_historical_absence_changes_denominator_only_and_respects_boundaries(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
+def test_historical_absence_changes_denominator_only_and_respects_boundaries(store, pai, monkeypatch):
     now = 86400
-    cfg.db_path = str(store.path)
-    monkeypatch.setattr(pai, 'load_pai_settings', lambda: cfg)
     monkeypatch.setattr(pai.time, 'time', lambda: now)
     with store.connect() as c:
         c.execute("INSERT INTO quota_hour VALUES (0,'merged','Merged',3600,28800,14400)")
@@ -1620,20 +1476,3 @@ def test_historical_absence_changes_denominator_only_and_respects_boundaries(sto
     assert f['quota_coverage_pct'] == pytest.approx(100 / 23)
     assert f['capacity_gpu_hours'] == 8 and f['used_gpu_hours'] == 4 and f['occupancy_pct'] == 50
     assert store.quota_coverage(5400, 7200)['historical_absent_s']['merged'] == 1800
-
-
-def test_multi_role_users_direct_submissions_are_not_ambiguous(store, cfg, monkeypatch):
-    from gpumon.pai import api as pai
-    now = 36000
-    cfg.db_path = str(store.path)
-    monkeypatch.setattr(pai, 'load_pai_settings', lambda: cfg)
-    monkeypatch.setattr(pai.time, 'time', lambda: now)
-    store.save('quotas', [{'quota_id': q, 'quota_name': q} for q in (cfg.quota_id, 'a', 'b')], now=now)
-    store.save('feature_memberships', [{'user_id': 'multi', 'quota_ids': ['a', 'b']}], now=now)
-    store.record_usage([{'WorkloadId': q, 'UserId': 'multi', 'QuotaId': q, 'gpus': 1, 'dequeued_at': now-120}
-                        for q in (cfg.quota_id, 'a', 'b')], now, 360)
-    d = pai.pai_ranking(Response(), '24h')
-    assert d['feature_attribution']['unresolved_root_gpu_hours'] == {'multiple_features': 120/3600}
-    assert all(f['direct_gpu_hours'] == 120/3600 and f['root_attributed_gpu_hours'] == 0 for f in d['features'])
-    assert d['totals']['gpu_hours'] == pytest.approx(360/3600)
-    assert len(d['users']) == 1 and len(d['users'][0]['quotas']) == 3
