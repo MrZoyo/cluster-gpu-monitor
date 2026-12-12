@@ -280,11 +280,15 @@ window.GM = (function () {
 
   // 当前页面的状态灯归属：模块页面用该模块的；首页用由快照写入状态的模块里状态最差的一个（相同时取靠前的），
   // 没有这类模块则用基础模块。
-  const SEVERITY = { ok: 0, waiting: 1, partial: 2, stale: 2, error: 3, disabled: 3 };
+  const SEVERITY = { ok: 0, waiting: 1, partial: 2, stale: 2, error: 3, disabled: 3, unavailable: 3 };
   function healthOwner(route) {
     if (route.module) return route.module;
-    const severity = (m) => { const s = state.sourceHealth?.[m.health.source]?.state; return s ? SEVERITY[s] ?? 2 : 0; };
-    const sources = Modules.enabled().filter((m) => m.health.source);
+    const severity = (m) => {
+      const s = state.sourceHealth?.[m.health.source || m.health.homeSource]?.state;
+      return s ? SEVERITY[s] ?? 2 : 0;
+    };
+    // Keep the snapshot modules' normal priority. A failed home-only source must also be visible.
+    const sources = Modules.enabled().filter((m) => m.health.source || (m.health.homeSource && severity(m) > 0));
     return sources.reduce((worst, m) => (severity(m) > severity(worst) ? m : worst), sources[0]) || Modules.base();
   }
 
@@ -293,14 +297,18 @@ window.GM = (function () {
     const dot = document.getElementById("hdot");
     const txt = document.getElementById("htext");
     const generation = renderGeneration;
-    const { source, label: scope, title, poll } = healthOwner(parseRoute()).health;
+    const route = parseRoute(), owner = healthOwner(route);
+    const { title, poll } = owner.health;
+    const source = owner.health.source || (!route.module && owner.health.homeSource);
     if (source) {
+      const scope = owner.health.label || owner.label();
       const zh = I18n.getLocale() === "zh";
       const health = state.sourceHealth?.[source];
-      const tone = !health ? "" : health.state === "ok" ? "green" : ["error", "disabled"].includes(health.state) ? "red" : "yellow";
+      const tone = !health ? "" : health.state === "ok" ? "green" : SEVERITY[health.state] === 3 ? "red" : "yellow";
       const label = !health ? (zh ? "读取中…" : "Loading…")
         : { ok: zh ? "正常" : "healthy", partial: zh ? "部分缺失" : "partial", stale: zh ? "数据陈旧" : "stale",
-          error: zh ? "采集失败" : "failed", waiting: zh ? "等待采集" : "waiting", disabled: zh ? "未启用" : "disabled" }[health.state] || health.state;
+          error: zh ? "采集失败" : "failed", unavailable: zh ? "读取失败" : "unavailable",
+          waiting: zh ? "等待采集" : "waiting", disabled: zh ? "未启用" : "disabled" }[health.state] || health.state;
       dot.className = "dot " + tone;
       txt.replaceChildren(...[
         UI.el("span", { class: "health-count" }, [scope + " " + label]),

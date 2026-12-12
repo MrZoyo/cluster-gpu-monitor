@@ -49,6 +49,38 @@ window.Home = (() => {
     fitStats(grid);
   }
 
+  function markFailed(node) {
+    const previous = node.hasAttribute("data-home-ready");
+    const message = previous
+      ? t("读取失败，保留上次数据", "Refresh failed. Showing previous data.")
+      : t("读取失败", "Load failed");
+    const warning = el("span", { class: "pai-chip bad home-load-error", role: "status" }, [message]);
+    const status = node.querySelector(".home-status");
+    if (status) status.replaceChildren(warning);
+    else if (!node.querySelector(".home-load-error")) node.appendChild(warning);
+    if (!previous) node.querySelector(".home-body")?.replaceChildren();
+  }
+
+  function loadCard(module, root) {
+    let card;
+    try {
+      card = module.homeCard(root);
+    } catch (error) {
+      card = { node: el("section", { class: "home-card" }, [el("h2", {}, [module.label()])]),
+        loaded: Promise.reject(error) };
+    }
+    const { node, loaded } = card;
+    node.setAttribute("data-refresh-key", "home:" + module.key);
+    const done = Promise.resolve(loaded).then(() => node.setAttribute("data-home-ready", ""), () => {
+      if (!root.isConnected) return;
+      markFailed(node);
+      if (window.LiveDOM?.draft(root)) LiveDOM.retain(node, markFailed);
+      const source = module.health.source || module.health.homeSource;
+      if (source) GM.setSourceHealth(source, "unavailable", null, root);
+    });
+    return { node, done };
+  }
+
   Views.home = { async render(root) {
     GM.crumb(t("首页", "Home"), root);
     const names = Modules.enabled().map((m) => m.label());
@@ -60,14 +92,9 @@ window.Home = (() => {
       el("p", { class: "note tip-source" }, [caveat]),
     ]));
     // 某个模块的卡片出错时只有它自己显示读取失败。
-    const cards = Modules.home().map((m) => {
-      try { return m.homeCard(root); } catch (error) {
-        console.error(error);
-        return { node: el("section", { class: "home-card" }, [el("h2", {}, [m.label()]), note(t("读取失败", "Load failed"))]) };
-      }
-    });
+    const cards = Modules.home().map((m) => loadCard(m, root));
     root.appendChild(el("div", { class: "home-grid" }, cards.map((c) => c.node)));
-    await Promise.allSettled(cards.map((c) => c.loaded));
+    await Promise.all(cards.map((c) => c.done));
     // 色带的说明句（"每格一张…"）改成色带的悬停提示，原句视觉隐藏
     root.querySelectorAll(".home-card").forEach((card) => {
       const source = card.querySelector(".home-strip ~ .note, .slurm-home-strip > .note, .slurm-home-clusters + .note");

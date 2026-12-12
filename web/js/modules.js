@@ -12,9 +12,11 @@
 //   route(seg)   解析前缀之后的地址段，返回 { view, params, redirect? }，view 对应 Views[view]；不认识的地址返回 null，
 //                回到入口页。解析时抛出的错误不会被外壳接住，页面会提示强制刷新
 //   refresh(view, params)  自动刷新间隔（秒），不刷新则返回 null
-//   homeCard(root) 首页卡片，返回 { node, loaded }；loaded 在数据写入卡片后完成，自行处理失败
+//   homeCard(root) 首页卡片，返回 { node, loaded }。数据写入后完成 loaded，读取失败时令其 reject，
+//                  首页负责保留这一张卡片的上次数据和标记读取失败。不要让整个首页刷新失败。
 //   health       顶栏状态灯。{ source, label, title(), sourcesId }：状态由视图调用 GM.setSourceHealth(source, …) 写入，
-//                首页显示这类模块里状态最差的一个；或 { poll() }：返回 { tone, text: [节点…], title }
+//                首页显示这类模块里状态最差的一个；或 { poll(), homeSource? }：模块页轮询得到
+//                { tone, text: [节点…], title }，首页可通过 homeSource 登记快照异常，避免额外轮询。
 //   ranking      顶栏排行入口 { label(), path, active(view, params) }；不提供则隐藏入口
 //   window       使用顶栏时间窗
 //   notice()     页面顶部提示

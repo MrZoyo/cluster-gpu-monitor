@@ -27,6 +27,7 @@ Modules.register({
   homeCard(root) {
     if (window.breakCard) throw new Error("probe card");
     const card = Home.card("probe", "PROBE", "Probe", "made-up module", "/probe", "Open");
+    card.body.textContent = window.probeState || "ok";
     GM.setSourceHealth("probe", window.probeState || "ok", null, root);
     return { node: card.node, loaded: Promise.resolve() };
   },
@@ -46,6 +47,7 @@ for (const bad of [{ key: "bare" }, { key: "probe", label: () => "", path: () =>
     for (const locale of ['zh', 'en']) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       const errors = [];
+      let failedEndpoint = '';
       page.on('pageerror', (e) => errors.push(e.message));
       await page.addInitScript((l) => {
         localStorage.setItem('gpumon.locale', l);
@@ -55,6 +57,7 @@ for (const bad of [{ key: "bare" }, { key: "probe", label: () => "", path: () =>
       await page.route('**/*', (route) => {
         const url = new URL(route.request().url());
         const p = url.pathname;
+        if (p === failedEndpoint) return route.fulfill({ status: 503, body: 'private error' });
         if (p.startsWith('/api/')) {
           const body = {
             '/api/frontend-release': { protocol: 1, version: 'a'.repeat(64), backend: 'c'.repeat(64) },
@@ -115,6 +118,43 @@ for (const bad of [{ key: "bare" }, { key: "probe", label: () => "", path: () =>
       assert.equal(await page.locator('.overview-head .kpi').nth(1).getAttribute('title'), coverage);
       await open('#/');
 
+      // One unavailable endpoint must not freeze other cards or hide a newly failed source.
+      const soft = () => page.evaluate(() => GM.render({ soft: true }));
+      const bare = page.locator('.home-card.bm');
+      const paiCard = page.locator('.home-card.pai-scope');
+      const busy = bare.locator('.mini-metric b').nth(1);
+      const lastGood = await paiCard.locator('.home-body').textContent();
+      await page.evaluate(() => { window.savedBody = document.querySelector('.home-card.pai-scope .home-body'); });
+      failedEndpoint = '/api/pai/overview';
+      overview.summary.cards_busy = 0;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await soft();
+        assert.equal(await busy.textContent(), '0 / 1');
+        assert(await page.evaluate(() => savedBody === document.querySelector('.home-card.pai-scope .home-body')));
+        assert.equal(await paiCard.locator('.home-body').textContent(), lastGood);
+        assert.equal(await paiCard.locator('.home-load-error').count(), 1);
+        assert.match(await light(), zh ? /PAI 读取失败/ : /PAI unavailable/);
+        assert.equal(await page.locator('#hdot.red').count(), 1);
+      }
+      failedEndpoint = '/api/overview';
+      await page.evaluate(() => { window.probeState = 'error'; });
+      await soft();
+      assert.equal(await paiCard.locator('.home-load-error').count(), 0);
+      assert.equal(await bare.locator('.home-load-error').count(), 1);
+      assert.equal(await busy.textContent(), '0 / 1');
+      assert.equal(await page.locator('.home-card.probe .home-body').textContent(), 'error');
+      assert.equal(await page.evaluate(() => GM.state.sourceHealth.probe.state), 'error');
+      await page.evaluate(() => { window.probeState = 'ok'; });
+      await soft();
+      assert.match(await light(), zh ? /裸金属 读取失败/ : /Bare metal unavailable/);
+      assert.equal(await page.locator('#refresh-stale, #page-recovery').count(), 0);
+      failedEndpoint = '';
+      overview.summary.cards_busy = 1;
+      await soft();
+      assert.equal(await busy.textContent(), '1 / 1');
+      assert.equal(await page.locator('.home-load-error').count(), 0);
+      assert.match(await light(), /^PAI /);
+
       // The home light follows whichever snapshot module is worst off.
       await page.evaluate(() => { window.probeState = 'error'; });
       await open('#/');
@@ -148,6 +188,9 @@ for (const bad of [{ key: "bare" }, { key: "probe", label: () => "", path: () =>
       assert.match(await page.locator('.home-card.pai-scope').textContent(), /PAI/);
       assert.equal(await page.locator('.home-card.bm .home-strip i').count(), 1);
       await page.evaluate(() => { window.breakCard = false; });
+      await soft();
+      assert.equal(await page.locator('.home-load-error').count(), 0);
+      assert.equal(await page.locator('.home-card.probe .home-body').textContent(), 'ok');
 
       // Switching a module off at run time closes its addresses.
       await page.evaluate(() => { Modules.get('probe').enabled = false; });

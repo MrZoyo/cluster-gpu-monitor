@@ -14,6 +14,7 @@
       const age = all.map((h) => h.last_ok_ts).filter(Boolean);
       const last = age.length ? Math.max(...age) : null;
       const online = s.hosts_online || 0;
+      GM.setSourceHealth("baremetal", online ? "ok" : "stale", last, root);
       bare.status.replaceChildren(chip(online ? "ok" : "stale"), el("small", {}, [UI.ago(last == null ? last : Math.floor(last))]));
       bare.body.replaceChildren(
         el("div", { class: "home-stats" }, [
@@ -25,11 +26,6 @@
         strip(all.flatMap((h) => (h.gpus || []).map((g) => (h.online ? g.util_recent ?? null : null)))),
         GM.state.baremetalNotice ? el("div", { class: "pai-note" }, [GM.state.baremetalNotice]) : note(t("每格一张 GPU，颜色为近 10 分钟利用率。", "One square per GPU, colored by 10-minute utilization.")),
       );
-    }).catch(() => {
-      if (!root.isConnected) return;
-      if (!GM.refreshFailed?.(root)) PageRecovery.show();
-      bare.status.replaceChildren(chip("error"));
-      bare.body.replaceChildren(note(t("裸金属数据读取失败", "Failed to read bare-metal data")));
     });
     return { node: bare.node, loaded };
   }
@@ -74,7 +70,7 @@
     },
     refresh: (view) => (view === "overview" ? GM.state.meta.poll_interval_s || 30 : null),
     notice: () => GM.state.baremetalNotice,
-    health: { poll: pollHealth },
+    health: { poll: pollHealth, homeSource: "baremetal" },
     ranking: { label: () => I18n.t("user_ranking"), path: "/ranking", active: (view) => view === "ranking" },
     homeCard,
   });

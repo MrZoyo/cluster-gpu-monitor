@@ -5,6 +5,10 @@ window.LiveDOM = (() => {
   const aliases = new WeakMap();
   const live = node => { while (aliases.has(node)) node = aliases.get(node); return node; };
   const draft = node => node?.closest?.('[data-refresh-draft]');
+  // Keep the last working subtree on a local failure. Mark the live node only at commit,
+  // so a cancelled refresh cannot change the active view or discard its event handlers.
+  const retained = new WeakMap();
+  function retain(next, mark) { retained.set(next, mark); }
   const signature = option => JSON.stringify(option, (_, value) => typeof value === 'function' ? value.toString() : value);
 
   function chart(dom) {
@@ -50,6 +54,7 @@ window.LiveDOM = (() => {
   }
   function patch(node, next) {
     aliases.set(next, node);
+    if (retained.has(next)) { retained.get(next)(node); return; }
     if (node.nodeType !== 1) {
       if (node.nodeValue !== next.nodeValue) node.nodeValue = next.nodeValue;
       return;
@@ -90,5 +95,5 @@ window.LiveDOM = (() => {
     for (const [n, top, left] of scroll) if (n.isConnected) { n.scrollTop = top; n.scrollLeft = left; }
     window.scrollTo(x, y);
   }
-  return { live, draft, chart, commit };
+  return { live, draft, chart, retain, commit };
 })();
