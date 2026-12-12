@@ -66,7 +66,7 @@ Monitor，由 Monitor 侧采集进程在回环端口上验签、按同一套解�
 | 后端 | `src/gpumon/<模块>/` | 配置、采集器、存储和接口；`api.py` 提供 `router` 和 `enabled()` |
 | 后端登记 | `src/gpumon/modules.py` | 列出所有模块；未启用的模块不注册任何路由 |
 | 页面 | `web/js/<模块>.js` | 用 `Modules.register` 登记地址、页面、首页卡片、状态灯和排行入口 |
-| 页面登记 | `web/index.html` | 每个模块一行 `<script>` |
+| 页面登记 | `web/index.html` | 按依赖顺序加载共享脚本、模块子页面和登记入口 |
 
 外壳 `web/js/app.js` 和首页 `web/js/home.js` 只按登记表拼装顶栏切换、路由、首页卡片和状态灯，
 不含任何平台的代码；登记项的字段见 `web/js/modules.js` 开头的说明。只启用裸金属时没有首页和
@@ -75,6 +75,11 @@ Monitor，由 Monitor 侧采集进程在回环端口上验签、按同一套解�
 新增平台时，在 `src/gpumon/` 下建包并加入 `modules.py`，再写页面脚本并在 `index.html` 引入；
 页面用到的接口写进 `web/js/api.js`。静态演示要展示它时，在 `scripts/export_static_demo.py`
 里加上示例数据和地址映射。登记时缺少必填项的模块不会显示，其余模块照常。
+
+PAI 和 Slurm 的 `<模块>-*.js` 分别组织数据模型、共享组件和各个页面，最后由同名入口脚本注册。
+首页后台刷新按卡片处理失败。失败的卡片保留最后一次成功内容并标出失败，其他卡片和来源状态继续更新。
+测试从 `web/index.html` 读取真实脚本顺序。浏览器回归入口是 `bash scripts/test-browser.sh`，
+依赖版本与安装命令见 [CI](../.github/workflows/test.yml)。
 
 ## 采集模型
 
@@ -140,6 +145,12 @@ SQLite 使用 WAL。采集器是唯一写者并持有长连接；Web 每次查�
 
 因此 `raw_days` 必须覆盖最长的 30 天排行窗口；当前校验下限为 31 天，默认 35 天。
 聚合保留期与完整配置规则见[配置参考](CONFIGURATION.md#保留天数怎么定有个坑)。
+
+裸金属的存储入口为 `db/store.py`。`db/snapshot.py` 在一次 WAL 读事务中读取实时拓扑、近期指标、
+最新采样和采集状态。`db/usage.py` 处理用户归属。最新一轮缺席的 GPU 即使旧读数足够新，也不计入当前使用人。
+`db/metrics.py` 统一过滤未启用主机，计算历史均值与曲线。批量查询对每张聚合表只读一次，按时间段
+分别求和后合并到对应窗口。总览的 `summary.util_avg` 复用全局加权规则，`summary.util_coverage`
+表示有效采样秒数占当前在用清单容量与窗口时长乘积的比例，范围为 0 至 1。
 
 ## 页面指标口径
 

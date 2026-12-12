@@ -76,7 +76,7 @@ a failing module does not affect the rest.
 | Backend | `src/gpumon/<module>/` | Configuration, collector, store and API; `api.py` exposes `router` and `enabled()` |
 | Backend list | `src/gpumon/modules.py` | Lists every module; a module that is not enabled registers no routes |
 | Pages | `web/js/<module>.js` | Calls `Modules.register` with its addresses, pages, home card, health light and ranking entry |
-| Page list | `web/index.html` | One `<script>` line per module |
+| Page list | `web/index.html` | Shared scripts, module views and registration entry points in dependency order |
 
 The shell `web/js/app.js` and the home page `web/js/home.js` build the module switch, routes, home
 cards and health light from that registry and contain no platform code. The fields are described at
@@ -87,6 +87,11 @@ To add a platform, create a package under `src/gpumon/`, add it to `modules.py`,
 script and include it in `index.html`. API calls used by the page go in `web/js/api.js`. To show
 it in the static demo, add its sample data and address mapping to `scripts/export_static_demo.py`.
 A module that registers without a required field is not shown, and the others carry on.
+
+Each platform uses `<module>-*.js` files for the model, shared components and individual views.
+The entry point registers the module last. A failed home card keeps its previous data with a warning
+while other cards and source states update. Tests read script order from `web/index.html`.
+Run `bash scripts/test-browser.sh` with the test dependencies pinned in [CI](../.github/workflows/test.yml).
 
 ## Collection model
 
@@ -162,6 +167,13 @@ least 31 days and defaults to 35. See the
 [configuration reference](CONFIGURATION.en.md#how-to-set-retention-days-theres-a-gotcha) for the
 complete retention rules.
 
+The bare-metal store in `db/store.py` delegates live reads to `db/snapshot.py` in one WAL read
+transaction. Attribution in `db/usage.py` excludes a missing card from current users even when its old
+sample is recent. `db/metrics.py` filters history and series by active inventory. A batch groups each
+rollup table into disjoint time ranges in one query and combines their sums for the requested windows.
+The overview uses the same weighted global mean for `summary.util_avg`. Its `summary.util_coverage`
+is the fraction of expected active GPU seconds with valid samples, between 0 and 1.
+
 ## Metric semantics
 
 “Current,” “recent,” and “selected-window average” are intentionally different values:
@@ -170,7 +182,7 @@ complete retention rules.
 | --- | --- | --- |
 | Instantaneous | Latest raw sample for each GPU | Tooltip and single-GPU details |
 | Recent utilization | Sampling-duration-weighted mean of the last 10 minutes; forced to zero when the latest three samples are all `≤5%` | GPU card value, color, and busy state |
-| Window average | Sample-count-weighted rollup mean over the selected window | Capacity planning and historical comparison |
+| Window average | Rollup mean weighted by valid sample duration for each metric | Capacity planning and historical comparison |
 
 Training loads often oscillate between 0 and 100 between steps. The recent value avoids treating a
 short gap as idle, while the three-sample rule lets a stopped job fall to zero quickly. The current

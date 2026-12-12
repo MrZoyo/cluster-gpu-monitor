@@ -305,6 +305,7 @@ enable_gpu_summary = true   # 默认开启近期摘要 API；修改后重启 Web
 max_query_concurrency = 4    # 昂贵查询并发上限
 query_queue_timeout_s = 1    # 查询槽位满时排队上限；超时返回 503
 query_timeout_s = 12         # 单个 SQLite 查询连接的执行上限
+enable_query_stats = false   # 本机诊断接口，默认关闭
 stats_cache_ttl_s = 15       # 历史统计短缓存；0 表示关闭
 ranking_user_limit = 200     # 排行最多返回多少人
 
@@ -451,3 +452,20 @@ curl -s 127.0.0.1:8848/api/health               # 最近一次采样多久之前
 ```
 
 详细行为、依赖、统计口径与升级步骤见 [GPU 响应慢时的采集保护](ADAPTIVE_PROBING.md)。
+
+## 查询性能与诊断
+
+使用 `gpumon web` 时，可在 `[web]` 中设置 `enable_query_stats = true`，重启 Web 后从受认证的
+`GET /api/query-stats` 查看诊断。默认不注册此路由。它不属于匿名摘要，请保留反向代理认证。
+旧版本会拒绝未知配置项，回滚前请删除该设置。
+
+- `routes` 按固定路由模板保留每条最近 256 次 HTTP 请求的平均耗时和 P95（毫秒）、请求数与
+  5xx 数。耗时从请求进入 Web 到响应结束，包含排队、查询和序列化。静态文件和诊断请求不计入。
+- `caches` 按裸金属历史查询类别报告进程启动以来的 `hits`、`misses`、`coalesced`、当前条目数和
+  正在执行的查询数。命中率分母包括上述三种请求。关闭短缓存后直接查询，不增加这些计数。
+  同一时间桶内，相同查询共用首次读取，失败不入缓存。等待超时返回 503，可稍后重试。
+- 仅保留进程内统计，重启清零。诊断响应不含原始 URL、查询参数、用户名、作业 ID 和 SQL。
+
+可在开发机执行 `uv run python scripts/benchmark_queries.py --cards 64 --repeats 20`。
+脚本在临时目录生成独立的聚合数据，逐项核对七次单窗口查询与批量查询，然后报告耗时。
+可选 8、64、128、512 卡。该测试只衡量本地查询，不代表线上并发能力。

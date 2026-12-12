@@ -283,6 +283,7 @@ enable_gpu_summary = true   # Recent GPU summary API; restart Web after changing
 max_query_concurrency = 4    # Maximum concurrent expensive queries
 query_queue_timeout_s = 1    # Queue wait before returning 503
 query_timeout_s = 12         # Per-connection SQLite execution deadline
+enable_query_stats = false   # Optional API timing diagnostics
 stats_cache_ttl_s = 15       # Short historical-statistics cache; 0 disables it
 ranking_user_limit = 200     # Maximum users returned by the ranking
 
@@ -441,3 +442,24 @@ curl -s 127.0.0.1:8848/api/health               # How long ago was last sample
 ```
 
 See [adaptive probing](ADAPTIVE_PROBING.en.md) for behavior, dependencies, sampling weights and upgrade steps.
+
+## Query performance and diagnostics
+
+For `gpumon web`, set `enable_query_stats = true` in `[web]` and restart Web to register
+`GET /api/query-stats`. It is off by default. Keep the route behind authentication and outside
+any anonymous summary exception. Remove the setting before returning to an older strict parser.
+
+- `routes` reports count, mean and nearest-rank P95 latency in milliseconds and 5xx counts over
+  the last 256 requests per route template. Measurements include queuing, query execution and
+  serialization. Static files and the diagnostics endpoint are excluded.
+- `caches` reports process-lifetime hits, misses and coalesced requests per bare-metal history
+  query type, plus current entries and pending loads. The hit rate includes all three outcomes
+  in its denominator. Disabled caches bypass these counters. Identical concurrent reads within
+  one time bucket share a result. Failures are never cached and wait timeouts return 503.
+- Counters are process-local and reset at restart. Reports contain no raw URLs, query parameters,
+  usernames, job identifiers or SQL.
+
+On a development machine, run `uv run python scripts/benchmark_queries.py --cards 64 --repeats 20`.
+It creates synthetic rollups in a temporary directory, verifies all seven window results and
+compares independent reads with a batch. Choose 8, 64, 128 or 512 cards. The timings measure
+local queries only and do not predict production concurrency.
