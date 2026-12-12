@@ -57,7 +57,7 @@ def test_overview_series_and_history_use_only_active_capacity(store, monkeypatch
 
 
 @pytest.mark.parametrize("scope,metric", [
-    ("gpu", "util_gpu"), ("host", "temp"), ("cluster", "power"), ("global", "util_mem"),
+    ("gpu", "util_gpu"), ("host", "temp"), ("cluster", "power"), ("global", "util_gpu"),
 ])
 def test_batched_windows_match_individual_results_at_cutoffs(store, scope, metric):
     now = 1800000000
@@ -78,6 +78,8 @@ def test_batched_windows_match_individual_results_at_cutoffs(store, scope, metri
     assert batch == {w: store.get_avg(w, scope, metric, now) for w in WINDOWS}
     if metric == "power":
         assert batch["1m"][0]["avg"] == 32.0
+    if scope == "global":
+        assert batch["24h"][0]["avg"] == batch["1m"][0]["avg"] == 60.0
     if scope == "gpu":
         assert [x["gpu_id"] for x in batch["12h"]] == [1]
         assert [x["gpu_id"] for x in batch["24h"]] == [1, 2]

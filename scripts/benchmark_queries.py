@@ -63,7 +63,7 @@ def run(root: Path, cards: int, repeats: int):
         queries = (separate, batch, global_1m)
         timings = {q.__name__: [] for q in queries}
         expected = separate()
-        reference = {separate: expected, batch: expected, global_1m: global_1m()}
+        reference = {separate: expected, batch: expected, global_1m: store.get_avg_multi("global", "util_gpu", now)["1m"]}
         if sum(map(len, expected.values())) != cards // 8 * len(WINDOWS) or batch() != expected:
             raise RuntimeError("Missing or unequal results in the warm-up")
         for i in range(repeats):
