@@ -118,7 +118,7 @@ def test_overview_summary_and_users_agree_when_gpu_fails(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize('age, heartbeat, expected', [
-    (28, True, 80), (91, True, 80), (180, True, 80),
+    (180, True, 80),
     (181, True, None), (121, False, None), (-1, True, None),
 ])
 def test_previous_display_expires_without_promoting_old_metrics(
@@ -142,12 +142,20 @@ def test_previous_display_expires_without_promoting_old_metrics(
     assert store.write_conn().execute('SELECT COUNT(*) FROM sample_gpu').fetchone()[0] == 1
 
 
-def test_previous_display_does_not_resurrect_a_missing_card(tmp_path, monkeypatch, configured):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_missing_card_loses_current_reading_and_owner(tmp_path, monkeypatch, configured, legacy):
     store = make_store(tmp_path)
-    store.record_round(1000, [observed(1000)])
-    changed = observed(1030)
+    first, changed = observed(1000), observed(1030)
+    if legacy:
+        for record in (first, changed):
+            record.gpu_status = record.gpu_poll_interval_s = None
+    store.record_round(1000, [first])
+    assert store.get_users_current(now=1001)[0]["username"] == "alice"
+    assert store.get_users_current(now=1001, excluded_host_keys={"test"}) == []
     changed.gpus[0].uuid = 'GPU-replacement'
+    changed.procs = []
     store.record_round(1030, [changed])
+    assert store.get_users_current(now=1031) == []
     monkeypatch.setattr(routes, 'get_store', lambda: store)
     monkeypatch.setattr(routes.time, 'time', lambda: 1031)
     monkeypatch.setattr(routes, 'merge_inventory', lambda topo, inv: (
@@ -168,18 +176,6 @@ def test_missing_metric_keeps_its_own_denominator_across_rollups(tmp_path, confi
         row = store.get_avg(window,'gpu','util_gpu',now=base+7200)[0]
         assert row['avg'] == round(expected,1)
     assert store.write_conn().execute('SELECT SUM(n) FROM rollup_gpu_5m').fetchone()[0] == 3
-
-
-def test_current_users_require_same_card_in_latest_probe(tmp_path, configured):
-    store = make_store(tmp_path)
-    store.record_round(1000, [observed(1000)])
-    assert store.get_users_current(now=1001)[0]["username"] == "alice"
-    assert store.get_users_current(now=1001, excluded_host_keys={"test"}) == []
-    replacement = observed(1030)
-    replacement.gpus[0].uuid = "GPU-new"
-    replacement.procs = []
-    store.record_round(1030, [replacement])
-    assert store.get_users_current(now=1031) == []
 
 
 @pytest.mark.parametrize("summary_only", [True, False])

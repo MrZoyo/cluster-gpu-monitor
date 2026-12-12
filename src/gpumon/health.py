@@ -20,6 +20,8 @@ def host_health(row: dict, now: int, base_interval: int = 30,
 
 def current_gpu_sample(status: dict, ts: int | None, online: bool, now: int, max_age: int) -> bool:
     """A recent sample for a card missing from the last successful probe is still historical."""
+    # Legacy collectors also record the successful round, even without probe state.
+    latest = status.get("last_ok_ts")
     return (online and ts is not None and 0 <= now - ts <= max_age
             and status.get("metrics_ok") != 0
-            and (status.get("metrics_ok") is None or ts == status.get("last_ok_ts")))
+            and (ts == latest or (latest is None and status.get("metrics_ok") is None)))

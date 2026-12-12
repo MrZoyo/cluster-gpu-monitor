@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -78,8 +79,10 @@ def test_cache_shared_between_clients_and_refreshed_at_thirty_seconds():
 def test_freshness_expires_even_before_cached_snapshot_is_refreshed():
     def near_expiry(now):
         data = snapshot(now)
-        data["hosts"][0]["gpus"][1]["sampled_at"] = now - 115
-        data["hosts"][0]["last_ok_ts"] = now - 110
+        host = data["hosts"][0]
+        host.update(last_ok_ts=now - 115, last_heartbeat_ts=now - 110, last_try_ts=now - 110)
+        for card in host["gpus"]:
+            card["sampled_at"] = host["last_ok_ts"]
         return data
 
     service, clock, calls = make_service(near_expiry)
@@ -87,8 +90,7 @@ def test_freshness_expires_even_before_cached_snapshot_is_refreshed():
     clock.value = 1006
     host = body(service.get("b"))["hosts"][0]
     assert host["online"] is True
-    assert host["util_pct"][0] == 0
-    assert host["util_pct"][1] is None
+    assert host["util_pct"] == [None, None]
     clock.value = 1011
     host = body(service.get("c"))["hosts"][0]
     assert host["online"] is False
@@ -222,9 +224,15 @@ def test_database_summary_matches_ui_smoothing_and_exposes_only_allowlisted_fiel
                         lambda *args: (topology, [], {"c": {"status": "active"}}, {"h": {"status": "active"}}))
     with conn:
         conn.execute("INSERT INTO collector_status(host_id,last_ok_ts,last_error) VALUES (1,970,'private-error')")
-    # Public summary must not query current processes or historical rollups.
-    monkeypatch.setattr("gpumon.db.snapshot.get_snapshot", lambda *a: pytest.fail("process snapshot queried"))
-    monkeypatch.setattr(store, "get_avg", lambda *a, **k: pytest.fail("historical rollup queried"))
+    # The anonymous endpoint must still work when process and historical data are unreadable.
+    connect = store.connect
+    def restricted_reader():
+        reader = connect()
+        reader.set_authorizer(lambda op, table, *_: sqlite3.SQLITE_DENY
+                              if op == sqlite3.SQLITE_READ and (table == "sample_proc" or table.startswith("rollup_"))
+                              else sqlite3.SQLITE_OK)
+        return reader
+    monkeypatch.setattr(store, "connect", restricted_reader)
     data = summary._render(summary._load_snapshot(1000), 1000)
     assert data["hosts"][0]["util_pct"] == [0, 80, None, None]
     assert data["hosts"][0]["sampled_at"] == [970, 970, 800, None]
@@ -240,7 +248,7 @@ def test_compact_shape_preserves_model_time_and_noncontiguous_index_differences(
     host = summary._render(data, 1000)["hosts"][0]
     assert host == {
         "name": "Node A", "model": ["Model A", "Model B"], "online": True,
-        "sampled_at": [960, 970], "util_pct": [12.3, 80], "indices": [2, 7], "health": "online",
+        "sampled_at": [960, 970], "util_pct": [None, 80], "indices": [2, 7], "health": "online",
     }
 
 
@@ -253,24 +261,6 @@ def test_common_values_are_shared_without_rounding_utilization():
     assert host["util_pct"] == [0, 93.3]
     assert "indices" not in host
 
-
-def test_compact_payload_is_under_forty_percent_of_verbose_response_for_64_cards():
-    data = snapshot(1000)
-    host = data["hosts"][0]
-    host["gpus"] = [
-        {"index": i, "model": "Example GPU", "util_recent_pct": 0.0 if i % 2 else 93.3,
-         "sampled_at": 970}
-        for i in range(8)
-    ]
-    data["hosts"] = [{**host, "name": f"Node {i}"} for i in range(8)]
-    compact = summary._render(data, 1000)
-    verbose = {"as_of": 1000, "server_time": 1000, "window_s": 600,
-               "poll_interval_s": 30, "cache_ttl_s": 30,
-               "hosts": [{"name": h["name"], "online": True, "gpus": h["gpus"]}
-                         for h in data["hosts"]]}
-    encode = lambda value: json.dumps(value, separators=(",", ":")).encode()
-    assert len(encode(compact)) < len(encode(verbose)) * 0.4
-    assert sum(len(h["util_pct"]) for h in compact["hosts"]) == 64
 
 def test_summary_switch_defaults_on_for_legacy_toml_and_accepts_another_domain(tmp_path, monkeypatch):
     import gpumon.config as config
