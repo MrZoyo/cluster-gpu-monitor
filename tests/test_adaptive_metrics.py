@@ -90,16 +90,43 @@ def test_metadata_only_upgrade_preserves_old_samples_and_is_idempotent(tmp_path)
     assert tuple(conn.execute('SELECT n,util_gpu_avg,weight_s FROM rollup_gpu_5m').fetchone()) == (1,77,None)
 
 
-def test_overview_summary_and_users_agree_when_gpu_fails(tmp_path, monkeypatch, configured):
+@pytest.fixture
+def live_store(tmp_path, monkeypatch, configured):
     store = make_store(tmp_path)
-    store.record_round(1000, [observed(1000, 30, 0)])
-    store.record_round(1030, [ProbeResult(host_key='test', ok=False, host_reachable=True,
-        host=HostSample(ncpu=8), gpu_status='timeout', gpu_poll_interval_s=60, apps_ok=False)])
     monkeypatch.setattr(routes, 'get_store', lambda: store)
-    monkeypatch.setattr(routes.time, 'time', lambda: 1031)
+    monkeypatch.setattr(public_summary, 'get_store', lambda: store)
     meta = {'test': {'status':'active', 'note':None, 'note_i18n':None, 'meta':{}}}
     topology = lambda topo, inv: (topo, [], {'c':{'status':'active'}}, meta)
     monkeypatch.setattr(routes, 'merge_inventory', topology)
+    monkeypatch.setattr(public_summary, 'merge_inventory', topology)
+    return store
+
+
+def test_overview_sees_a_round_committed_during_historical_query(live_store, monkeypatch):
+    now = 1000
+    monkeypatch.setattr(routes.time, 'time', lambda: now)
+    original = live_store.get_overview_averages
+
+    def delayed(*args, **kwargs):
+        nonlocal now
+        result = original(*args, **kwargs)
+        live_store.record_round(1001, [observed(1001, util=70)])
+        now = 1002
+        return result
+
+    monkeypatch.setattr(live_store, 'get_overview_averages', delayed)
+    data = routes.overview('12h')
+    assert data['summary']['hosts_online'] == 1
+    assert data['summary']['util_now_avg'] == 70
+    assert data['now'] >= data['clusters'][0]['hosts'][0]['gpus'][0]['now']['ts']
+
+
+def test_overview_summary_and_users_agree_when_gpu_fails(live_store, monkeypatch):
+    store = live_store
+    store.record_round(1000, [observed(1000, 30, 0)])
+    store.record_round(1030, [ProbeResult(host_key='test', ok=False, host_reachable=True,
+        host=HostSample(ncpu=8), gpu_status='timeout', gpu_poll_interval_s=60, apps_ok=False)])
+    monkeypatch.setattr(routes.time, 'time', lambda: 1031)
     data = routes.overview('12h')
     host = data['clusters'][0]['hosts'][0]
     assert host['online'] and host['health'] == 'overloaded'
@@ -112,8 +139,6 @@ def test_overview_summary_and_users_agree_when_gpu_fails(tmp_path, monkeypatch, 
     assert data['summary']['cards_unknown'] == 1
     assert data['summary']['hosts_overloaded'] == 1
     assert store.get_users_current(now=1031) == []
-    monkeypatch.setattr(public_summary, 'get_store', lambda: store)
-    monkeypatch.setattr(public_summary, 'merge_inventory', topology)
     snap = public_summary._load_snapshot(1031)
     public = public_summary._render(snap, 1031)['hosts'][0]
     assert public['online'] and public['health'] == 'overloaded' and public['util_pct'] == [None]
@@ -126,16 +151,13 @@ def test_overview_summary_and_users_agree_when_gpu_fails(tmp_path, monkeypatch, 
     (181, True, None), (121, False, None), (-1, True, None),
 ])
 def test_previous_display_expires_without_promoting_old_metrics(
-        tmp_path, monkeypatch, configured, age, heartbeat, expected):
-    store = make_store(tmp_path)
+        live_store, monkeypatch, age, heartbeat, expected):
+    store = live_store
     store.record_round(1000, [observed(1000)])
     now = 1000 + age
     store.record_round(now, [ProbeResult(host_key='test', ok=False,
         host_reachable=heartbeat, gpu_status='unknown', gpu_poll_interval_s=60, apps_ok=False)])
-    monkeypatch.setattr(routes, 'get_store', lambda: store)
     monkeypatch.setattr(routes.time, 'time', lambda: now)
-    monkeypatch.setattr(routes, 'merge_inventory', lambda topo, inv: (
-        topo, [], {'c': {'status': 'active'}}, {'test': {'status': 'active', 'note': None, 'note_i18n': None, 'meta': {}}}))
     data = routes.overview('12h')
     gpu = data['clusters'][0]['hosts'][0]['gpus'][0]
     assert gpu['last_sample']['util_recent'] == expected
@@ -147,8 +169,8 @@ def test_previous_display_expires_without_promoting_old_metrics(
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_missing_card_loses_current_reading_and_owner(tmp_path, monkeypatch, configured, legacy):
-    store = make_store(tmp_path)
+def test_missing_card_loses_current_reading_and_owner(live_store, monkeypatch, legacy):
+    store = live_store
     first, changed = observed(1000), observed(1030)
     if legacy:
         for record in (first, changed):
@@ -160,10 +182,7 @@ def test_missing_card_loses_current_reading_and_owner(tmp_path, monkeypatch, con
     changed.procs = []
     store.record_round(1030, [changed])
     assert store.get_users_current(now=1031) == []
-    monkeypatch.setattr(routes, 'get_store', lambda: store)
     monkeypatch.setattr(routes.time, 'time', lambda: 1031)
-    monkeypatch.setattr(routes, 'merge_inventory', lambda topo, inv: (
-        topo, [], {'c': {'status': 'active'}}, {'test': {'status': 'active', 'note': None, 'note_i18n': None, 'meta': {}}}))
     gpus = routes.overview('12h')['clusters'][0]['hosts'][0]['gpus']
     assert gpus[0]['now'] is None and gpus[0]['last_sample']['util_recent'] is None
     assert gpus[1]['now']['util_gpu'] == 80 and gpus[1]['last_sample'] is None

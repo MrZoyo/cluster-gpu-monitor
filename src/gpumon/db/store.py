@@ -258,13 +258,18 @@ class Store:
             conn.execute("BEGIN")
             return snapshot.get_topology(conn)
 
-    def read_live(self, now: int, *, summary_only: bool = False) -> snapshot.LiveSnapshot:
+    def read_live(self, now: int | None = None, *, summary_only: bool = False) -> snapshot.LiveSnapshot:
         """Pin topology, readings and probe metadata to the same committed round."""
         interval = load_settings().collector.poll_interval_s
         with self.connect() as conn:
             conn.execute("BEGIN")
+            topology = snapshot.get_topology(conn)
+            # Take the clock after the first read pins the SQLite snapshot.
+            # A request queued behind older work can see a newly committed round.
+            if now is None:
+                now = int(time.time())
             data = snapshot.LiveSnapshot(
-                topology=snapshot.get_topology(conn),
+                as_of=now, topology=topology,
                 recent=snapshot.get_util_recent(conn, interval, now),
                 statuses={r["key"]: r for r in snapshot.get_collector_status(conn, interval, now=now)},
             )

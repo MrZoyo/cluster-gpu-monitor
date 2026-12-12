@@ -79,10 +79,10 @@ def overview(window: str = Query("24h")):
     """总览页一把拿全：集群→机→卡（瞬时 + 该窗均值 + coverage + 使用人），加全局汇总。"""
     window = valid_window(window)
     store = get_store()
-    now = int(time.time())
     web = load_settings().web
-    avg_list, global_avg = CACHES["overview_averages"].get(web, store.get_overview_averages, window, now=now)
-    live_data = run_bounded(web, store.read_live, now)
+    avg_list, global_avg = CACHES["overview_averages"].get(web, store.get_overview_averages, window)
+    live_data = run_bounded(web, store.read_live)
+    now = live_data.as_of
     topo, groups, cluster_meta, host_meta = merge_inventory(live_data.topology, load_inventory())
     snap = live_data.samples
     avg_by_gpu = {a["gpu_id"]: a for a in avg_list}

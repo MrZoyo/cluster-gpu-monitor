@@ -10,6 +10,7 @@ from ..health import host_health
 
 @dataclass
 class LiveSnapshot:
+    as_of: int
     topology: list[dict]
     recent: dict[int, float]
     statuses: dict[str, dict]
