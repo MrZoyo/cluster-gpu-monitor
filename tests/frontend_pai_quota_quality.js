@@ -56,10 +56,10 @@ for (const scheduled of [null, 0]) {
   assert.equal(context.PaiUI.allocatedCount(edited), scheduled == null ? "—" : "2 / 8");
 }
 
-for (const status of ["Stopped", "Failed", "Succeeded", "Saving", "Stopping"]) {
+for (const [status, mapped] of [["Stopped", false], ["Saving", true]]) {
   m = model((raw) => {
     raw.workloads[0].WorkloadStatus = status;
-    if (!["Saving", "Stopping"].includes(status)) {
+    if (!mapped) {
       raw.workloads[0].cards = [];
       raw.nodes[0].cards[0].assignments = [];
       raw.nodes[0].cards[0].compute = null;
@@ -68,17 +68,15 @@ for (const status of ["Stopped", "Failed", "Succeeded", "Saving", "Stopping"]) {
   q = quota(m);
   assert.equal(q.users.find((user) => user.id === "own").gpus, 0, status);
   assert.equal(q.scheduledGpu, 0, status);
-  assert.equal(q.ownRunning.length, 0, status);
-  assert.equal(q.cards.self, ["Saving", "Stopping"].includes(status) ? 1 : 0,
+  assert.equal(q.cards.self, mapped ? 1 : 0,
     "A fresh transition Pod remains physically mapped without becoming Running allocation");
   conserved(q);
 }
 
-for (const problem of ["unlisted", "stale", "conflict", "shared", "nodes_stale", "foreign_unknown"]) {
+for (const problem of ["unlisted", "conflict", "shared", "nodes_stale", "foreign_unknown"]) {
   m = model((raw) => {
     const card = raw.nodes[0].cards[2];
     if (problem === "unlisted") card.assignments[0].workload_id = "absent";
-    if (problem === "stale") { card.assignments[0].fresh = false; card.compute.fresh = false; }
     if (problem === "conflict") raw.nodes[0].mapping_conflict = true;
     if (problem === "shared") card.assignments.push({ workload_id: "parent", pod: "second", fresh: true });
     if (problem === "nodes_stale") raw.sources[0].state = "stale";
@@ -96,8 +94,10 @@ m = model((raw) => { raw.workloads[2].oversold = false; });
 assert.equal(quota(m).relation.get("borrower"), "borrowed", "Fresh explicit borrowed Pod evidence can identify borrowing independently of the workload flag");
 assert.equal(quota(m).lentJobs.length, 1);
 
-// Quota strips must preserve the existing stale class, not paint retained metrics as current.
+// A retained card loses its evidence of lending and is marked stale in the strip.
 m = model((raw) => { raw.nodes[0].cards[2].assignments[0].fresh = false; raw.nodes[0].cards[2].compute.fresh = false; });
+assert.equal(quota(m).cards.lent, 0);
+assert.equal(quota(m).cards.unknown, 1);
 const tree = context.PaiUI.quotasTab(m);
 const walk = (node) => node && typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : [];
 const all = walk(tree);

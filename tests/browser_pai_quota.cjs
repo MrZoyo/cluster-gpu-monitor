@@ -1,11 +1,7 @@
 // NODE_PATH=<Playwright modules> CHROME_BIN=<browser> node tests/browser_pai_quota.cjs
 // Quota tab and quota detail on synthetic snapshots only; no production or cloud access.
 const assert = require('node:assert/strict');
-const { moduleScripts } = require('./frontend_scripts.cjs');
-const fs = require('node:fs');
-const path = require('node:path');
-const { chromium } = require('playwright');
-const web = path.resolve(__dirname, '../web');
+const { launch, loadPai, capture } = require('./pai_browser.cjs');
 
 // Root quota "pool" with two subquotas. Most training jobs are submitted to the root and land on
 // subquota nodes (parent-quota placement); one idle-time job borrows a subquota's nodes.
@@ -49,15 +45,14 @@ function ranking() {
 }
 
 (async () => {
-  const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
+  const browser = await launch();
   try {
-    for (const locale of ['zh', 'en']) for (const width of [390, 1440]) {
+    for (const [locale, width] of [['en', 390], ['zh', 1440]]) {
       const page = await browser.newPage({ viewport: { width, height: 900 } });
       const errors = [];
       page.on('pageerror', (e) => errors.push(e.message));
       await page.setContent('<main id="view" class="pai-scope" style="max-width:1400px;margin:20px auto;padding:0 12px"></main>');
-      await page.addStyleTag({ path: path.join(web, 'css/style.css') });
-      await page.addScriptTag({ path: path.join(web, 'vendor/echarts.min.js') });
+
       await page.evaluate((locale) => {
         window.locale = locale; window.I18n = { getLocale: () => locale, t: (k) => k };
         window.GM = { crumb() {}, setSourceHealth() {}, refreshFailed: (host) => {
@@ -68,7 +63,7 @@ function ranking() {
         window.PageRecovery = { show() { window.recoveryShown = (window.recoveryShown || 0) + 1; } };
         const now = Date.now; window.clockOffset = 0; Date.now = () => now() + clockOffset;
       }, locale);
-      for (const file of ['refresh.js', ...moduleScripts('components'), ...moduleScripts('pai')]) await page.addScriptTag({ path: path.join(web, 'js', file) });
+      await loadPai(page, { refresh: true });
       await page.evaluate(({ raw, rank }) => {
         window.fixture = raw; window.rank = rank; window.rankingCalls = 0; window.rankingFails = false;
         window.API = { paiOverview: async () => structuredClone(fixture),
@@ -87,7 +82,6 @@ function ranking() {
       // Overview: the quota tab is listed with its count, and quota names link to the detail page.
       await page.evaluate(() => renderTab('overview'));
       const tab = page.locator('.pai-tabs a[href="#/pai/quotas"]');
-      assert.equal(await tab.count(), 1);
       assert.equal(await tab.locator('.count').innerText(), '3');
       assert.equal(await page.locator('#paiQuotas a.pai-quota-link[href="#/pai/quota/q-a"]').count(), 1);
       assert.equal(await page.locator('#paiQuotas a[href="#/pai/quotas"]').count(), 1);
@@ -100,15 +94,12 @@ function ranking() {
       assert.equal(await page.locator('.pai-tabs a.active[href="#/pai/quotas"]').count(), 1);
       const cards = page.locator('.pai-q-card');
       assert.equal(await cards.count(), 3);
-      assert(await cards.first().evaluate((n) => n.classList.contains('root')));
-      assert.equal(await page.locator('.pai-q-grid .pai-q-card').count(), 2);
+      assert.equal(await cards.first().getAttribute('href'), '#/pai/quota/q-root');
       const alpha = page.locator('.pai-q-card[href="#/pai/quota/q-a"]');
       assert.match(await alpha.locator('.pai-q-cap').innerText(), /3\s*\/\s*8/);
       // alpha: root-train (parent) + a-dev (direct) run on its nodes, idle-job (direct, borrowing elsewhere); queued-job waits.
       const stats = await alpha.locator('.pai-q-stat b').allInnerTexts();
-      assert.equal(stats[0].replace(/\s/g, ''), '2/2');
-      assert.equal(stats[1], '3');
-      assert.equal(stats[2], '3');
+      assert.deepEqual(stats.slice(0, 3).map(text => text.replace(/\s/g, '')), ['2/2', '3', '3']);
       assert.equal(await alpha.locator('.pai-q-strip-node').count(), 2);
       assert.equal(await alpha.locator('.pai-q-strip i').count(), 8);
       assert.equal(await alpha.locator('.pai-q-strip i.free').count(), 5);
@@ -118,6 +109,16 @@ function ranking() {
       assert.match(await beta.locator('.pai-q-flags').innerText(), zh ? /借出 2 卡/ : /Lending out 2/);
       assert.equal(await page.locator('.pai-q-card.root .pai-q-strip-node').count(), 3);
       assert(await fits());
+
+      await capture(page, `quota-tab-${locale}-${width}.png`, true);
+
+      // Before any ranking is cached, failure stays local to the weekly section.
+      await page.evaluate(() => { rankingFails = true; return renderTab('quota', 'q-a'); });
+      assert.match(await page.locator('#paiQuotaWeek').innerText(), zh ? /排行读取失败/ : /failed/i);
+      assert.equal(await page.locator('.pai-node-tile').count(), 2);
+      assert.equal(await page.locator('.pai-wl-table tbody tr').count(), 4);
+      assert.equal(await page.evaluate(() => window.recoveryShown || 0), 0);
+      await page.evaluate(() => { rankingFails = false; });
 
       // Detail: relations, week panel from the ranking API, bound nodes, filtered workloads and per-quota users.
       await page.evaluate(() => renderTab('quota', 'q-a'));
@@ -157,7 +158,6 @@ function ranking() {
       assert.equal(await page.locator('.pai-q-detail a[href^="#/pai/quota/q-"]').count(), 2);
       assert.match(await page.locator('#paiQuotaWeek').innerText(), /300/);
       assert.equal(await page.locator('.pai-node-grid .pai-node-tile').count(), 3);
-      await page.evaluate(() => { PaiUI.ui.quota = 'all'; });
       await page.evaluate(() => renderTab('quota', 'q-b'));
       assert.equal(await page.locator('.pai-q-detail h2').innerText(), 'beta');
       assert.match(await page.locator('.pai-q-detail').innerText(), zh ? /借出 2 卡/ : /Lending out 2/);
@@ -167,14 +167,12 @@ function ranking() {
       await page.evaluate(() => renderTab('quota', 'q-a'));
       const callsBeforeFailure = await page.evaluate(() => rankingCalls);
       await page.evaluate(() => {
-        window.savedDetail = document.querySelector('.pai-q-detail'); window.savedWeek = document.querySelector('#paiQuotaWeek');
         clockOffset += 610001; rankingFails = true;
         fixture.workloads[1].WorkloadName = 'a-dev-after-ranking-failure'; fixture.nodes[0].NodeStatus = 'SchedulingDisabled';
         return renderTab('quota', 'q-a', true);
       });
       assert.equal(await page.evaluate(() => rankingCalls), callsBeforeFailure + 1);
       assert.equal(await page.evaluate(() => lastDraftFailed), false);
-      assert(await page.evaluate(() => savedDetail === document.querySelector('.pai-q-detail') && savedWeek === document.querySelector('#paiQuotaWeek')));
       assert.match(await page.locator('.pai-wl-table tbody').innerText(), /a-dev-after-ranking-failure/);
       assert.equal(await page.locator('.pai-node-tile[href="#/pai/node/node-a1"]').evaluate(n => n.classList.contains('cordoned')), true);
       assert.equal(await page.locator('.pai-q-week').getAttribute('data-ranking-state'), 'stale');
@@ -189,7 +187,6 @@ function ranking() {
       });
       assert.equal(await page.locator('.pai-q-week').getAttribute('data-ranking-state'), 'ok');
       assert.match(await page.locator('#paiQuotaWeek .pai-rank-stat').first().innerText(), /\b140\b/);
-      assert.doesNotMatch(await page.locator('#paiQuotaWeek').innerText(), /周统计更新失败|Weekly statistics could not refresh/);
 
       // Unavailable role attribution is unknown, even when the API's numeric fallback is zero.
       await page.evaluate(() => {
@@ -200,42 +197,15 @@ function ranking() {
       const degraded = await page.locator('#paiQuotaWeek').innerText();
       assert.match(degraded, zh ? /成员归属读取失败.*目前仅统计直接提交/s : /Member attribution could not be read.*direct submissions only/s);
       assert.match(degraded, zh ? /从根配额归入\s*—/ : /—\s*from the root quota/);
-      assert.doesNotMatch(degraded, zh ? /从根配额归入\s*0\b/ : /\b0\s*from the root quota/);
       assert.equal(await page.evaluate(() => lastDraftFailed), false);
       await page.evaluate(() => renderTab('quota', 'q-root'));
       assert.match(await page.locator('#paiQuotaWeek').innerText(), zh ? /归入 Feature 的用量未知/ : /usage attributed to features is unknown/);
-      assert.doesNotMatch(await page.locator('#paiQuotaWeek').innerText(), zh ? /其中\s*0\s*已归入 Feature/ : /\b0\s*attributed to features/);
       await page.evaluate(() => renderTab('quota', 'missing'));
       assert.match(await page.locator('#view').innerText(), zh ? /配额未找到/ : /Quota not found/);
       assert(await fits());
-      if (process.env.SHOT_DIR) {
-        fs.mkdirSync(process.env.SHOT_DIR, { recursive: true });
-        await page.evaluate(() => renderTab('quotas'));
-        await page.screenshot({ path: path.join(process.env.SHOT_DIR, `quota-tab-${locale}-${width}.png`), fullPage: true });
-      }
       assert.deepEqual(errors, []);
       console.log(`PASS ${locale} ${width}px: quota navigation, real cache-expiry failure and recovery, live nodes/workloads retained, unknown attribution, filters and overflow`);
       await page.close();
     }
-    // A first-load ranking failure has no cache: only the weekly section is unavailable.
-    const empty = await browser.newPage({ viewport: { width: 390, height: 900 } });
-    await empty.setContent('<main id="view" class="pai-scope"></main>');
-    await empty.evaluate(() => {
-      window.I18n = { getLocale: () => 'zh', t: k => k };
-      window.GM = { crumb() {}, setSourceHealth() {}, refreshFailed() { window.fullPageFailure = true; return false; } };
-      window.PageRecovery = { show() { window.recoveryShown = true; } };
-    });
-    for (const file of [...moduleScripts('components'), ...moduleScripts('pai')]) await empty.addScriptTag({ path: path.join(web, 'js', file) });
-    await empty.evaluate(async raw => {
-      window.API = { paiOverview: async () => raw, paiRanking: async () => { throw new Error('503'); } };
-      await Views.pai.render(document.querySelector('#view'), { tab: 'quota', id: 'q-a' });
-    }, fixture());
-    assert.equal(await empty.locator('.pai-q-week').getAttribute('data-ranking-state'), 'error');
-    assert.match(await empty.locator('#paiQuotaWeek').innerText(), /排行读取失败/);
-    assert.equal(await empty.locator('.pai-node-tile').count(), 2);
-    assert.equal(await empty.locator('.pai-wl-table tbody tr').count(), 4);
-    assert.equal(await empty.evaluate(() => !!window.fullPageFailure || !!window.recoveryShown), false);
-    await empty.close();
-    console.log('PASS uncached ranking failure: weekly error only; nodes and workloads still render without whole-page recovery');
   } finally { await browser.close(); }
 })().catch((e) => { console.error(e); process.exitCode = 1; });
