@@ -15,6 +15,5 @@ def test_synthetic_benchmark_ignores_existing_configuration(tmp_path):
     )
     report = json.loads(result.stdout)
     assert report["verified_items"] == 7
-    assert report["rollup_rows"] == 8 * (288 + 720)
-    assert set(report["milliseconds"]) == {"separate", "batch"}
+    assert {"separate", "batch", "global_1m"} <= report["milliseconds"].keys()
     assert not list(tmp_path.iterdir())

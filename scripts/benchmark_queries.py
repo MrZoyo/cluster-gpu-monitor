@@ -56,16 +56,22 @@ def run(root: Path, cards: int, repeats: int):
         def batch():
             return store.get_avg_multi("host", "util_gpu", now)
 
-        timings = {"separate": [], "batch": []}
+        def global_1m():
+            return store.get_avg("1m", "global", "util_gpu", now)
+
+        # A speed-up for nested windows must not mask a slower single aggregate.
+        queries = (separate, batch, global_1m)
+        timings = {q.__name__: [] for q in queries}
         expected = separate()
+        reference = {separate: expected, batch: expected, global_1m: global_1m()}
         if sum(map(len, expected.values())) != cards // 8 * len(WINDOWS) or batch() != expected:
             raise RuntimeError("Missing or unequal results in the warm-up")
         for i in range(repeats):
-            for query in ((separate, batch) if i % 2 == 0 else (batch, separate)):
+            for query in (queries if i % 2 == 0 else reversed(queries)):
                 start = time.perf_counter()
                 result = query()
                 timings[query.__name__].append(1000 * (time.perf_counter() - start))
-                if result != expected:
+                if result != reference[query]:
                     raise RuntimeError("Aggregates changed during the benchmark")
         return {
             "sqlite": sqlite3.sqlite_version, "cards": cards, "rollup_rows": rows,

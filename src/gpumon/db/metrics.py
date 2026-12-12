@@ -67,6 +67,12 @@ def _expressions(metric: str, interval: int) -> tuple[str, str, str]:
             f"MAX(r.{peak})" if peak else "NULL")
 
 
+def _tenths(value: float) -> float:
+    # SQL sums and sums of partial windows can straddle the same decimal
+    # half-tie by a few ULPs. Drop that noise before rounding to even.
+    return round(round(value * 10, 8)) / 10
+
+
 @dataclass(slots=True)
 class _Total:
     numerator: float = 0
@@ -81,7 +87,7 @@ class _Total:
 
     def item(self, seconds: int, n_gpus: int) -> dict:
         return {
-            "avg": round(self.numerator / self.seconds, 1) if self.seconds else None,
+            "avg": _tenths(self.numerator / self.seconds) if self.seconds else None,
             "max": self.peak,
             "coverage": round(min(1.0, self.seconds / (seconds * n_gpus)), 3),
             "n_gpus": n_gpus,
@@ -107,28 +113,33 @@ def _entity(scope, row, hosts, clusters, capacity):
     return 0, capacity, {}
 
 
-def _bands(conn, table, windows, now, metric, interval, hosts):
+def _bands(conn, table, windows, now, metric, interval, hosts, *, global_only):
     """Split nested windows into disjoint age ranges. Each bucket is read once."""
     cutoffs = [now - WINDOWS[w] for w in windows]
     band = "0"
-    grouping = "g.id"
+    # A single global read needs just one scalar aggregate. Grouping by
+    # GPU here would sort every bucket of a month to discard those groups.
+    keys = [] if global_only else ["g.id"]
+    labels = "" if global_only else """
+        g.id AS gpu_id, g.gpu_index, h.id AS host_id, h.key AS host_key,
+        h.display_name AS host_name, c.id AS cluster_id, c.key AS cluster_key,
+        c.name AS cluster_name,"""
     if len(cutoffs) > 1:
-        grouping += ", band"
+        keys.append("band")
         clauses = " ".join(f"WHEN r.bucket_ts >= ? THEN {i}" for i in range(len(cutoffs) - 1))
         band = f"CASE {clauses} ELSE {len(cutoffs) - 1} END"
     numerator, seconds, peak = _expressions(metric, interval)
     sql = f"""
-        SELECT g.id AS gpu_id, g.gpu_index, h.id AS host_id, h.key AS host_key,
-               h.display_name AS host_name, c.id AS cluster_id, c.key AS cluster_key,
-               c.name AS cluster_name, {band} AS band,
+        SELECT {labels} {band} AS band,
                {numerator} AS numerator, {seconds} AS seconds, {peak} AS peak
         FROM {table} r
         JOIN gpu_card g ON g.id=r.gpu_id
         JOIN host h ON h.id=g.host_id
         JOIN cluster c ON c.id=h.cluster_id
         WHERE r.bucket_ts >= ? AND r.bucket_ts < ? AND h.key IN ({','.join('?' for _ in hosts)})
-        GROUP BY {grouping} ORDER BY {grouping}
     """
+    if keys:
+        sql += " GROUP BY " + ", ".join(keys)
     return conn.execute(sql, (*cutoffs, now, *hosts))
 
 
@@ -154,7 +165,7 @@ def averages(conn: sqlite3.Connection, windows: list[str], scopes: list[str], me
         if "global" in totals:
             for window in batch:
                 totals["global"][window][0] = (_Total(), capacity_total, {})
-        for row in _bands(conn, table, batch, now, metric, interval, hosts):
+        for row in _bands(conn, table, batch, now, metric, interval, hosts, global_only=scopes == ["global"]):
             # A row in the 12..24h band belongs only to 24h. A row in
             # 0..12h contributes to both windows. No zero-filled entities.
             for scope in scopes:
@@ -200,4 +211,4 @@ def series(conn: sqlite3.Connection, scope: str, entity_id: int | None, metric: 
         WHERE r.bucket_ts >= ? AND r.bucket_ts < ? AND h.key IN ({','.join('?' for _ in hosts)}) {where}
         GROUP BY r.bucket_ts ORDER BY r.bucket_ts
     """, params)
-    return [[ts, round(value, 1) if value is not None else None] for ts, value in rows]
+    return [[ts, _tenths(value) if value is not None else None] for ts, value in rows]
