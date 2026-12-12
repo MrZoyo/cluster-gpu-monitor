@@ -131,6 +131,30 @@ const loaded='a'.repeat(64);
     { button: 'power', axis: 'W', notice: true },
     { button: 'temp', axis: '℃', notice: false },
   ]);
+  // An initially empty panel can receive its first chart in a background update.
+  await page.evaluate(() => {
+    const view = document.createElement('div');
+    document.getElementById('view').appendChild(view);
+    window.refreshLines = count => {
+      const draft = document.createElement('div');
+      draft.dataset.refreshDraft = '';
+      const plot = UI.el('div', { class: 'test-plot', style: 'width:140px;height:340px' });
+      draft.appendChild(plot);
+      UI.lineChart(plot, Array.from({ length: count }, (_, i) => ({
+        name: 'GPU ' + i, points: [[100, i], [200, i + 1]],
+      })), { group: 'test-lines', focus: true, max: 100 });
+      LiveDOM.commit(view, draft);
+      return echarts.getInstanceByDom(view.firstElementChild);
+    };
+    window.firstPlot = refreshLines(2);
+    firstPlot.dispatchAction({ type: 'highlight', seriesName: 'GPU 1' });
+  });
+  await page.waitForFunction(() => firstPlot.getOption().series[0].lineStyle.opacity < 1, null, {timeout: 3000});
+  const updated = await page.evaluate(() => {
+    const line = refreshLines(5);
+    return { reused: line === firstPlot, rows: line.getOption().grid[0].top, series: line.getOption().series.length };
+  });
+  assert(updated.reused && updated.rows > 40 && updated.series === 5, JSON.stringify(updated));
   await page.evaluate(()=>{location.hash='#/baremetal';});
   await page.waitForSelector('.cluster-block');
   // Real version detection is independent of data polling and never auto-reloads.
@@ -143,6 +167,6 @@ const loaded='a'.repeat(64);
   await page.evaluate(()=>window.dispatchEvent(new Event('error')));assert.equal(await page.locator('#page-recovery').count(),1);
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
   assert.deepEqual(errors,[]);
-  console.log('PASS: delayed/failed refresh, stable rows/cells/charts, reorder/add, disclosure/scroll, current handlers, search, route race, bare-metal, version notice and recovery');
+  console.log('PASS: delayed/failed refresh, stable rows/cells/charts, reorder/add, disclosure/scroll, current handlers, search, route race, metric race, new charts, version notice and recovery');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

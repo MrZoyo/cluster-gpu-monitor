@@ -26,6 +26,7 @@ window.LiveDOM = (() => {
   function updateChart(node, pending) {
     let instance = echarts.getInstanceByDom(node);
     if (!instance) { instance = chart(node); GM.onResize(instance); }
+    pending.prepare?.(node, instance);
     if (node._chartSignature !== signature(pending.option)) {
       instance.setOption(pending.option, { replaceMerge: ['series'], lazyUpdate: true });
     }

@@ -27,7 +27,6 @@
   // 不再借用 ECharts 的 emphasis 状态（轴提示在图内空白处也会把整列数据设成 emphasis，八条线一起变粗）：
   // 折线的 emphasis 一律关掉，单线突出由这里按整组状态显式写每条线的线宽和透明度。
   function chartFocus(group, name) {
-    focusState.set(group, name ?? null);
     for (const node of document.querySelectorAll(`[data-chart-group="${CSS.escape(group)}"]`)) {
       const chart = window.echarts && echarts.getInstanceByDom(node);
       const style = node._focusStyle;
@@ -37,19 +36,16 @@
       chart.setOption({ series: names.map((n) => ({ lineStyle: { width: hit && n === name ? style.wide : style.base, opacity: hit && n !== name ? style.blur : 1 } })) });
     }
   }
-  // 下一帧统一设置整组状态：name 为 undefined 时只按当前状态补一次（不覆盖已经排上的设置）
-  const focusState = new Map(), focusPending = new Map();
+  // 同一帧里只采用最后一次悬停；处理后不再持有已经离开的图表组。
+  const focusPending = new Map();
   function scheduleFocus(group, name) {
-    if (name !== undefined || !focusPending.has(group)) focusPending.set(group, name);
-    if (focusPending.get(`${group}:frame`)) return;
-    focusPending.set(`${group}:frame`, requestAnimationFrame(() => {
+    const scheduled = focusPending.has(group);
+    focusPending.set(group, name);
+    if (!scheduled) requestAnimationFrame(() => {
       const next = focusPending.get(group);
       focusPending.delete(group);
-      focusPending.delete(`${group}:frame`);
-      const target = next === undefined ? focusState.get(group) ?? null : next;
-      if (next === undefined && target == null) return;
-      chartFocus(group, target);
-    }));
+      chartFocus(group, next);
+    });
   }
   // 旧接口：表格行等外部元素高亮某条线
   function chartGroupAction(group, action) { chartFocus(group, action && action.type === "highlight" ? action.seriesName : null); }
@@ -93,6 +89,32 @@
   const pad2 = (n) => String(n).padStart(2, "0");
   let autoGroups = 0;
 
+  // 草稿没有实际宽度，也没有 ECharts 实例。提交到可见页面后量图例、更新交互配置，
+  // 同一个实例只绑定一次事件，避免每轮刷新都追加监听器。
+  const bound = new WeakSet();
+  function prepareLine(dom, chart, option, opts) {
+    const group = opts.group || (opts.focus ? (dom._autoGroup ||= `line-${++autoGroups}`) : null);
+    if (group) dom.setAttribute("data-chart-group", group);
+    dom._focusStyle = opts.focus ? { base: 1.25, wide: opts.emphasisWidth || 2, blur: opts.blur ?? 0.18 } : null;
+    dom._legendNames = option.legend.show ? option.series.map(s => s.name) : null;
+    dom._legendRowsDrawn = legendRows(dom._legendNames, dom.clientWidth);
+    option.grid.top = gridTop(dom._legendRowsDrawn);
+    watchSize(dom);
+    if (typeof chart.on !== "function" || bound.has(chart)) return;
+    bound.add(chart);
+    chart.on("finished", () => { if (dom._legendNames) requestAnimationFrame(() => fitLegend(dom)); });
+    // 轴提示派发的是不带 seriesName 的成批动作，忽略它，避免把同一时间的所有线都加粗。
+    const later = name => {
+      const activeGroup = dom.getAttribute("data-chart-group");
+      if (activeGroup) scheduleFocus(activeGroup, name);
+    };
+    chart.on("mouseover", { componentType: "series" }, event => later(event.seriesName));
+    chart.on("mouseout", { componentType: "series" }, () => later(null));
+    chart.on("highlight", event => { if (event?.seriesName != null) later(event.seriesName); });
+    chart.on("downplay", event => { if (event?.seriesName != null) later(null); });
+    chart.getZr().on("globalout", () => later(null));
+  }
+
   // ECharts 折线时序通用配置。series: [{name, points:[[ts,v]], color}]
   // 悬停提示全站一套：等宽的 "MM-DD HH:mm"、数值从高到低排；0–100 的百分比图取整写成 "82%"。
   // opts.format 可换数值写法，opts.sortTooltip=false 按系列顺序排。
@@ -101,15 +123,7 @@
   function lineChart(dom, series, opts) {
     opts = opts || {};
     const theme = chartTheme();
-    // 有 focus 的图都进一个组（没指定组时自成一组），悬停 / 图例 / 外部高亮都走同一套组状态
-    const group = opts.group || (opts.focus ? (dom._autoGroup ||= `line-${++autoGroups}`) : null);
-    if (group) dom.setAttribute("data-chart-group", group);
-    dom._focusStyle = opts.focus ? { base: 1.25, wide: opts.emphasisWidth || 2, blur: opts.blur ?? 0.18 } : null;
-    dom._legendNames = series.length > 1 ? series.map((s) => s.name) : null;
-    const rows = legendRows(dom._legendNames, dom.clientWidth);
-    if (dom.clientWidth) dom._legendRowsDrawn = rows;
     const chart = window.LiveDOM ? LiveDOM.chart(dom) : echarts.init(dom);
-    watchSize(dom);
     const percent = opts.max === 100 && /%/.test(opts.yName ?? "%");
     const format = opts.format || (percent ? (v) => `${Math.round(v)}%`
       : (v) => Number(v).toLocaleString(undefined, { maximumFractionDigits: Math.abs(v) >= 100 ? 0 : 1 }));
@@ -133,24 +147,7 @@
           `</div>`;
       },
     };
-    if (typeof chart.on === "function") {
-      // 后台刷新换了数据之后，按当前宽度再核一次图例行数
-      if (dom._legendNames) chart.on("finished", () => requestAnimationFrame(() => fitLegend(dom)));
-      if (group) {
-        // 等 ECharts 自己处理完这次悬停再统一设置整组的状态（放到下一帧、只认最后一次），
-        // 否则它内部的移入 / 移出处理会把刚设好的高亮冲掉，两张图状态不一致。
-        const later = (name) => scheduleFocus(group, name);
-        chart.on("mouseover", { componentType: "series" }, (event) => later(event.seriesName));
-        chart.on("mouseout", { componentType: "series" }, () => later(null));
-        // 图例悬停、主机卡片悬停都是派发带 seriesName 的 highlight / downplay 动作；
-        // 轴提示派发的是不带 seriesName 的成批动作，忽略（emphasis 已关，它本来也不再改变线的样子）
-        chart.on("highlight", (event) => { if (event && event.seriesName != null) later(event.seriesName); });
-        chart.on("downplay", (event) => { if (event && event.seriesName != null) later(null); });
-        // 鼠标直接从线上移出图（没经过空白处），也让整组恢复
-        chart.getZr().on("globalout", () => later(null));
-      }
-    }
-    chart.setOption({
+    const option = {
       backgroundColor: "transparent",
       textStyle: { fontFamily: theme.mono },
       tooltip,
@@ -158,7 +155,7 @@
       legend: { show: series.length > 1, type: "plain", top: 0, right: 0, icon: LEGEND_LINE, itemWidth: 14, itemHeight: 2, itemGap: 20,
         data: series.map((s) => ({ name: s.name, icon: s.dashed ? LEGEND_DASH : LEGEND_LINE })),
         textStyle: { color: theme.text, fontSize: 11.5, fontFamily: theme.mono }, pageIconColor: theme.text, pageTextStyle: { color: theme.text, fontFamily: theme.mono } },
-      grid: { left: 40, right: 18, top: gridTop(rows), bottom: 26 },  // 右边留出半个刻度字宽，末端的 "01:45" 不被裁
+      grid: { left: 40, right: 18, top: 26, bottom: 26 },  // 右边留出半个刻度字宽，末端的 "01:45" 不被裁
       // 跨零点的刻度写成"月-日"，不再出现孤零零的日期数字；轴标签用等宽数字
       xAxis: { type: "time", axisLine: { lineStyle: { color: theme.axis } }, axisTick: { show: true, length: 3, lineStyle: { color: theme.axis } }, splitLine: { show: false },
         axisLabel: { color: theme.text, fontFamily: theme.mono, fontSize: 11, margin: 10, hideOverlap: true, alignMaxLabel: "right", formatter: { year: "{yyyy}", month: "{MM}-{dd}", day: "{MM}-{dd}", hour: "{HH}:{mm}", minute: "{HH}:{mm}", second: "{HH}:{mm}:{ss}", millisecond: "{HH}:{mm}:{ss}" } } },
@@ -180,7 +177,10 @@
         itemStyle: s.color ? { color: s.color } : undefined,
         data: s.points.map((p) => [p[0] * 1000, p[1]]),
       })),
-    });
+    };
+    if (chart._draft) chart.prepare = (node, instance) => prepareLine(node, instance, option, opts);
+    else prepareLine(dom, chart, option, opts);
+    chart.setOption(option);
     return chart;
   }
 
