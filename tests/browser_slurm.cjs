@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
+const { moduleScripts } = require('./frontend_scripts.cjs');
 const web = path.resolve(__dirname, '../web');
 
 (async () => {
@@ -83,7 +84,10 @@ const web = path.resolve(__dirname, '../web');
           },
         };
       }, { locale, theme });
-      for (const name of ['refresh.js', 'components.js', 'modules.js', 'home.js', 'slurm.js']) await page.addScriptTag({ path: path.join(web, 'js', name) });
+      for (const name of ['refresh.js', 'components.js', 'modules.js', 'home.js', ...moduleScripts('slurm')]) {
+        await page.addScriptTag({ path: path.join(web, 'js', name) });
+      }
+      assert.deepEqual(await page.evaluate(() => Object.keys(SlurmUI).sort()), ['homeCard', 'href', 'render', 'site']);
       await page.evaluate(() => {
         SlurmUI.site.clusters = window.clusters;
         window.draw = async (tab, id, soft = false) => {
@@ -739,11 +743,17 @@ const web = path.resolve(__dirname, '../web');
       // Nothing stray under the strip (an empty slot once came out as the word "null").
       assert.doesNotMatch(await card.textContent(), /null|undefined/);
       assert.deepEqual(await card.locator('.home-body').evaluate(body => [...body.childNodes].filter(node => node.nodeType !== 1).map(node => node.textContent)), []);
-      await page.evaluate(() => { API.slurmOverview = async () => { throw new Error('offline'); }; });
+      await page.evaluate(() => {
+        SlurmUI.site.clusters = window.clusters;
+        const real = API.slurmOverview;
+        API.slurmOverview = async id => { if (id === 'two') throw new Error('offline'); return real(id); };
+      });
       card = await home();
-      assert.match(await card.locator('.slurm-home-cluster').textContent(), locale === 'zh' ? /快照读取失败/ : /Unable to read snapshot/);
-      assert.equal(await card.locator('.home-status .pai-chip.bad').count(), 1);
-      assert.equal(await card.locator('.home-strip').count(), 0);
+      assert.match(await card.locator('.slurm-home-cluster').last().textContent(), locale === 'zh' ? /快照读取失败/ : /Unable to read snapshot/);
+      assert.equal(await card.locator('.slurm-home-cluster .pai-chip.bad').count(), 1);
+      assert.equal(await card.locator('.home-strip').count(), 1);
+      await page.evaluate(() => { API.slurmOverview = async () => { throw new Error('offline'); }; });
+      await assert.rejects(home, /offline/);
       assert.deepEqual(errors, []);
       console.log(`PASS ${locale} ${theme} ${width}px: topology, job board, job filters, safe text, per-card history, finished jobs, ranking, doc links, pinned heatmap, optional tabs and selected cluster`);
       await page.close();
