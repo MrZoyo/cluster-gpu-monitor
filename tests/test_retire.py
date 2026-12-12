@@ -1,7 +1,7 @@
 """退役过滤测试：status=retired 的主机/集群不下发给网页（DB 行仍在，历史保留）。"""
 from types import SimpleNamespace
 
-from gpumon.api.routes import _drop_retired, _retired_inventory_host_keys
+from gpumon.api.routes import _drop_retired, _inactive_host_keys
 
 
 def _topo():
@@ -62,7 +62,7 @@ def test_all_active_unchanged():
     assert out == topo
 
 
-def test_retired_host_keys_inherit_cluster_retirement(monkeypatch):
+def test_inactive_host_keys_inherit_cluster_retirement(monkeypatch):
     inventory = SimpleNamespace(clusters=[
         SimpleNamespace(
             status="retired",
@@ -79,4 +79,4 @@ def test_retired_host_keys_inherit_cluster_retirement(monkeypatch):
     ])
     monkeypatch.setattr("gpumon.api.routes.load_inventory", lambda: inventory)
 
-    assert _retired_inventory_host_keys() == {"cluster-retired", "host-retired"}
+    assert _inactive_host_keys() == {"cluster-retired", "host-retired", "planned"}

@@ -16,3 +16,10 @@ def host_health(row: dict, now: int, base_interval: int = 30,
     if state in ("slow", "timeout", "recovering") or (row.get("gpu_poll_interval_s") or base_interval) > base_interval:
         return True, "overloaded"
     return True, "online"
+
+
+def current_gpu_sample(status: dict, ts: int | None, online: bool, now: int, max_age: int) -> bool:
+    """A recent sample for a card missing from the last successful probe is still historical."""
+    return (online and ts is not None and 0 <= now - ts <= max_age
+            and status.get("metrics_ok") != 0
+            and (status.get("metrics_ok") is None or ts == status.get("last_ok_ts")))

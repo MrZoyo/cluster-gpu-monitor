@@ -171,3 +171,15 @@ def test_missing_metric_keeps_its_own_denominator_across_rollups(tmp_path, confi
         row = store.get_avg(window,'gpu','util_gpu',now=base+7200)[0]
         assert row['avg'] == round(expected,1)
     assert store.write_conn().execute('SELECT SUM(n) FROM rollup_gpu_5m').fetchone()[0] == 3
+
+
+def test_current_users_require_same_card_in_latest_probe(tmp_path, configured):
+    store = make_store(tmp_path)
+    store.record_round(1000, [observed(1000)])
+    assert store.get_users_current(now=1001)[0]["username"] == "alice"
+    assert store.get_users_current(now=1001, excluded_host_keys={"test"}) == []
+    replacement = observed(1030)
+    replacement.gpus[0].uuid = "GPU-new"
+    replacement.procs = []
+    store.record_round(1030, [replacement])
+    assert store.get_users_current(now=1031) == []

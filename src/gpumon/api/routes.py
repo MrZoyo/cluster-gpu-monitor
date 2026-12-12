@@ -13,6 +13,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 from ..config import load_inventory, load_settings
+from ..health import current_gpu_sample
 from ..db.store import WINDOWS, current_sample_max_age_s
 from .deps import (
     get_store,
@@ -93,7 +94,7 @@ def _inventory_ui_meta() -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
         }
         for h in c.hosts:
             hosts[h.key] = {
-                "status": h.status,
+                "status": h.status if c.status == "active" or h.status == "retired" else c.status,
                 **_localized_api_fields("note", h.note),
                 "vendor": h.vendor,
                 "meta": h.meta,
@@ -149,14 +150,14 @@ def _drop_retired(topo: list[dict], cluster_meta: dict[str, dict],
     return out
 
 
-def _retired_inventory_host_keys() -> set[str]:
-    """集群或主机任一层标 retired，都视为该主机已退役。"""
+def _inactive_host_keys() -> set[str]:
+    """Exclude both planned and retired hosts, including inherited cluster status."""
     inv = load_inventory()
     return {
         host.key
         for cluster in inv.clusters
         for host in cluster.hosts
-        if cluster.status == "retired" or host.status == "retired"
+        if cluster.status != "active" or host.status != "active"
     }
 
 
@@ -377,7 +378,7 @@ def overview(window: str = Query("24h")):
                 "status": "active", "note": None, "note_i18n": None, "meta": {},
             })
             st = status_by_host.get(h["key"], {})
-            host_online = st.get("online", False)
+            host_online = h_meta["status"] == "active" and st.get("online", False)
             sys_row = snap["hosts"].get(h["id"])
             if sys_row and (not host_online or not 0 <= now - sys_row["ts"] <= sample_max_age_s):
                 sys_row = None
@@ -387,10 +388,8 @@ def overview(window: str = Query("24h")):
                 # 主机离线时，快照里的最后一条样本已陈旧，不能当作实时值下发。
                 # 否则会误导"卡还在被占用"，并污染下面的当前均值/满载数/热点榜。
                 last_row = snap["gpus"].get(gid)
-                now_row = last_row if host_online and st.get("metrics_ok") != 0 else None
-                if now_row and (not 0 <= now - now_row["ts"] <= sample_max_age_s or
-                                (st.get("metrics_ok") is not None and now_row["ts"] != st.get("last_ok_ts"))):
-                    now_row = None
+                now_row = last_row if last_row and current_gpu_sample(
+                    st, last_row["ts"], host_online, now, sample_max_age_s) else None
                 util_now = now_row["util_gpu"] if now_row else None
                 # 近期(10min)平滑值：卡片大字/底色的实际显示值；离线同 now 一样置空。
                 util_recent = recent_by_gpu.get(gid) if now_row else None
@@ -439,7 +438,7 @@ def overview(window: str = Query("24h")):
                 "key": h["key"], "display_name": h["display_name"],
                 "status": h_meta["status"], "note": h_meta["note"],
                 "note_i18n": h_meta["note_i18n"], "meta": h_meta["meta"],
-                "gpu_count": h["gpu_count"], "online": st.get("online", False),
+                "gpu_count": h["gpu_count"], "online": host_online,
                 "gpus_seen": st.get("gpus_seen"), "consec_fail": st.get("consec_fail", 0),
                 "last_error": st.get("last_error"),
                 "health": st.get("health", "unknown"),
@@ -531,7 +530,7 @@ def users_top(window: str = Query("24h"),
               cluster: str | None = Query(None)):
     window = valid_window(window)
     by = valid_user_sort(by)
-    excluded = tuple(sorted(_retired_inventory_host_keys()))
+    excluded = tuple(sorted(_inactive_host_keys()))
     items = _get_users_top(
         get_store(), window, by, limit, cluster, excluded,
     )
@@ -546,7 +545,7 @@ def users_ranking(window: str = Query("24h")):
     """全局用户占用排行：同 username 跨设备聚合，按设备拆分 gpu_hours（堆叠条用）。
     退役机器(status=retired)彻底移除，其 GPU·h 不计入合计。"""
     window = valid_window(window)
-    excluded = tuple(sorted(_retired_inventory_host_keys()))
+    excluded = tuple(sorted(_inactive_host_keys()))
     limit = load_settings().web.ranking_user_limit
     data = _get_users_ranking(get_store(), window, excluded, limit)
 
@@ -565,7 +564,7 @@ def users_ranking(window: str = Query("24h")):
 
 @router.get("/users/current")
 def users_current():
-    items = get_store().get_users_current()
+    items = get_store().get_users_current(excluded_host_keys=_inactive_host_keys())
     for it in items:
         it["username"] = mask_username(it["username"])
     return {"items": items}
@@ -638,7 +637,7 @@ def collector_status():
                 "consec_fail": 0,
                 "last_error": None,
                 "online": False,
-                "status": h.status,
+                "status": host_meta[h.key]["status"],
                 **_localized_api_fields("note", h.note),
                 "meta": h.meta,
             })

@@ -1,11 +1,7 @@
-"""存储层（DB 抽象）。
+"""SQLite connection lifecycle, schema, topology and sample writes.
 
-职责：建库、同步拓扑、写一轮采样、以及给 API 用的所有查询。
-把 DB 细节集中在这里，API/前端不直接碰 SQL —— 将来迁 TimescaleDB 只改本文件。
-
-并发模型：采集器是唯一写者（单线程循环），持有一个持久写连接；
-查询为只读，每次开新连接（FastAPI 同步路由在线程池执行，互不干扰）。
-SQLite 开 WAL，读写不互相阻塞。
+Store is the public facade. Query modules consume a short-lived connection
+and explicit configuration, including the cadence used for legacy samples.
 """
 from __future__ import annotations
 
@@ -17,20 +13,11 @@ from pathlib import Path
 
 from ..config import db_path, load_inventory, load_settings
 from ..models import ProbeResult
-from ..health import host_health
+from . import snapshot, usage
+from .metrics import WINDOWS
+from .usage import USER_TOP_SORTS
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-
-# 时间窗 → 秒
-WINDOWS: dict[str, int] = {
-    "12h": 12 * 3600,
-    "24h": 24 * 3600,
-    "48h": 48 * 3600,
-    "72h": 72 * 3600,
-    "1w": 7 * 24 * 3600,
-    "2w": 14 * 24 * 3600,
-    "1m": 30 * 24 * 3600,
-}
 
 # metric → (rollup 表的均值列, 最大值列或 None)
 _METRIC_COLS: dict[str, tuple[str, str | None]] = {
@@ -54,7 +41,6 @@ _SCOPE_GROUP: dict[str, str | None] = {
 # Store 仍保留独立校验，避免脚本或将来的非 HTTP 调用绕过边界。
 METRICS = tuple(_METRIC_COLS)
 SCOPES = tuple(_SCOPE_GROUP)
-USER_TOP_SORTS = ("gpu_hours", "mem_gb_peak")
 
 
 class _ClosingConnection(sqlite3.Connection):
@@ -323,105 +309,25 @@ class Store:
             out.append(d)
         return out
 
-    # ---- 查询：实时快照 -----------------------------------------------------
     def get_snapshot(self) -> dict:
-        """每卡最近一条 sample_gpu + 每机最近 sample_host + 每卡当前进程。
-
-        实现要点 —— 别改回 `GROUP BY` 写法：事实表是 WITHOUT ROWID、主键
-        `(gpu_id, ts)` / `(host_id, ts)`，所以「某实体的最后一条」用
-        `WHERE id=? ORDER BY ts DESC LIMIT 1` 直接走主键**尾部 seek**，O(log N)。
-
-        早期版本写成 `JOIN (SELECT id, MAX(ts) ... GROUP BY id)`，那是**全表扫 +
-        临时 B-tree**，代价随库大小线性增长：610MB 库（sample_gpu 5.3M 行、
-        sample_proc 3.9M 行）上单这一条要 18 秒，三条合计约 30 秒，而 /api/overview
-        每次刷新都调本函数 → 网页整体 50s+ 打不开。实体只有几十个（卡 72、机 9），
-        逐个 seek 总耗时约 35ms，比一次全表扫快三个数量级。
-        """
         with self.connect() as conn:
-            gpu_ids = [r[0] for r in conn.execute("SELECT id FROM gpu_card")]
-            host_ids = [r[0] for r in conn.execute("SELECT id FROM host")]
-
-            gpus: dict[int, dict] = {}
-            for gid in gpu_ids:
-                row = conn.execute(
-                    "SELECT gpu_id, ts, util_gpu, util_mem, mem_used_mib, temp_c, power_w "
-                    "FROM sample_gpu WHERE gpu_id=? ORDER BY ts DESC LIMIT 1", (gid,)
-                ).fetchone()
-                if row is not None:
-                    gpus[gid] = dict(row)
-
-            hosts: dict[int, dict] = {}
-            for hid in host_ids:
-                row = conn.execute(
-                    "SELECT host_id, ts, ncpu, load1, load5, load15, cpu_util_pct, "
-                    "mem_total_mib, mem_avail_mib, mem_used_mib "
-                    "FROM sample_host WHERE host_id=? ORDER BY ts DESC LIMIT 1", (hid,)
-                ).fetchone()
-                if row is not None:
-                    hosts[hid] = dict(row)
-
-            # 进程必须属于该卡最新 GPU 样本的同一轮。没有进程的轮次不会写 sample_proc；
-            # 若独立取 sample_proc 的 MAX(ts)，任务退出后就会把上一轮进程永久当成当前进程。
-            procs_by_gpu: dict[int, list] = {}
-            for gid, gpu_sample in gpus.items():
-                rows = conn.execute(
-                    "SELECT gpu_id, pid, username, comm, mem_used_mib FROM sample_proc "
-                    "WHERE gpu_id=? AND ts=?", (gid, gpu_sample["ts"])
-                ).fetchall()
-                if rows:
-                    procs_by_gpu[gid] = [dict(r) for r in rows]
-
-        return {"gpus": gpus, "hosts": hosts, "procs": procs_by_gpu}
+            conn.execute("BEGIN")
+            return snapshot.get_snapshot(conn)
 
     def get_gpu_sample_times(self) -> dict[int, int]:
-        """Latest GPU timestamps through indexed seeks; no process or host samples."""
         with self.connect() as conn:
-            gpu_ids = [r[0] for r in conn.execute("SELECT id FROM gpu_card")]
-            times = {}
-            for gid in gpu_ids:
-                row = conn.execute(
-                    "SELECT ts FROM sample_gpu WHERE gpu_id=? ORDER BY ts DESC LIMIT 1",
-                    (gid,),
-                ).fetchone()
-                if row is not None:
-                    times[gid] = row[0]
-        return times
+            return snapshot.get_gpu_sample_times(conn)
 
-    # ---- 查询：近期利用率（卡片大字/底色用） -------------------------------
     def get_util_recent(self, now: int | None = None, window_s: int = 600,
                         idle_eps: float = 5.0, idle_streak: int = 3) -> dict[int, float]:
-        """每卡「近期利用率」：最近 window_s 秒 util_gpu 的均值。
-
-        用于卡片大字/底色，抹平训练步之间 0/100 的瞬时抖动。附一条「置零」规则：
-        最近 idle_streak 个样本全部 ≤ idle_eps 时直接归 0——否则任务刚停时 10 分钟
-        均值仍挂着高位（下降沿迟滞），会误显示"卡还在用"。
-
-        直接读原始 sample_gpu（永远最新鲜，不依赖 rollup）。返回 {gpu_id: 近期值}；
-        窗口内无样本的卡不出现，调用方按缺省=None 处理。离线主机的置空由调用方负责
-        （这里只按样本算，不看在线状态）。
-        """
-        now = int(now or time.time())
-        since = now - window_s
         with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT s.gpu_id, s.util_gpu, COALESCE(w.seconds,?) AS weight FROM sample_gpu s "
-                "LEFT JOIN sample_weight w ON w.gpu_id=s.gpu_id AND w.ts=s.ts "
-                "WHERE s.ts >= ? AND s.ts < ? ORDER BY s.gpu_id, s.ts",
-                (load_settings().collector.poll_interval_s, since, now),
-            ).fetchall()
-        by_gpu: dict[int, list[tuple[int, float]]] = {}
-        for r in rows:
-            if r["util_gpu"] is None:   # nvidia-smi 偶尔 N/A，跳过不参与均值/置零判定
-                continue
-            by_gpu.setdefault(r["gpu_id"], []).append((r["util_gpu"], r["weight"]))
-        out: dict[int, float] = {}
-        for gid, utils in by_gpu.items():
-            tail = utils[-idle_streak:]   # 已按 ts 升序，尾部即最近几次
-            if len(tail) >= idle_streak and all(u <= idle_eps for u, _ in tail):
-                out[gid] = 0.0
-            else:
-                out[gid] = round(sum(u*w for u, w in utils) / sum(w for _, w in utils), 1)
-        return out
+            return snapshot.get_util_recent(conn, load_settings().collector.poll_interval_s,
+                                            now, window_s, idle_eps, idle_streak)
+
+    def get_collector_status(self, online_window_s: int | None = None, now: int | None = None) -> list[dict]:
+        with self.connect() as conn:
+            return snapshot.get_collector_status(conn, load_settings().collector.poll_interval_s,
+                                                 online_window_s, now)
 
     # ---- 查询：时间窗加权平均 ----------------------------------------------
     def get_avg(self, window: str, scope: str, metric: str, now: int | None = None) -> list[dict]:
@@ -553,205 +459,24 @@ class Store:
             rows = conn.execute(sql, params).fetchall()
         return [[r["b"], round(r["v"], 1) if r["v"] is not None else None] for r in rows]
 
-    # ---- 查询：使用人 -------------------------------------------------------
     def get_users_top(self, window: str, by: str = "gpu_hours", limit: int = 20,
                       cluster_key: str | None = None, now: int | None = None,
                       excluded_host_keys: Collection[str] | None = None) -> list[dict]:
-        if window not in WINDOWS:
-            raise ValueError(f"未知窗口: {window}")
-        if by not in USER_TOP_SORTS:
-            raise ValueError(f"未知排序字段: {by}")
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
-            raise ValueError("limit 必须是 1..100 的整数")
-        now = int(now or time.time())
-        win = WINDOWS[window]
-        since = now - win
-        interval = load_settings().collector.poll_interval_s
-        # 同一用户可能在同一卡同一轮出现多个 PID；GPU·小时按用户/卡/轮次去重。
-        # 不同用户共享同一卡时仍各计完整时长，是否分摊属于独立的产品口径。
-        order = "gpu_hours DESC" if by == "gpu_hours" else "mem_gb_peak DESC"
-        excluded = sorted(set(excluded_host_keys or ()))
-        join = filt = ""
-        params: list = [since, now]
-        if cluster_key or excluded:
-            join = ("JOIN gpu_card g ON g.id=p.gpu_id JOIN host h ON h.id=g.host_id "
-                    "JOIN cluster c ON c.id=h.cluster_id")
-        filters = []
-        if cluster_key:    # 按集群过滤（集群视图用）
-            filters.append("c.key = ?")
-            params.append(cluster_key)
-        if excluded:
-            filters.append(f"h.key NOT IN ({','.join('?' for _ in excluded)})")
-            params.extend(excluded)
-        if filters:
-            filt = "AND " + " AND ".join(filters)
-        params.extend([interval, limit])
-        sql = f"""
-            WITH occupied AS (
-                SELECT p.username AS username, p.gpu_id AS gpu_id, p.ts AS ts,
-                       MAX(p.mem_used_mib) AS mem_used_mib
-                FROM sample_proc p {join}
-                WHERE p.ts >= ? AND p.ts < ? AND p.username IS NOT NULL
-                      AND p.mem_used_mib > 0 {filt}
-                GROUP BY p.username, p.gpu_id, p.ts
-            )
-            SELECT username,
-                   SUM(COALESCE((SELECT w.seconds FROM sample_weight w WHERE w.gpu_id=occupied.gpu_id AND w.ts=occupied.ts), ?)) / 3600.0 AS gpu_hours,
-                   COUNT(DISTINCT gpu_id) AS distinct_gpus,
-                   MAX(mem_used_mib)/1024.0 AS mem_gb_peak
-            FROM occupied
-            GROUP BY username ORDER BY {order} LIMIT ?
-        """
         with self.connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
-        return [{"username": r["username"], "gpu_hours": round(r["gpu_hours"], 1),
-                 "distinct_gpus": r["distinct_gpus"], "mem_gb_peak": round(r["mem_gb_peak"] or 0, 1)}
-                for r in rows]
+            return usage.get_users_top(conn, load_settings().collector.poll_interval_s, window,
+                                       by, limit, cluster_key, now, excluded_host_keys)
 
-    def get_users_current(self, now: int | None = None,
-                          freshness_s: int | None = None) -> list[dict]:
-        now = int(now or time.time())
-        freshness_s = freshness_s if freshness_s is not None else current_sample_max_age_s()
-        snap = self.get_snapshot()
+    def get_users_current(self, now: int | None = None, freshness_s: int | None = None,
+                          excluded_host_keys: Collection[str] = ()) -> list[dict]:
+        if freshness_s is None:
+            freshness_s = current_sample_max_age_s()
         with self.connect() as conn:
-            rows = conn.execute("""
-                SELECT g.id,p.metrics_ok,p.apps_ok,p.last_heartbeat_ts,s.last_try_ts
-                FROM gpu_card g JOIN host_probe_state p ON p.host_id=g.host_id
-                LEFT JOIN collector_status s ON s.host_id=g.host_id
-            """).fetchall()
-        unavailable = {r["id"] for r in rows if r["metrics_ok"] == 0 or r["apps_ok"] == 0 or
-                       not host_health(dict(r), now, load_settings().collector.poll_interval_s)[0]}
-        agg: dict[str, dict] = {}
-        for gpu_id, procs in snap["procs"].items():
-            gpu_sample = snap["gpus"].get(gpu_id)
-            if gpu_id in unavailable or gpu_sample is None or not 0 <= now - gpu_sample["ts"] <= freshness_s:
-                continue
-            for p in procs:
-                if (p["mem_used_mib"] or 0) <= 0:
-                    continue
-                u = p["username"] or "?"
-                a = agg.setdefault(u, {"username": u, "gpus": set(), "mem_mib": 0})
-                a["gpus"].add(gpu_id)
-                a["mem_mib"] += p["mem_used_mib"] or 0
-        out = [{"username": a["username"], "distinct_gpus": len(a["gpus"]),
-                "mem_gb": round(a["mem_mib"] / 1024.0, 1)} for a in agg.values()]
-        out.sort(key=lambda x: x["mem_gb"], reverse=True)
-        return out
+            return usage.get_users_current(conn, load_settings().collector.poll_interval_s,
+                                           int(now if now is not None else time.time()),
+                                           freshness_s, excluded_host_keys)
 
     def get_users_ranking(self, window: str, now: int | None = None,
-                          excluded_host_keys: Collection[str] | None = None,
-                          limit: int = 200) -> dict:
-        """用户占用排行：同 username 跨机器聚合，并按机器(设备)拆分 gpu_hours，
-        供前端堆叠条形图（不同颜色=不同设备）。"""
-        if window not in WINDOWS:
-            raise ValueError(f"未知窗口: {window}")
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
-            raise ValueError("limit 必须是 1..1000 的整数")
-        now = int(now or time.time())
-        win = WINDOWS[window]
-        since = now - win
-        interval = load_settings().collector.poll_interval_s
-        excluded = sorted(set(excluded_host_keys or ()))
-        excluded_sql = ""
-        excluded_params: list[str] = []
-        if excluded:
-            excluded_sql = f"AND h.key NOT IN ({','.join('?' for _ in excluded)})"
-            excluded_params = excluded
-        sql = f"""
-            WITH occupied AS (
-                SELECT p.username AS username, p.gpu_id AS gpu_id, p.ts AS ts,
-                       h.id AS host_id, h.key AS host_key
-                FROM sample_proc p
-                JOIN gpu_card g ON g.id=p.gpu_id
-                JOIN host h ON h.id=g.host_id
-                WHERE p.ts >= ? AND p.ts < ? AND p.username IS NOT NULL
-                      AND p.mem_used_mib > 0
-                      {excluded_sql}
-                GROUP BY p.username, p.gpu_id, p.ts, h.id, h.key
-            ), by_user_host AS (
-                SELECT username, host_id, host_key,
-                       SUM(COALESCE((SELECT w.seconds FROM sample_weight w WHERE w.gpu_id=occupied.gpu_id AND w.ts=occupied.ts), ?)) / 3600.0 AS gpu_hours
-                FROM occupied
-                GROUP BY username, host_id, host_key
-            ), user_totals AS (
-                SELECT username, SUM(gpu_hours) AS total
-                FROM by_user_host
-                GROUP BY username
-            ), selected_users AS (
-                SELECT username, total, COUNT(*) OVER() AS total_users
-                FROM user_totals
-                ORDER BY total DESC, username
-                LIMIT ?
-            )
-            SELECT b.username, b.host_key, b.gpu_hours,
-                   s.total, s.total_users
-            FROM selected_users s
-            JOIN by_user_host b ON b.username=s.username
-            ORDER BY s.total DESC, s.username, b.host_key
-        """
+                          excluded_host_keys: Collection[str] | None = None, limit: int = 200) -> dict:
         with self.connect() as conn:
-            rows = conn.execute(
-                sql,
-                (since, now, *excluded_params, interval, limit),
-            ).fetchall()
-            machine_filter = ""
-            machine_params: list[str] = []
-            if excluded:
-                machine_filter = f"WHERE h.key NOT IN ({','.join('?' for _ in excluded)})"
-                machine_params = excluded
-            machines = [{"key": r["key"], "name": r["display_name"], "cluster_key": r["cluster_key"]}
-                        for r in conn.execute(
-                            f"""SELECT h.key, h.display_name, c.key as cluster_key
-                               FROM host h LEFT JOIN cluster c ON c.id = h.cluster_id
-                               {machine_filter}
-                               ORDER BY h.sort_order, h.id""", machine_params)]
-        users: dict[str, dict] = {}
-        for r in rows:
-            u = users.setdefault(r["username"],
-                                 {"username": r["username"], "total": 0.0, "by_machine": {}})
-            u["by_machine"][r["host_key"]] = round(r["gpu_hours"], 1)
-            u["total"] += r["gpu_hours"]
-        out = sorted(users.values(), key=lambda x: x["total"], reverse=True)
-        for u in out:
-            u["total"] = round(u["total"], 1)
-        total_users = rows[0]["total_users"] if rows else 0
-        return {
-            "window": window,
-            "machines": machines,
-            "users": out,
-            "total_users": total_users,
-            "returned_users": len(out),
-            "truncated": total_users > len(out),
-            "limit": limit,
-        }
-
-    # ---- 查询：采集状态 -----------------------------------------------------
-    def get_collector_status(self, online_window_s: int | None = None, now: int | None = None) -> list[dict]:
-        now = int(now or time.time())
-        with self.connect() as conn:
-            rows = conn.execute("""
-                SELECT h.key, h.display_name, h.gpu_count,
-                       s.last_try_ts, s.last_ok_ts, s.gpus_seen, s.consec_fail, s.last_error,
-                       p.last_heartbeat_ts,p.last_gpu_try_ts,p.gpu_status,p.gpu_elapsed_s,
-                       p.apps_ok,p.metrics_ok,p.gpu_poll_interval_s,p.next_gpu_try_ts,p.fast_successes,p.vendor
-                FROM host h LEFT JOIN collector_status s ON s.host_id=h.id
-                LEFT JOIN host_probe_state p ON p.host_id=h.id
-                ORDER BY h.sort_order, h.id
-            """).fetchall()
-        out = []
-        for r in rows:
-            last_ok = r["last_ok_ts"]
-            online, health = host_health(dict(r), now, load_settings().collector.poll_interval_s,
-                                         window_s=online_window_s)
-            out.append({
-                "key": r["key"], "display_name": r["display_name"],
-                "gpus_expected": r["gpu_count"], "gpus_seen": r["gpus_seen"],
-                "last_ok_ts": last_ok, "last_try_ts": r["last_try_ts"],
-                "consec_fail": r["consec_fail"] or 0, "last_error": r["last_error"],
-                "online": online,
-                "health": health,
-                **{k: r[k] for k in ("last_heartbeat_ts", "last_gpu_try_ts", "gpu_status",
-                    "gpu_elapsed_s", "apps_ok", "metrics_ok", "gpu_poll_interval_s", "next_gpu_try_ts",
-                    "fast_successes", "vendor")},
-            })
-        return out
+            return usage.get_users_ranking(conn, load_settings().collector.poll_interval_s,
+                                           window, now, excluded_host_keys, limit)

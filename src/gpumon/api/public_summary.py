@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 
 from ..config import load_settings
 from ..db.store import current_sample_max_age_s
-from ..health import host_health
+from ..health import current_gpu_sample, host_health
 from .deps import get_store
 from .query_control import bounded_query
 from .routes import _topology_with_inventory_placeholders
@@ -98,9 +98,7 @@ def _render(snapshot: dict, now: int) -> dict:
         indices, models, timestamps, utilization = [], [], [], []
         for gpu in host["gpus"]:
             ts = gpu["sampled_at"]
-            fresh = (online and host.get("metrics_ok") != 0 and ts is not None and
-                     0 <= now - ts <= snapshot["sample_max_age_s"] and
-                     (host.get("metrics_ok") is None or ts == host.get("last_ok_ts")))
+            fresh = current_gpu_sample(host, ts, online, now, snapshot["sample_max_age_s"])
             value = gpu["util_recent_pct"] if fresh else None
             if isinstance(value, float) and value.is_integer():
                 value = int(value)
