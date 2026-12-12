@@ -6,7 +6,6 @@ SQLite 同步查询在线程池里跑正合适。返回 JSON，时间一律 epoc
 from __future__ import annotations
 
 from copy import deepcopy
-from functools import lru_cache
 import time
 
 from fastapi import APIRouter, Query
@@ -25,6 +24,7 @@ from .deps import (
     valid_window,
 )
 from .query_control import bounded_query
+from .stats_cache import CACHES
 
 router = APIRouter(prefix="/api")
 
@@ -161,118 +161,13 @@ def _inactive_host_keys() -> set[str]:
     }
 
 
-def _cache_as_of(now: int | None = None) -> int | None:
-    ttl = load_settings().web.stats_cache_ttl_s
-    if ttl == 0:
-        return None
-    current = int(now or time.time())
-    return current - current % ttl
-
-
-@lru_cache(maxsize=64)
-def _cached_avg(store, window: str, scope: str, metric: str, as_of: int):
-    return store.get_avg(window, scope, metric, now=as_of)
-
-
-@lru_cache(maxsize=16)
-def _cached_overview_averages(store, window: str, as_of: int):
-    return store.get_overview_averages(window, now=as_of)
-
-
-@lru_cache(maxsize=32)
-def _cached_avg_multi(store, scope: str, metric: str, as_of: int):
-    return store.get_avg_multi(scope, metric, now=as_of)
-
-
-@lru_cache(maxsize=128)
-def _cached_series(store, scope: str, entity_id: int | None, metric: str,
-                   window: str, as_of: int):
-    return store.get_series(scope, entity_id, metric, window, now=as_of)
-
-
-@lru_cache(maxsize=64)
-def _cached_users_top(store, window: str, by: str, limit: int,
-                      cluster_key: str | None, excluded: tuple[str, ...], as_of: int):
-    return store.get_users_top(
-        window,
-        by=by,
-        limit=limit,
-        cluster_key=cluster_key,
-        excluded_host_keys=excluded,
-        now=as_of,
-    )
-
-
-@lru_cache(maxsize=32)
-def _cached_users_ranking(store, window: str, excluded: tuple[str, ...],
-                          limit: int, as_of: int):
-    return store.get_users_ranking(
-        window,
-        excluded_host_keys=excluded,
-        limit=limit,
-        now=as_of,
-    )
-
-
 def _get_avg(store, window: str, scope: str, metric: str, now: int | None = None):
-    as_of = _cache_as_of(now)
-    if as_of is None:
-        return store.get_avg(window, scope, metric, now=now)
-    return _cached_avg(store, window, scope, metric, as_of)
-
-
-def _get_avg_multi(store, scope: str, metric: str):
-    as_of = _cache_as_of()
-    if as_of is None:
-        return store.get_avg_multi(scope, metric)
-    return _cached_avg_multi(store, scope, metric, as_of)
-
-
-def _get_series(store, scope: str, entity_id: int | None,
-                metric: str, window: str):
-    as_of = _cache_as_of()
-    if as_of is None:
-        return store.get_series(scope, entity_id, metric, window)
-    return _cached_series(store, scope, entity_id, metric, window, as_of)
-
-
-def _get_users_top(store, window: str, by: str, limit: int,
-                   cluster_key: str | None, excluded: tuple[str, ...]):
-    as_of = _cache_as_of()
-    if as_of is None:
-        return store.get_users_top(
-            window,
-            by=by,
-            limit=limit,
-            cluster_key=cluster_key,
-            excluded_host_keys=excluded,
-        )
-    return deepcopy(
-        _cached_users_top(store, window, by, limit, cluster_key, excluded, as_of)
-    )
-
-
-def _get_users_ranking(store, window: str, excluded: tuple[str, ...], limit: int):
-    as_of = _cache_as_of()
-    if as_of is None:
-        return store.get_users_ranking(
-            window,
-            excluded_host_keys=excluded,
-            limit=limit,
-        )
-    return deepcopy(_cached_users_ranking(store, window, excluded, limit, as_of))
+    return CACHES["avg"].get(load_settings().web, store.get_avg, window, scope, metric, now=now)
 
 
 def _clear_stats_caches_for_tests() -> None:
-    for cached in (
-        _cached_avg,
-        _cached_avg_multi,
-        _cached_overview_averages,
-        _cached_series,
-        _cached_users_top,
-        _cached_users_ranking,
-    ):
-        cached.cache_clear()
+    for cache in CACHES.values():
+        cache.clear()
 
 
 def _topology_with_inventory_placeholders() -> tuple[list[dict], list[dict], dict[str, dict], dict[str, dict]]:
@@ -368,9 +263,8 @@ def overview(window: str = Query("24h")):
     now = int(time.time())
     topo, groups, cluster_meta, host_meta = _topology_with_inventory_placeholders()
     snap = store.get_snapshot()
-    as_of = _cache_as_of(now)
-    avg_list, global_avg = (store.get_overview_averages(window, now=now) if as_of is None
-                            else _cached_overview_averages(store, window, as_of))
+    avg_list, global_avg = CACHES["overview_averages"].get(
+        load_settings().web, store.get_overview_averages, window, now=now)
     avg_by_gpu = {a["gpu_id"]: a for a in avg_list}
     recent_by_gpu = store.get_util_recent(now=now)   # 卡片大字/底色用的近期(10min)平滑值
     status_by_host = {s["key"]: s for s in store.get_collector_status(now=now)}
@@ -510,7 +404,7 @@ def metrics_avg_multi(scope: str = Query("host"),
     metric = valid_metric(metric)
     store = get_store()
     return {"scope": scope, "metric": metric,
-            "windows": _get_avg_multi(store, scope, metric)}
+            "windows": CACHES["avg_multi"].get(load_settings().web, store.get_avg_multi, scope, metric)}
 
 
 @router.get("/metrics/series")
@@ -525,7 +419,7 @@ def metrics_series(scope: str = Query("gpu"),
     id = valid_series_id(scope, id)
     store = get_store()
     return {"scope": scope, "id": id, "metric": metric, "window": window,
-            "points": _get_series(store, scope, id, metric, window)}
+            "points": CACHES["series"].get(load_settings().web, store.get_series, scope, id, metric, window)}
 
 
 @router.get("/users/top")
@@ -537,9 +431,10 @@ def users_top(window: str = Query("24h"),
     window = valid_window(window)
     by = valid_user_sort(by)
     excluded = tuple(sorted(_inactive_host_keys()))
-    items = _get_users_top(
-        get_store(), window, by, limit, cluster, excluded,
-    )
+    # Mask only a response copy. Threads joining the same query share the result.
+    items = deepcopy(CACHES["users_top"].get(
+        load_settings().web, get_store().get_users_top, window, by=by, limit=limit,
+        cluster_key=cluster, excluded_host_keys=excluded))
     for it in items:
         it["username"] = mask_username(it["username"])
     return {"window": window, "by": by, "cluster": cluster, "items": items}
@@ -553,7 +448,9 @@ def users_ranking(window: str = Query("24h")):
     window = valid_window(window)
     excluded = tuple(sorted(_inactive_host_keys()))
     limit = load_settings().web.ranking_user_limit
-    data = _get_users_ranking(get_store(), window, excluded, limit)
+    data = deepcopy(CACHES["users_ranking"].get(
+        load_settings().web, get_store().get_users_ranking, window,
+        excluded_host_keys=excluded, limit=limit))
 
     # Store 已排除退役机器；路由只补充 UI 所需的 capacity_group。
     _, cluster_meta, _ = _inventory_ui_meta()

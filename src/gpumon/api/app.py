@@ -10,6 +10,7 @@ from fastapi import FastAPI
 
 from .. import __version__
 from ..config import CODE_ROOT, ROOT
+from . import diagnostics
 from .frontend import FrontendFiles
 from .routes import router
 from ..modules import MODULES
@@ -18,7 +19,7 @@ from .public_summary import router as public_router, SummaryService
 log = logging.getLogger(__name__)
 
 
-def create_app(*, enable_docs: bool = False) -> FastAPI:
+def create_app(*, enable_docs: bool = False, enable_query_stats: bool = False) -> FastAPI:
     docs_url = "/docs" if enable_docs else None
     openapi_url = "/openapi.json" if enable_docs else None
     redoc_url = "/redoc" if enable_docs else None
@@ -32,6 +33,8 @@ def create_app(*, enable_docs: bool = False) -> FastAPI:
     application.state.gpu_summary = SummaryService()
     application.include_router(public_router)
     application.include_router(router)
+    if enable_query_stats:
+        diagnostics.install(application)
     # 模块默认关闭：未在各自配置中明确启用时不注册它的任何路由（一律 404），启用后需重启 Web 生效。
     for module in MODULES:
         try:

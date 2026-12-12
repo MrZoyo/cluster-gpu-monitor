@@ -144,7 +144,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
     host = args.host or st.web.host
     port = args.port or st.web.port
     uvicorn.run(
-        create_app(enable_docs=st.web.enable_docs),
+        create_app(enable_docs=st.web.enable_docs, enable_query_stats=st.web.enable_query_stats),
         host=host,
         port=port,
         log_level="info",
