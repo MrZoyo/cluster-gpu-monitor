@@ -338,7 +338,9 @@ def run_once(cfg, store, client=None):
     # Derive from existing local snapshots only; this adds no cloud API calls.
     try:
         from .view import overview
-        store.record_cluster_usage(overview(store, cfg, time.time())["summary"], time.time(), 2 * cfg.degraded_interval_s)
+        data = overview(store, cfg, time.time(), summary_only=True)
+        store.record_cluster_usage(data["summary"], time.time(), 2 * cfg.degraded_interval_s)
+        store.save("_status", data["projection"])
     except (sqlite3.Error, ValueError):
         errors["cluster_history"] = "store_error"
         summary["ok"] = False

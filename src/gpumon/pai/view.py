@@ -38,8 +38,47 @@ def pod_metric_ids(observed, indices):
     return {}, False
 
 
-def overview(store, cfg, now):
-    sources = store.sources()
+def _status_settings(cfg):
+    return [cfg.account_id, cfg.region, cfg.workspace_id, cfg.quota_id,
+            cfg.stale_after_s, cfg.job_refresh_s, cfg.degraded_interval_s]
+
+
+def status(store, cfg, now):
+    """Use a collector projection until the first source, sample or mapping can change."""
+    rows = store.sources(("_status", "round"))
+    cached = rows.get("_status", {}).get("payload")
+    current = rows.get("round", {})
+    round_info = current.get("payload") or {}
+    if (cached and cached["settings"] == _status_settings(cfg)
+            and cached["computed_at"] <= now <= cached["valid_until"]
+            and cached["round_finished"] == round_info.get("finished_at")
+            and cached["round_state"] == current.get("state")):
+        # Source ages and scheduler cadence are live even between collector rounds.
+        for item in cached["sources"]:
+            if item["name"] == "round":
+                item.update(source_status(current, now, cfg.stale_after_s))
+            elif item["fetched_at"] is not None:
+                item["age_s"] = now - item["fetched_at"]
+        return {"enabled": True, "state": cached["state"], "sources": cached["sources"],
+                "summary": cached["summary"], "baremetal_notice": cfg.baremetal_notice,
+                "poll_interval_s": round_info.get("next_interval_s", cfg.poll_interval_s)}
+    # Older collectors, an in-progress round, or a stale source. Derive a fresh
+    # status without materializing the user list, job details or recent means.
+    result = overview(store, cfg, now, summary_only=True)
+    return {key: result[key] for key in ("enabled", "state", "sources", "summary",
+                                         "baremetal_notice", "poll_interval_s")}
+
+
+def overview(store, cfg, now, *, summary_only=False):
+    # sources() pins the WAL snapshot. New metric batches published during a
+    # request must not be joined to the previous request's topology.
+    with store.connect() as conn:
+        sources = store.sources(conn=conn)
+        observed_identity = sources.get("identity", {}).get("payload")
+        if observed_identity and observed_identity.get("AccountId") != cfg.account_id:
+            raise ValueError("PAI database belongs to a different account")
+        metrics = store.latest_metrics(now, conn=conn)
+        recent = {} if summary_only else store.recent_means(now, conn=conn)
     payload = lambda name, default: sources.get(name, {}).get("payload") or default
     round_info = payload("round", {})
     names = set(round_info.get("active_sources", sources)) | {"round"}
@@ -48,14 +87,9 @@ def overview(store, cfg, now):
     statuses = [source_status(s, now, stale_limit(name)) for name, s in sources.items() if name in names]
     by_status = {s["name"]: s for s in statuses}
     fresh = lambda name: by_status.get(name, {}).get("state") == "ok"
-    observed_identity = payload("identity", {})
-    if observed_identity and observed_identity.get("AccountId") != cfg.account_id:
-        raise ValueError("PAI database belongs to a different account")
     workloads = payload("workloads", [])
     workloads = list({w["WorkloadId"]: dict(w) for w in workloads}.values())
     by_workload = {w["WorkloadId"]: w for w in workloads}
-    metrics = store.latest_metrics(now)
-    recent = store.recent_means(now)
     metric_lookup = {}
     gpu_sets = {}
     for m in metrics:
@@ -167,12 +201,18 @@ def overview(store, cfg, now):
                       "mapped_gpus": sum(bool(c["assignments"]) for c in cards),
                       "borrowed_gpus": sum(any(a["borrowed"] is True for a in c["assignments"]) for c in cards)})
     for w in workloads:
-        w["job"] = payload("job:" + w["WorkloadId"], None)
-        w["cards"] = [{"node": n, "index": i} for (n, i), c in physical.items()
-                      if any(a["workload_id"] == w["WorkloadId"] for a in c["assignments"])]
-        w["metrics"] = [m for m in metrics if m["workload_id"] == w["WorkloadId"]]
+        if not summary_only:
+            w["job"] = payload("job:" + w["WorkloadId"], None)
+        w["cards"], w["metrics"] = [], []
+    for (name, index), card in physical.items():
+        for wid in {a["workload_id"] for a in card["assignments"]}:
+            if wid in by_workload:
+                by_workload[wid]["cards"].append({"node": name, "index": index})
+    for metric in metrics:
+        if metric["workload_id"] in by_workload:
+            by_workload[metric["workload_id"]]["metrics"].append(metric)
     users = []
-    for u in payload("users", []):
+    for u in (() if summary_only else payload("users", [])):
         own = [w for w in workloads if w.get("UserId") == u["UserId"]]
         running = sum(w["WorkloadStatus"] == "Running" for w in own)
         users.append({**u, "running_workloads": running, "workload_ids": [w["WorkloadId"] for w in own],
@@ -192,10 +232,10 @@ def overview(store, cfg, now):
     def scheduled(w):
         return w.get("scheduled_gpu") if w.get("scheduled_gpu") is not None else w.get("requested_gpu")
     running = [w for w in workloads if w["WorkloadId"] in running_ids]
-    unlocated = any((scheduled(w) or 0) > len(w["cards"]) for w in running)
-    unlocated_regular = any((scheduled(w) or 0) > len(w["cards"]) and w.get("oversold") is not True
-                            for w in running)
-    expected_gpus = sum(scheduled(w) or 0 for w in running)
+    unlocated = [w for w in running if scheduled(w) is None or scheduled(w) > len(w["cards"])]
+    unlocated_regular = any(w.get("oversold") is not True for w in unlocated)
+    counts = [scheduled(w) for w in running]
+    expected_gpus = sum(counts) if None not in counts else None
     complete_task_metrics = all(scheduled(w) is not None and scheduled(w) >= 0 and
         sum(m["metric"] == "compute" and m["fresh"] for m in w["metrics"]) == scheduled(w) for w in running)
     outside_workloads = any(a["workload_id"] not in running_ids for c in physical.values() for a in c["assignments"])
@@ -218,7 +258,7 @@ def overview(store, cfg, now):
         node["free_known"] = free_known
         # Original-quota idle cards remain reclaimable while borrowing is unlocated.
         # This is an allocation display hint, never a measured zero for accounting.
-        node["possibly_borrowed"] = mapping_complete and unlocated and not unlocated_regular
+        node["possibly_borrowed"] = mapping_complete and bool(unlocated) and not unlocated_regular
         for card in node["cards"]:
             if card["compute"] and card["compute"]["fresh"]:
                 cluster_values.append(card["compute"]["value"])
@@ -231,7 +271,7 @@ def overview(store, cfg, now):
         state = "waiting"
     elif any(s["state"] in ("error", "partial", "stale") for s in statuses):
         state = "partial" if fresh("round") or by_status.get("round", {}).get("state") == "partial" else "stale"
-    return {"enabled": True, "state": state, "now": now,
+    result = {"enabled": True, "state": state, "now": now,
             "baremetal_notice": cfg.baremetal_notice,
             "region": cfg.region, "workspace_id": cfg.workspace_id, "quota_id": cfg.quota_id,
             "poll_interval_s": round_info.get("next_interval_s", cfg.poll_interval_s),
@@ -251,5 +291,19 @@ def overview(store, cfg, now):
                 "pool_task_effective_gpus": sum(task_values) / 100 if task_estimate_ready else None,
                 "pool_task_metric_coverage_pct": min(100, len(task_values) / expected_gpus * 100) if expected_gpus else None,
                 "pool_estimate_scope": "monitored_workspace_workloads_over_physical_pool",
-                "unlocated_running_gpu_tasks": sum((scheduled(w) or 0) > len(w["cards"]) for w in running),
+                "unlocated_running_gpu_tasks": len(unlocated),
                 "cluster_known_gpus": len(cluster_values), "cluster_unallocated_gpus": unallocated}}
+    if summary_only:
+        # Even a stale GPU id can block a one-to-one pairing until it leaves the
+        # one-hour metric lookup. Invalidate at that boundary as well as freshness.
+        expires = [s["fetched_at"] + stale_limit(s["name"]) for s in statuses
+                   if s["state"] in ("ok", "partial", "no_data")]
+        expires.extend(m["ts"] + 3600 for m in metrics)
+        expires.extend(m["ts"] + cfg.stale_after_s for m in metrics if m["fresh"])
+        result["projection"] = {
+            "computed_at": now, "valid_until": min(expires, default=now),
+            "settings": _status_settings(cfg), "round_finished": round_info.get("finished_at"),
+            "round_state": sources.get("round", {}).get("state"),
+            "state": state, "summary": result["summary"], "sources": statuses,
+        }
+    return result

@@ -609,6 +609,7 @@ def test_unallocated_cluster_is_zero_but_empty_or_stale_cluster_unknown(store, c
 
 def test_complete_empty_workloads_preserve_idle_time_but_failed_reads_do_not(store, cfg, monkeypatch):
     from gpumon.pai import collector
+    from gpumon.pai.view import status
 
     class EmptyPool(PaiClient):
         def identity(self): return {"AccountId": cfg.account_id}
@@ -630,6 +631,9 @@ def test_complete_empty_workloads_preserve_idle_time_but_failed_reads_do_not(sto
     assert history["observed_hours"] == 120 / 3600
     assert history["task_estimate_coverage_pct"] == 100
     assert history["physical_utilization_pct"] == history["task_utilization_estimate_pct"] == 0
+    with monkeypatch.context() as checks:
+        checks.setattr(store, "latest_metrics", lambda *_: pytest.fail("status queried raw points"))
+        assert status(store, cfg, 3730)["summary"] == summary
 
     class FailedRead(EmptyPool):
         def workloads(self): raise CollectionError("incomplete")
@@ -639,6 +643,76 @@ def test_complete_empty_workloads_preserve_idle_time_but_failed_reads_do_not(sto
     summary = overview(store, cfg, now)["summary"]
     assert summary["pool_compute_estimate"] is None and summary["cluster_compute_mean"] is None
     assert store.cluster_ranking(3600, now)["observed_hours"] == 120 / 3600
+
+
+@pytest.mark.parametrize("scheduled,requested,expected", [(None, None, None), (0, 8, 0), (None, 2, 2)])
+def test_unknown_running_allocation_never_certifies_free_cards(store, cfg, scheduled, requested, expected):
+    seed(store)
+    store.save("nodes", [{"NodeName": "node", "GPU": 8, "RequestGPU": 0}], now=960)
+    store.save("pods:node", [], now=960)
+    store.save("workloads", [{"WorkloadId": "job", "WorkloadStatus": "Running",
+                              "scheduled_gpu": scheduled, "requested_gpu": requested}], now=960)
+    data = overview(store, cfg, 1000)
+    summary = data["summary"]
+    assert summary["pool_scheduled_gpus"] == expected
+    assert summary["cluster_unallocated_gpus"] == (8 if expected == 0 else 0)
+    assert data["nodes"][0]["free_known"] is (expected == 0)
+    if expected is None:
+        assert summary["cluster_compute_mean"] is None
+        assert summary["pool_compute_estimate"] is None
+        assert summary["pool_task_metric_coverage_pct"] is None
+
+
+def test_status_matches_overview_without_rebuilding_details_and_expires_on_time(store, cfg, monkeypatch):
+    from gpumon.pai import api as pai
+
+    seed(store)
+    store.put_metrics([("sid", 900, 42, "job", "pod", "0", "compute", 960)], 0)
+    store.save("round", {"ok": True, "finished_at": 960}, now=960)
+    projection = overview(store, cfg, 960, summary_only=True)["projection"]
+    store.save("_status", projection, now=960)
+    store.save("round", {"ok": True, "finished_at": 960, "next_interval_s": 180}, now=965)
+    cfg.db_path = str(store.path)
+    cfg.baremetal_notice = "current"
+    monkeypatch.setattr(pai, "load_pai_settings", lambda: cfg)
+    now = 1000
+    monkeypatch.setattr(pai.time, "time", lambda: now)
+    expected = overview(store, cfg, now)
+    monkeypatch.setattr(PaiStore, "recent_means", lambda *_: pytest.fail("status queried recent means"))
+    with monkeypatch.context() as checks:
+        checks.setattr(PaiStore, "latest_metrics", lambda *_: pytest.fail("status queried raw points"))
+        response = pai.pai_status(Response())
+        assert response == {key: expected[key] for key in
+                            ("enabled", "state", "sources", "summary", "baremetal_notice", "poll_interval_s")}
+        assert response["summary"]["compute_mean"] == 42
+        assert response["poll_interval_s"] == 180
+    now = 1501  # Sample stale before its source expires.
+    assert pai.pai_status(Response())["summary"]["compute_mean"] is None
+    now = 1570
+    assert pai.pai_status(Response())["state"] == "stale"
+    cfg.stale_after_s = 300
+    now = 1201
+    assert pai.pai_status(Response())["summary"]["compute_mean"] is None
+    cfg.stale_after_s = 600
+    store.failure("workloads", "timeout", now=now)
+    response = pai.pai_status(Response())
+    assert response["state"] == "partial" and response["summary"]["pool_scheduled_gpus"] is None
+
+
+def test_status_fallback_reads_sources_and_metrics_from_one_wal_snapshot(store, cfg, monkeypatch):
+    from gpumon.pai.view import status
+    seed(store)
+    store.put_metrics([("sid", 900, 42, "job", "pod", "0", "compute", 960)], 0)
+    reader = PaiStore(store.path, read_only=True)
+    read_metrics = reader.latest_metrics
+
+    def publish_new_metric(now, *, conn):
+        store.put_metrics([("sid", 960, 88, "job", "pod", "0", "compute", 990)])
+        return read_metrics(now, conn=conn)
+
+    monkeypatch.setattr(reader, "latest_metrics", publish_new_metric)
+    assert status(reader, cfg, 1000)["summary"]["compute_mean"] == 42
+    assert status(reader, cfg, 1000)["summary"]["compute_mean"] == 88
 
 
 def test_oversold_queue_health_and_allocation_fields_are_kept():

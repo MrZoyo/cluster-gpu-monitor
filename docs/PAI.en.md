@@ -155,6 +155,8 @@ If a round has finished and the state is `partial`, check `round.errors` for fai
   without claiming that the workload is still saving or stopping now.
 - “Allocated GPUs” sums running workloads’ scheduled GPUs, falling back to requested counts when absent,
   and includes borrowing once. A purple “Including N borrowed GPUs” label appears in the same card.
+  Home and overview both use `pool_scheduled_gpus`. If a running workload lacks both counts, the total
+  and pool estimate remain unknown and unmapped cards cannot be certified idle. A known zero stays zero.
   “Mapped allocation” describes only the subset with known physical mapping.
 - The heatmap distinguishes physical allocation from measured compute. Only confirmed unallocated cards
   display `0`, requiring fresh, consistent nodes, workloads and both Pod views, with no unlocated running workloads.
@@ -172,6 +174,8 @@ If a round has finished and the state is `partial`, check `round.errors` for fai
 - GPU hours use workloads successfully read in the current round with status Running. Long gaps count at
   most twice the degraded interval; known zero scheduled GPUs remain zero. UTC-hour buckets retain 32 days;
   fractional boundaries are estimated by hourly overlap. These are observed estimates, not billing records.
+  History accumulates known GPU-seconds. Existing hourly records cannot recover how long both the
+  scheduled and requested GPU counts were missing.
 
 - The quota pages count workloads by two rules at once: submitted to the quota (including subquotas) or running on its bound nodes; each workload counts once and is tagged as a parent-quota job or as lent to an idle-time job; borrowing direction is always “borrowing in / lending out”.
   User occupancy includes running, nonqueued workloads only. Saving or stopping workloads with trusted mappings still appear in physical occupancy. Unknown workloads and stale or conflicting mappings count as unknown; they do not establish a lender or parent-quota placement.
@@ -370,6 +374,10 @@ monitoring. Configure a separate PAI collector service and CLI for your deployme
 | `/api/pai/nodes` / `/api/pai/workloads` / `/api/pai/users` | Node, workload or user subsets |
 | `/api/pai/metrics/series?workload_id=...` | One hour by default, configurable to 1–6 hours; at most 20,000 source points with `truncated` on overflow |
 | `/api/pai/ranking?window=week` | Current week by default, `last_week` for the previous week; existing rolling windows remain valid. Returns `features` and `users` (at most 200 each), separate `root_quota`, deduplicated `totals`, and `feature_attribution` |
+
+`/api/pai/status` reuses the collector's summary and updates source ages and the poll interval on each request.
+When inputs change, sources or samples expire, or an older database lacks the summary, the API derives it
+from one SQLite read snapshot without computing recent means or user details.
 
 Overview `summary` adds `task_compute_mean` / `task_measured_gpus` and `cluster_compute_mean` /
 `cluster_known_gpus` / `cluster_unallocated_gpus`. The legacy `compute_mean` remains the fresh mapped

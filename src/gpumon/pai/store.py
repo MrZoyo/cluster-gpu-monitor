@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import batched
 
 # Host CPU/RAM metrics are pod-level; GPU metrics are per card. Column prefix per stored metric name.
@@ -142,6 +142,10 @@ class PaiStore:
     def save(self, name, data, total=None, state="ok", now=None):
         now = time.time() if now is None else now
         with self.connect() as c:
+            # The scheduler updates the round interval after collection. Readers
+            # check that round separately. Any other input invalidates the summary.
+            if name not in ("round", "_status"):
+                c.execute("DELETE FROM source WHERE name='_status'")
             c.execute("""INSERT INTO source VALUES (?,?,?,?,?,?,NULL)
                 ON CONFLICT(name) DO UPDATE SET payload=excluded.payload,
                 fetched_at=excluded.fetched_at, attempted_at=excluded.attempted_at,
@@ -151,13 +155,14 @@ class PaiStore:
     def failure(self, name, error, now=None):
         now = time.time() if now is None else now
         with self.connect() as c:
+            c.execute("DELETE FROM source WHERE name='_status'")
             c.execute("""INSERT INTO source(name,attempted_at,state,error) VALUES (?,?,'error',?)
                 ON CONFLICT(name) DO UPDATE SET attempted_at=excluded.attempted_at,
                 state='error', error=excluded.error""", (name, now, error))
 
-    def sources(self, names=None):
+    def sources(self, names=None, *, conn=None):
         """Look up exact keys, or assemble the sources for the current overview."""
-        with self.connect() as c:
+        with nullcontext(conn) if conn is not None else self.connect() as c:
             # Keep the manifest, topology and detail lookups on the same WAL snapshot.
             if not c.in_transaction:
                 c.execute("BEGIN")
@@ -181,6 +186,7 @@ class PaiStore:
 
     def put_metrics(self, rows, cutoff=None):
         with self.connect() as c:
+            c.execute("DELETE FROM source WHERE name='_status'")
             c.executemany("""INSERT INTO metric VALUES (?,?,?,?,?,?,?,?)
                 ON CONFLICT(series_id,ts) DO UPDATE SET value=excluded.value,
                 fetched_at=excluded.fetched_at""", rows)
@@ -189,6 +195,7 @@ class PaiStore:
 
     @staticmethod
     def _prune_metrics(c, cutoff):
+        c.execute("DELETE FROM source WHERE name='_status'")
         c.execute("DELETE FROM metric WHERE ts < ?", (cutoff,))
         c.execute("""INSERT INTO metric_retention VALUES (1,?)
             ON CONFLICT(id) DO UPDATE SET pruned_before=MAX(pruned_before,excluded.pruned_before)""", (cutoff,))
@@ -224,17 +231,17 @@ class PaiStore:
         return {"points": points, "truncated": truncated, "bucket_s": 120,
                 "source_period_s": 60, "attribution": "workload_pod_gpu_only"}
 
-    def recent_means(self, now, window_s=600):
+    def recent_means(self, now, window_s=600, *, conn=None):
         """Per-series mean and point count over the last window (matches bare-metal 10-min util_recent)."""
-        with self.connect() as c:
+        with nullcontext(conn) if conn is not None else self.connect() as c:
             # GROUP BY can otherwise make SQLite scan the entire retained series index.
             # Bound reads by time before grouping, including when the page cache is cold.
             rows = c.execute("""SELECT series_id, AVG(value) mean, COUNT(*) n FROM metric INDEXED BY metric_expiry
                 WHERE ts >= ? GROUP BY series_id LIMIT 10000""", (now - window_s,)).fetchall()
         return {r["series_id"]: (r["mean"], r["n"]) for r in rows}
 
-    def latest_metrics(self, now):
-        with self.connect() as c:
+    def latest_metrics(self, now, *, conn=None):
+        with nullcontext(conn) if conn is not None else self.connect() as c:
             rows = c.execute("""SELECT m.* FROM metric m JOIN
                 (SELECT series_id, MAX(ts) ts FROM metric INDEXED BY metric_expiry WHERE ts>=? GROUP BY series_id) x
                 ON m.series_id=x.series_id AND m.ts=x.ts LIMIT 10000""", (now - 3600,)).fetchall()

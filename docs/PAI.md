@@ -110,6 +110,8 @@ uv run gpumon web --host 127.0.0.1 --port 8848
   `placement_conflict`（两种 Pod 视图给出的卡号不一致）、`invalid_indexes`（落位含无效卡号或无法解析）、
   `several_nodes`（同一 Pod 出现在多个节点；只有一处是新鲜观测时，该处照常关联）、`shared_card`（多个 Pod 关联同一张卡）。
 - “已分配 GPU”使用运行任务的调度 GPU 总数（缺少调度量时回退申请量），包含借用一次。
+  首页和总览都读取 `pool_scheduled_gpus`。任一运行任务的调度量和申请量都未知时，
+  总数和集群利用率估算保持未知，未映射卡也不标为空闲。已确认的调度量 0 仍按 0 处理。
   同一卡片以紫色显示“其中借用 × 卡”；热力图的“已定位占用”仅表示已取得物理映射的部分。
 - 热力图区分物理分配与实测计算：只有节点、任务及两种 Pod 视图新鲜、一致且无未定位运行任务时，确认未分配的卡才显示 `0`。
   已定位借用卡显示对应任务；指标卡号与物理卡号不能可靠关联时，利用率仍为未知。
@@ -139,6 +141,7 @@ uv run gpumon web --host 127.0.0.1 --port 8848
   CPU/内存利用率为任务 Pod limit 的百分比，申请量另列。
 - 个人归属来自 RAM Owner / 提交者，不使用 CloudMonitor 的主账号 `userId`，也不识别共享容器内的逐进程使用人。
 - GPU·小时只用当轮成功读取、状态为 Running 的任务累计。长间隔最多计两倍降级周期，已知调度量为零时保留零。
+  历史用量只累计已知卡秒，旧小时表无法还原调度量和申请量同时缺失的时长。
   按 UTC 小时汇总，保留 32 天；非整点边界按小时桶重叠比例估算。这是观测估算，不是计费账单。
 
 - 配额页按两种口径同时归入任务：提交到该配额（含子配额）的任务，以及实际跑在该配额绑定节点上的任务，每个任务只计一次，并标注“父配额任务”或“借出给闲时任务”；借用方向固定为“借入 / 借出”。
@@ -316,6 +319,10 @@ API 的 `quota_coverage_basis` 为 `window_excluding_known_absence`；配额详�
 | `/api/pai/nodes` / `/api/pai/workloads` / `/api/pai/users` | 节点、任务或用户子集 |
 | `/api/pai/metrics/series?workload_id=...` | 默认近 1 小时，可选 1–6 小时；最多 20,000 源点，超限标记 `truncated` |
 | `/api/pai/ranking?window=week` | 默认本周，`last_week` 为上周；兼容原有滚动窗口，返回 `features` 和 `users`（每类最多 200 行）、独立的 `root_quota`、去重 `totals` 和 `feature_attribution` |
+
+`/api/pai/status` 复用采集轮次生成的摘要，按请求时刻更新来源年龄和调度间隔。
+首次写入新来源或指标、配置口径变动、来源或样本过期时，改用同一 SQLite 读快照计算，
+省去近 10 分钟均值和用户详情。旧库没有摘要时也沿用这条路径。
 
 总览 `summary` 新增 `task_compute_mean` / `task_measured_gpus` 和 `cluster_compute_mean` /
 `cluster_known_gpus` / `cluster_unallocated_gpus`。原 `compute_mean` 继续表示已映射物理卡的新鲜指标均值；

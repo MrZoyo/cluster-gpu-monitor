@@ -13,7 +13,7 @@ from .config import load_pai_settings
 from .store import PaiStore
 from .values import number
 from .reporting import reporting_period, reporting_metadata
-from .view import overview
+from .view import overview, status
 
 router = APIRouter(prefix="/api/pai", tags=["pai"])
 log = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ def enabled() -> bool:
         return False
 
 
-def snapshot():
+def snapshot(*, status_only=False):
     try:
         cfg = load_pai_settings()
         if not cfg.enabled:
@@ -41,6 +41,8 @@ def snapshot():
         store = PaiStore(cfg.db_path, read_only=True)
         if not store.path.exists():
             return {"enabled": True, "state": "waiting"}
+        if status_only:
+            return status(store, cfg, time.time())
         data = overview(store, cfg, time.time())
         for w in data["workloads"]:
             w["UserName"] = mask_username(w.get("UserName"))
@@ -65,8 +67,7 @@ def pai_overview(response: Response):
 @router.get("/status")
 def pai_status(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    data = snapshot()
-    return {k: data[k] for k in ("enabled", "state", "sources", "summary", "poll_interval_s", "baremetal_notice") if k in data}
+    return snapshot(status_only=True)
 
 
 @router.get("/nodes")
