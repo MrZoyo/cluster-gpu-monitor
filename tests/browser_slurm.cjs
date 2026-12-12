@@ -32,13 +32,13 @@ const web = path.resolve(__dirname, '../web');
           name: `accelerator-execution-node-${n}`, group: `Physical node ${Math.floor(n / 8) + 1}`,
           state: 'MIXED', partitions: ['training'], total_gpus: 8, allocated_gpus: 3,
           total_cpus: 128, allocated_cpus: 30, total_memory_mib: 2097152, allocated_memory_mib: 524288, cards: Array.from({ length: 8 }, (_, index) => ({
-            index, model: 'PPU-A1', compute_pct: index === 0 ? 0 : index === 1 ? null : 87,
+            index, model: 'PPU-A1', sampled_at: now, compute_pct: index === 0 ? 0 : index === 1 ? null : 87,
             memory_used_mib: index === 1 ? null : 1024, memory_total_mib: 144 * 1024,
           })),
         }));
         const cpu = { name: 'cpu-node', state: 'ALLOCATED', partitions: ['cpu'], total_gpus: 0, allocated_gpus: 0, total_cpus: 16, allocated_cpus: 16, cards: [] };
         const jobs = [{ id: 'job-ppu', name: '<img src=x onerror=alert(1)>', state: 'RUNNING', user: 'user1',
-          partition: 'training', requested_gpus: 2, allocated_gpus: 2, nodes: gpuNodes.slice(0, 2).map(node => node.name),
+          partition: 'training', started_at: now - 60, requested_gpus: 2, allocated_gpus: 2, nodes: gpuNodes.slice(0, 2).map(node => node.name),
           assigned_cards: gpuNodes.slice(0, 2).map(node => ({ node: node.name, index: 0 })), idle: { state: 'warning' },
         }, { id: 'job-cpu', name: 'CPU benchmark', state: 'RUNNING', user: 'user2', partition: 'cpu', requested_gpus: 0,
           allocated_gpus: 0, requested_cpus: 8, allocated_cpus: 8, allocated_memory_mib: 16384, nodes: [cpu.name], assigned_cards: [],
@@ -208,6 +208,23 @@ const web = path.resolve(__dirname, '../web');
       assert.deepEqual(await page.locator('.slurm-kpis .kpi').evaluateAll(cells => cells.slice(1, 3).map(cell => cell.textContent)),
         locale === 'zh' ? ['0%计算均值（作业）', '64%集群利用率'] : ['0%Compute mean (jobs)', '64%Cluster utilization']);
       assert.equal(await page.locator('.slurm-kpis .kpi').count(), 7);
+      // Placement is known, but a reading from the previous job remains a physical reading only.
+      await page.evaluate(() => {
+        Object.assign(window.sample.nodes[0].cards[0], { compute_pct: 95, job_sample: false });
+        window.sample.nodes[1].cards[0].sampled_at -= 90; // Older API, no job_sample.
+        return window.draw('overview');
+      });
+      assert.match(await page.locator('.slurm-kpis .kpi').nth(1).textContent(), /^—/);
+      assert.equal(await page.locator('#slurmJobs [data-job="job-ppu"] .slurm-squares i.unknown').count(), 2);
+      assert.match(await page.locator('.slurm-cell[data-job="job-ppu"]').first().getAttribute('title'), /95%.*(未计入|excluded)/);
+      await page.evaluate(() => window.draw('job', 'job-ppu'));
+      assert.doesNotMatch(await page.locator('.slurm-table').textContent(), /95%|1\.0 \/ 144/);
+      await page.evaluate(() => {
+        delete window.sample.nodes[0].cards[0].job_sample;
+        window.sample.nodes[0].cards[0].compute_pct = 0;
+        window.sample.nodes[1].cards[0].sampled_at += 90;
+        return window.draw('overview');
+      });
       // A card that still shows load with no job on it (its job has just ended) gets one line of explanation in the job panel.
       assert.equal(await page.locator('.slurm-stray').count(), 0);
       await page.evaluate(() => { window.sample.nodes[5].allocated_gpus = 0; window.sample.nodes[0].cards[0].compute_pct = 5; return window.draw('overview'); });

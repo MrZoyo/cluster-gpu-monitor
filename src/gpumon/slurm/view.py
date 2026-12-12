@@ -22,6 +22,11 @@ def placements(snapshot: Snapshot) -> dict[tuple[str, int], Job]:
     return {(node, index): job for node, index, job in candidates if counts[node, index] == 1}
 
 
+def sample_for_job(job: Job, sampled_at: int | None) -> bool:
+    """A placement can be current even though the last reading predates this attempt."""
+    return sampled_at is not None and job.started_at is not None and sampled_at >= job.started_at
+
+
 def source_age(snapshot: Snapshot, key: str, now: int, max_age: int) -> bool:
     source = snapshot.sources.get(key)
     return (source is not None and source.state in {"ok", "partial"}
@@ -97,8 +102,11 @@ def overview(cluster: ClusterSettings, snapshot: Snapshot | None, failed: bool,
         for card in node["cards"]:
             card.pop("uuid", None)
             sampled_at = card["sampled_at"]
-            if not (sampled_at and -30 <= now - sampled_at <= max_age):
+            fresh = sampled_at is not None and -30 <= now - sampled_at <= max_age
+            if not fresh:
                 card.update(compute_pct=None, memory_used_mib=None, memory_total_mib=None)
+            if owner := alloc.get((node["name"], card["index"])):
+                card["job_sample"] = fresh and sample_for_job(owner, sampled_at)
     for job in data["jobs"]:
         job["assigned_cards"] = [
             card for card in job["assigned_cards"]

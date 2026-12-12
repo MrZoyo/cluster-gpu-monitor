@@ -185,7 +185,7 @@ window.SlurmUI = (() => {
     // 作业占用的卡（能对上唯一作业的）上的读数，每卡等权；没有读数的卡不计
     const owners = cardOwners(raw.jobs || []);
     const held = (raw.nodes || []).flatMap(node => (node.cards || [])
-      .filter(card => owners.get(`${node.name}/${card.index}`)).map(computePct)).filter(reading => reading != null);
+      .filter(card => jobSample(card, owners.get(`${node.name}/${card.index}`))).map(computePct)).filter(reading => reading != null);
     const jobMean = held.length ? held.reduce((sum, reading) => sum + reading, 0) / held.length : null;
     const share = number(summary.allocated_gpus) != null && summary.total_gpus > 0 ? summary.allocated_gpus / summary.total_gpus * 100 : null;
     const fields = [
@@ -215,6 +215,12 @@ window.SlurmUI = (() => {
 
   function computePct(card) {
     return card.fresh === false ? null : number(card.compute_pct);
+  }
+
+  // 物理分配与上一笔采样可能属于不同作业。旧版 API 没有 job_sample 时按时间判断。
+  function jobSample(card, job) {
+    if (!job || !card) return false;
+    return card.job_sample ?? (number(job.started_at) != null && number(card.sampled_at) != null && card.sampled_at >= job.started_at);
   }
 
   // features.card_memory === false：这个集群的设备指标没有显存，悬停提示、表格、曲线和图例里都不画显存。
@@ -296,6 +302,8 @@ window.SlurmUI = (() => {
       memory == null ? null : `--slurm-memory:${memory}%`].filter(Boolean).join(";");
     const readings = [`${t("计算", "Compute")} ${fmtPct(compute)}`, withMemory ? `${t("显存", "Memory")} ${fmtPct(memory)}` : null,
       owner ? owner.name || owner.id : free ? t("未分配", "Not allocated") : null,
+      owner && !jobSample(card, owner) && (compute != null || memory != null)
+        ? t("该读数未计入当前作业", "Reading excluded from the current job") : null,
       stray ? STRAY_TIP() : null].filter(Boolean);
     const kind = compute == null ? "unknown" : hollow ? "free" : compute < 10 ? "measured cold" : "measured";
     const node = el("span", {
@@ -653,7 +661,8 @@ window.SlurmUI = (() => {
         const place = mapped[i];
         const key = place ? place.node : `#${Math.floor(i / 8)}`;
         if (groups.at(-1)?.key !== key) groups.push({ key, squares: [] });
-        const compute = place ? computePct(cardAt.get(`${place.node}/${place.index}`) || {}) : null;
+        const card = place && cardAt.get(`${place.node}/${place.index}`);
+        const compute = jobSample(card, job) ? computePct(card) : null;
         const kind = pending ? "wait" : compute == null ? "unknown" : compute < 10 ? "cold" : "";
         if (kind === "wait" || kind === "unknown") seen[kind] = true;
         if (idle) seen.idle = true;
@@ -1031,7 +1040,10 @@ window.SlurmUI = (() => {
     ])], tools));
     if (jobKind(job) !== "accelerator" || isPending(job)) return;
     const inventory = new Map((raw.nodes || []).map(node => [node.name, new Map((node.cards || []).map(card => [card.index, card]))]));
-    const assigned = (job.assigned_cards || []).map(({ node, index }) => ({ node, card: inventory.get(node)?.get(index) || { index } }));
+    const assigned = (job.assigned_cards || []).map(({ node, index }) => {
+      const card = inventory.get(node)?.get(index);
+      return { node, card: jobSample(card, job) ? card : { index, model: card?.model, fresh: false } };
+    });
     const options = [...new Set(assigned.map(entry => entry.node))].sort();
     if (options.length && (ui.chartJob !== job.id || !options.includes(ui.chartNode))) { ui.chartJob = job.id; ui.chartNode = options[0]; }
     // 下面的曲线只画一个节点：这个节点的卡对应的行才和曲线联动

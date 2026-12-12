@@ -11,7 +11,7 @@ from .accounting import TERMINAL_STATES
 from .config import ClusterSettings, SlurmSettings
 from .idle import update_idle
 from .model import Snapshot
-from .view import has_state, placements, source_age, summarize
+from .view import has_state, placements, sample_for_job, source_age, summarize
 
 ACCOUNTING_RETENTION_S = 32 * 86400
 MAX_SERIES_ROWS = 20_000
@@ -208,7 +208,7 @@ def _metrics(snapshot, placements_now, max_age):
                 continue
             cards[node.name, card.index] = card
             job = placements_now.get((node.name, card.index))
-            if job and (job.started_at is None or ts < job.started_at):
+            if job and not sample_for_job(job, ts):
                 job = None
             rows.append((snapshot.cluster_id, node.name, card.index, ts, job.id if job else None,
                          job.started_at if job else None, *values))
@@ -253,7 +253,7 @@ def _idle(snapshot, placements_now, cards, previous, prev_ts, settings, cluster)
                 card is not None and card.sampled_at > max(job_floor, used.get(key, 0))
                 # Idle time accrues by snapshot time, so evidence older than the gap would overstate it.
                 and snapshot.collected_at - card.sampled_at <= 2 * interval
-                and job.started_at is not None and card.sampled_at >= job.started_at
+                and sample_for_job(job, card.sampled_at)
                 and card.compute_pct is not None and (card.memory_used_mib is not None or not memory)
                 for key, card in mapped):
             observed = any(card.compute_pct > 0 or (memory and card.memory_used_mib > 0) for _, card in mapped)

@@ -141,6 +141,39 @@ def test_unknown_jobs_and_stale_hardware_are_not_zero(local):
     assert client.get("/api/slurm/pilot/overview").json()["state"] == "partial"
 
 
+@pytest.mark.parametrize(("start", "valid"), [(None, False), (10, False), (90, True), (100, True)])
+def test_current_placement_and_job_reading_have_distinct_time_bounds(local, start, valid):
+    cfg, store, client = local
+    cluster = cfg.clusters[0]
+    cluster.idle_enabled = True
+    ts = int(time.time())
+    raw = example_snapshot(ts, compute=95)
+    raw["jobs"][0]["started_at"] = None if start is None else ts - start
+    raw["nodes"][0]["cards"][0]["sampled_at"] = ts - 90
+    store.init()
+    store.ingest(Snapshot.model_validate(raw), cluster, cfg)
+    result = client.get("/api/slurm/pilot/overview").json()
+    assert result["jobs"][0]["assigned_cards"] == [{"node": "worker-01", "index": 0}]
+    assert result["summary"]["compute_pct"] == 95
+    card = result["nodes"][0]["cards"][0]
+    assert card["compute_pct"] == 95 and card["job_sample"] is valid
+    assert result["jobs"][0]["idle"]["state"] == ("in_use" if valid else "unknown")
+    assert bool(client.get("/api/slurm/pilot/series?job=30_0").json()["points"]) is valid
+
+
+def test_series_reports_each_clusters_interval_even_for_missing_job(local):
+    cfg, store, client = local
+    cfg.stale_after_s = 600
+    cfg.clusters[0].interval_s = 300
+    store.init()
+    ts = int(time.time())
+    for offset in (600, 300, 0):
+        store.ingest(Snapshot.model_validate(example_snapshot(ts - offset)), cfg.clusters[0], cfg)
+    for query in ("", "?node=worker-01", "?job=missing"):
+        assert client.get("/api/slurm/pilot/series" + query).json()["interval_s"] == 300
+        assert client.get("/api/slurm/other/series" + query).json()["interval_s"] == 120
+
+
 def test_conflicting_card_assignments_are_hidden_and_cannot_trigger_alert(local):
     cfg, store, client = local
     cluster = cfg.clusters[0]

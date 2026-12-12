@@ -98,6 +98,7 @@ def slurm_series(cluster_id: str, response: Response,
     cfg, cluster = cluster_settings(cluster_id)
     if index is not None and node is None:
         raise HTTPException(422, "A card index requires a node")
+    interval = cluster.interval_s or cfg.poll_interval_s
     try:
         store = monitor_store(cfg)
         job_start = None
@@ -105,11 +106,11 @@ def slurm_series(cluster_id: str, response: Response,
             snapshot, _, _ = store.latest(cluster.id)
             record = next((record for record in snapshot.jobs if record.id == job), None) if snapshot else None
             if record is None or record.started_at is None:
-                return {"points": [], "truncated": False, "interval_s": cfg.poll_interval_s}
+                return {"points": [], "truncated": False, "interval_s": interval}
             job_start = record.started_at
         since = int(time.time()) - min(hours, cfg.retention_hours) * 3600
         return {**store.series(cluster.id, since, node=node, index=index, job=job, job_start=job_start),
-                "interval_s": cfg.poll_interval_s}
+                "interval_s": interval}
     except (sqlite3.Error, OSError, ValueError):
         raise HTTPException(503, "Slurm series unavailable") from None
 
