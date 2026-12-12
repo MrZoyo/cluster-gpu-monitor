@@ -19,6 +19,9 @@ window.UI = (function () {
   // 热力格的内联样式：填充色 + 格内字色
   const utilStyle = (v) => { const u = utilColor(v); return u.bg ? `--util-color:${u.bg};--util-ink:${u.ink}` : ""; };
   const fmtPct = (v) => (v == null ? "—" : Math.round(v) + "%");
+  // Older backends omit util_coverage. Preserve a measured zero, omit an unknown percentage.
+  const utilCoverageHint = (ratio) => Number.isFinite(ratio)
+    ? I18n.t("util_coverage_hint", { pct: Math.round(ratio * 1000) / 10 }) : null;
   // 读数排版："30 / 64" 的分母、"28%" 的百分号退成浅墨，主数字是版面的主角。
   // 只拆显示，不改文字内容（textContent 与原字符串一致）。
   function figure(value) {
@@ -562,5 +565,5 @@ window.UI = (function () {
   }
 
   const live = node => window.LiveDOM ? LiveDOM.live(node) : node;
-  return { live, figure, segments, hostHealth, hostStatus, hostStatusDetail, utilColor, utilStyle, fmtPct, fmtGB, clusterVar, escapeHtml, Palette, el, gpuCard, gpuPlaceholder, utilCell, lineChart, chartGroupAction, chartFocus, barChart, ago, badgeRow };
+  return { live, figure, segments, hostHealth, hostStatus, hostStatusDetail, utilColor, utilStyle, fmtPct, utilCoverageHint, fmtGB, clusterVar, escapeHtml, Palette, el, gpuCard, gpuPlaceholder, utilCell, lineChart, chartGroupAction, chartFocus, barChart, ago, badgeRow };
 })();

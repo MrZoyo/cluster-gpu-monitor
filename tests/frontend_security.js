@@ -116,6 +116,11 @@ const gpu = { index: 0, now: null, util_recent: null, avg: 42, users: [],
   last_sample: { ts: 1000, util_gpu: 80, util_recent: 75 } };
 for (const locale of ["zh", "en"]) {
   i18n.locale = locale;
+  const hint = context.window.UI.utilCoverageHint;
+  assert.equal(hint(undefined), null);
+  assert.equal(hint(null), null);
+  assert.match(hint(0), /0%/);
+  assert.match(hint(0.625), locale === "zh" ? /采样覆盖率为 62.5%/ : /cover 62.5%/);
   const previous = context.window.UI.gpuCard(gpu, { host });
   assert.equal(cardText(previous, "now"), "75");
   assert.equal(cardText(previous, "avg"), i18n.t("avg") + " 42");

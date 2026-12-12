@@ -8,7 +8,7 @@ const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '..');
 const pai = JSON.parse(execFileSync(process.env.PYTHON || path.join(root, '.venv/bin/python'), ['-c',
   'import json,runpy; print(json.dumps(runpy.run_path("scripts/pai_demo.py")["fixtures"](1792015200,{"24h":86400})))'], { cwd: root }));
-const overview = { now: 1792015200, summary: { window: '24h', cards_total: 1, cards_busy: 1, hosts_online: 1, hosts_total: 1 },
+const overview = { now: 1792015200, summary: { window: '24h', cards_total: 1, cards_busy: 1, hosts_online: 1, hosts_total: 1, util_coverage: 0.625 },
   capacity_groups: [{ key: 'test', name: 'Test', palette: 'lime' }], clusters: [{ id: 1, key: 'test', name: 'Test', status: 'active',
     capacity_group: 'test', hosts: [{ key: 'host', display_name: 'Host', status: 'active', online: true, gpu_count: 1,
       last_ok_ts: 1792015200, gpus: [{ gpu_id: 1, index: 0, util_recent: 10, util_avg: 10 }] }] }] };
@@ -109,6 +109,11 @@ for (const bad of [{ key: "bare" }, { key: "probe", label: () => "", path: () =>
       });
       assert.deepEqual(placed, { cols: 2, overlap: false, inside: true, rows: 2 });
       assert.match(await light(), /^PAI /);
+      const coverage = await page.locator('.home-card.bm .mini-metric').last().getAttribute('title');
+      assert.match(coverage, /62\.5%/);
+      await open('#/baremetal');
+      assert.equal(await page.locator('.overview-head .kpi').nth(1).getAttribute('title'), coverage);
+      await open('#/');
 
       // The home light follows whichever snapshot module is worst off.
       await page.evaluate(() => { window.probeState = 'error'; });

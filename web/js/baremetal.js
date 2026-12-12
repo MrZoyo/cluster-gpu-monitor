@@ -20,7 +20,7 @@
           stat(t("在线主机", "Online hosts"), `${online} / ${s.hosts_total ?? "—"}`),
           stat(t("在用 GPU", "Busy GPUs"), `${s.cards_busy ?? "—"} / ${s.cards_total ?? "—"}`),
           stat(t("瞬时利用率", "Utilization"), pct(s.util_now_avg)),
-          stat(t(`${s.window || GM.state.window} 均值`, `${s.window || GM.state.window} avg`), pct(s.util_avg)),
+          stat(t(`${s.window || GM.state.window} 均值`, `${s.window || GM.state.window} avg`), pct(s.util_avg), UI.utilCoverageHint(s.util_coverage)),
         ]),
         strip(all.flatMap((h) => (h.gpus || []).map((g) => (h.online ? g.util_recent ?? null : null)))),
         GM.state.baremetalNotice ? el("div", { class: "pai-note" }, [GM.state.baremetalNotice]) : note(t("每格一张 GPU，颜色为近 10 分钟利用率。", "One square per GPU, colored by 10-minute utilization.")),

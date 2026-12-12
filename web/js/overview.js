@@ -28,7 +28,8 @@ window.Views.overview = (function () {
     const cardsExpected = s.cards_expected || s.cards_total;
     const items = [
       { k: I18n.t('instant_util'), v: fmtPct(s.util_now_avg) },
-      { k: I18n.t('window_avg', {window: s.window}), v: s.util_avg == null ? I18n.t('accumulating') : fmtPct(s.util_avg) },
+      { k: I18n.t('window_avg', {window: s.window}), v: s.util_avg == null ? I18n.t('accumulating') : fmtPct(s.util_avg),
+        hint: UI.utilCoverageHint(s.util_coverage) },
       { k: I18n.t('gpu_busy_discovered'), v: `${s.cards_busy} / ${s.cards_total}`, hint: I18n.t('coverage_hint', {discovered: s.cards_total, expected: cardsExpected}) },
       { k: I18n.t('online_hosts'), v: `${s.hosts_online} / ${s.hosts_total}` },
     ];
