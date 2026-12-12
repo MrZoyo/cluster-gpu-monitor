@@ -8,7 +8,7 @@
 
 三条别改坏的约束：
   - inventory 与 DB 出自同一份拓扑描述。网页是「DB 拓扑 + inventory 元数据」
-    合并渲染的（见 api/routes.py 的 _topology_with_inventory_placeholders），
+    合并渲染的（见 api/topology.py 的 merge_inventory），
     两边 key 不一致会出现空集群 / 幽灵主机 / 卡片全是占位符。
   - 聚合表不自己算，调项目自己的 Rollup。1h 表是按 n 加权再聚合（不是对均值
     再平均），自己重写一份迟早和生产口径分叉。

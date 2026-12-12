@@ -1,10 +1,45 @@
 """Indexed lookups for the latest samples, smoothing and collector state."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import sqlite3
 import time
 
 from ..health import host_health
+
+
+@dataclass
+class LiveSnapshot:
+    topology: list[dict]
+    recent: dict[int, float]
+    statuses: dict[str, dict]
+    samples: dict | None = None
+    sample_times: dict[int, int] | None = None
+
+
+def get_topology(conn: sqlite3.Connection) -> list[dict]:
+    clusters = conn.execute(
+        "SELECT id,key,name,sort_order FROM cluster ORDER BY sort_order,id").fetchall()
+    hosts = conn.execute(
+        "SELECT id,cluster_id,key,ssh_alias,display_name,gpu_count,sort_order "
+        "FROM host ORDER BY sort_order,id").fetchall()
+    gpus = conn.execute(
+        "SELECT id,host_id,gpu_index,uuid,name,mem_total_mib FROM gpu_card "
+        "ORDER BY host_id,gpu_index").fetchall()
+    gpus_by_host: dict[int, list] = {}
+    for g in gpus:
+        gpus_by_host.setdefault(g["host_id"], []).append(dict(g))
+    hosts_by_cluster: dict[int, list] = {}
+    for h in hosts:
+        d = dict(h)
+        d["gpus"] = gpus_by_host.get(h["id"], [])
+        hosts_by_cluster.setdefault(h["cluster_id"], []).append(d)
+    out = []
+    for c in clusters:
+        d = dict(c)
+        d["hosts"] = hosts_by_cluster.get(c["id"], [])
+        out.append(d)
+    return out
 
 
 def get_snapshot(conn: sqlite3.Connection) -> dict:
@@ -68,6 +103,7 @@ def get_gpu_sample_times(conn: sqlite3.Connection) -> dict[int, int]:
         if row is not None:
             times[gid] = row[0]
     return times
+
 
 # ---- 查询：近期利用率（卡片大字/底色用） -------------------------------
 def get_util_recent(conn: sqlite3.Connection, interval: int, now: int | None = None, window_s: int = 600,

@@ -218,12 +218,12 @@ def test_database_summary_matches_ui_smoothing_and_exposes_only_allowlisted_fiel
     monkeypatch.setattr(summary, "get_store", lambda: store)
     topology = store.get_topology()
     topology[0]["hosts"][0]["meta"] = {"secret": "private-meta"}
-    monkeypatch.setattr(summary, "_topology_with_inventory_placeholders",
-                        lambda: (topology, [], {"c": {"status": "active"}}, {"h": {"status": "active"}}))
-    monkeypatch.setattr(store, "get_collector_status",
-                        lambda **_: [{"key": "h", "last_ok_ts": 970, "last_error": "private-error"}])
+    monkeypatch.setattr(summary, "merge_inventory",
+                        lambda *args: (topology, [], {"c": {"status": "active"}}, {"h": {"status": "active"}}))
+    with conn:
+        conn.execute("INSERT INTO collector_status(host_id,last_ok_ts,last_error) VALUES (1,970,'private-error')")
     # Public summary must not query current processes or historical rollups.
-    monkeypatch.setattr(store, "get_snapshot", lambda: pytest.fail("process snapshot queried"))
+    monkeypatch.setattr("gpumon.db.snapshot.get_snapshot", lambda *a: pytest.fail("process snapshot queried"))
     monkeypatch.setattr(store, "get_avg", lambda *a, **k: pytest.fail("historical rollup queried"))
     data = summary._render(summary._load_snapshot(1000), 1000)
     assert data["hosts"][0]["util_pct"] == [0, 80, None, None]

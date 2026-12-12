@@ -1,7 +1,8 @@
 """退役过滤测试：status=retired 的主机/集群不下发给网页（DB 行仍在，历史保留）。"""
 from types import SimpleNamespace
 
-from gpumon.api.routes import _drop_retired, _inactive_host_keys
+from gpumon.api.routes import _inactive_host_keys
+from gpumon.api.topology import _drop_retired
 
 
 def _topo():

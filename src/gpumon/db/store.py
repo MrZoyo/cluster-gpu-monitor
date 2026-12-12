@@ -255,28 +255,24 @@ class Store:
     # ---- 查询：拓扑 ---------------------------------------------------------
     def get_topology(self) -> list[dict]:
         with self.connect() as conn:
-            clusters = conn.execute(
-                "SELECT id,key,name,sort_order FROM cluster ORDER BY sort_order,id").fetchall()
-            hosts = conn.execute(
-                "SELECT id,cluster_id,key,ssh_alias,display_name,gpu_count,sort_order "
-                "FROM host ORDER BY sort_order,id").fetchall()
-            gpus = conn.execute(
-                "SELECT id,host_id,gpu_index,uuid,name,mem_total_mib FROM gpu_card "
-                "ORDER BY host_id,gpu_index").fetchall()
-        gpus_by_host: dict[int, list] = {}
-        for g in gpus:
-            gpus_by_host.setdefault(g["host_id"], []).append(dict(g))
-        hosts_by_cluster: dict[int, list] = {}
-        for h in hosts:
-            d = dict(h)
-            d["gpus"] = gpus_by_host.get(h["id"], [])
-            hosts_by_cluster.setdefault(h["cluster_id"], []).append(d)
-        out = []
-        for c in clusters:
-            d = dict(c)
-            d["hosts"] = hosts_by_cluster.get(c["id"], [])
-            out.append(d)
-        return out
+            conn.execute("BEGIN")
+            return snapshot.get_topology(conn)
+
+    def read_live(self, now: int, *, summary_only: bool = False) -> snapshot.LiveSnapshot:
+        """Pin topology, readings and probe metadata to the same committed round."""
+        interval = load_settings().collector.poll_interval_s
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            data = snapshot.LiveSnapshot(
+                topology=snapshot.get_topology(conn),
+                recent=snapshot.get_util_recent(conn, interval, now),
+                statuses={r["key"]: r for r in snapshot.get_collector_status(conn, interval, now=now)},
+            )
+            if summary_only:
+                data.sample_times = snapshot.get_gpu_sample_times(conn)
+            else:
+                data.samples = snapshot.get_snapshot(conn)
+            return data
 
     def get_snapshot(self) -> dict:
         with self.connect() as conn:

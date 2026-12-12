@@ -11,12 +11,12 @@ import time
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from ..config import load_settings
+from ..config import load_settings, load_inventory
 from ..db.store import current_sample_max_age_s
 from ..health import current_gpu_sample, host_health
 from .deps import get_store
 from .query_control import bounded_query
-from .routes import _topology_with_inventory_placeholders
+from .topology import merge_inventory
 
 PATH = "/api/v1/gpu-summary"
 CACHE_TTL_S = 30
@@ -44,11 +44,9 @@ def _client_ip(request: Request) -> str:
 
 @bounded_query
 def _load_snapshot(now: int) -> dict:
-    store = get_store()
-    topology, _, cluster_meta, host_meta = _topology_with_inventory_placeholders()
-    recent = store.get_util_recent(now=now)
-    sample_times = store.get_gpu_sample_times()
-    statuses = {s["key"]: s for s in store.get_collector_status(now=now)}
+    live = get_store().read_live(now, summary_only=True)
+    topology, _, cluster_meta, host_meta = merge_inventory(live.topology, load_inventory())
+    recent, sample_times, statuses = live.recent, live.sample_times, live.statuses
     hosts = []
     for cluster in topology:
         cluster_active = cluster_meta.get(cluster["key"], {}).get("status", "active") == "active"

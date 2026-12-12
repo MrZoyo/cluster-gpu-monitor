@@ -41,7 +41,7 @@ def test_public_topology_drops_collection_only_identifiers_and_unknown_fields():
         }],
     }]
 
-    public = routes._public_topology(topology)
+    public = routes.public_topology(topology)
 
     assert public[0]["key"] == "cluster"
     assert public[0]["note_i18n"] == {"zh": "集群备注", "en": "Cluster note"}
@@ -84,7 +84,7 @@ def test_inventory_ui_metadata_keeps_legacy_strings_and_i18n_maps(monkeypatch):
     )
     monkeypatch.setattr(routes, "load_inventory", lambda: inv)
 
-    groups, clusters, hosts = routes._inventory_ui_meta()
+    groups, clusters, hosts = routes.inventory_ui_meta(inv)
 
     assert groups[0]["description"] == "自建机房"
     assert groups[0]["description_i18n"] == {"zh": "自建机房", "en": "On-prem"}

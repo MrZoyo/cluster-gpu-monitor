@@ -94,8 +94,8 @@ def test_overview_summary_and_users_agree_when_gpu_fails(tmp_path, monkeypatch, 
     monkeypatch.setattr(routes, 'get_store', lambda: store)
     monkeypatch.setattr(routes.time, 'time', lambda: 1031)
     meta = {'test': {'status':'active', 'note':None, 'note_i18n':None, 'meta':{}}}
-    topology = lambda: (store.get_topology(), [], {'c':{'status':'active'}}, meta)
-    monkeypatch.setattr(routes, '_topology_with_inventory_placeholders', topology)
+    topology = lambda topo, inv: (topo, [], {'c':{'status':'active'}}, meta)
+    monkeypatch.setattr(routes, 'merge_inventory', topology)
     data = routes.overview('12h')
     host = data['clusters'][0]['hosts'][0]
     assert host['online'] and host['health'] == 'overloaded'
@@ -109,7 +109,7 @@ def test_overview_summary_and_users_agree_when_gpu_fails(tmp_path, monkeypatch, 
     assert data['summary']['hosts_overloaded'] == 1
     assert store.get_users_current(now=1031) == []
     monkeypatch.setattr(public_summary, 'get_store', lambda: store)
-    monkeypatch.setattr(public_summary, '_topology_with_inventory_placeholders', topology)
+    monkeypatch.setattr(public_summary, 'merge_inventory', topology)
     snap = public_summary._load_snapshot(1031)
     public = public_summary._render(snap, 1031)['hosts'][0]
     assert public['online'] and public['health'] == 'overloaded' and public['util_pct'] == [None]
@@ -130,8 +130,8 @@ def test_previous_display_expires_without_promoting_old_metrics(
         host_reachable=heartbeat, gpu_status='unknown', gpu_poll_interval_s=60, apps_ok=False)])
     monkeypatch.setattr(routes, 'get_store', lambda: store)
     monkeypatch.setattr(routes.time, 'time', lambda: now)
-    monkeypatch.setattr(routes, '_topology_with_inventory_placeholders', lambda: (
-        store.get_topology(), [], {'c': {'status': 'active'}}, {'test': {'status': 'active', 'note': None, 'note_i18n': None, 'meta': {}}}))
+    monkeypatch.setattr(routes, 'merge_inventory', lambda topo, inv: (
+        topo, [], {'c': {'status': 'active'}}, {'test': {'status': 'active', 'note': None, 'note_i18n': None, 'meta': {}}}))
     data = routes.overview('12h')
     gpu = data['clusters'][0]['hosts'][0]['gpus'][0]
     assert gpu['last_sample']['util_recent'] == expected
@@ -150,8 +150,8 @@ def test_previous_display_does_not_resurrect_a_missing_card(tmp_path, monkeypatc
     store.record_round(1030, [changed])
     monkeypatch.setattr(routes, 'get_store', lambda: store)
     monkeypatch.setattr(routes.time, 'time', lambda: 1031)
-    monkeypatch.setattr(routes, '_topology_with_inventory_placeholders', lambda: (
-        store.get_topology(), [], {'c': {'status': 'active'}}, {'test': {'status': 'active', 'note': None, 'note_i18n': None, 'meta': {}}}))
+    monkeypatch.setattr(routes, 'merge_inventory', lambda topo, inv: (
+        topo, [], {'c': {'status': 'active'}}, {'test': {'status': 'active', 'note': None, 'note_i18n': None, 'meta': {}}}))
     gpus = routes.overview('12h')['clusters'][0]['hosts'][0]['gpus']
     assert gpus[0]['now'] is None and gpus[0]['last_sample']['util_recent'] is None
     assert gpus[1]['now']['util_gpu'] == 80 and gpus[1]['last_sample'] is None
@@ -180,3 +180,28 @@ def test_current_users_require_same_card_in_latest_probe(tmp_path, configured):
     replacement.procs = []
     store.record_round(1030, [replacement])
     assert store.get_users_current(now=1031) == []
+
+
+@pytest.mark.parametrize("summary_only", [True, False])
+def test_one_live_read_never_splices_in_a_newer_round(tmp_path, configured, monkeypatch, summary_only):
+    from gpumon.db import snapshot
+
+    writer = make_store(tmp_path)
+    writer.record_round(1000, [observed(1000, util=90)])
+    reader = Store(writer.path, read_only=True)
+    original = snapshot.get_topology
+
+    def advance_after_topology(conn):
+        topo = original(conn)
+        writer.record_round(1030, [observed(1030, util=10)])
+        return topo
+
+    monkeypatch.setattr(snapshot, "get_topology", advance_after_topology)
+    live = reader.read_live(1031, summary_only=summary_only)
+    assert live.statuses["test"]["last_ok_ts"] == 1000
+    assert live.recent[1] == 90
+    if summary_only:
+        assert live.sample_times == {1: 1000} and live.samples is None
+    else:
+        assert live.samples["gpus"][1]["ts"] == 1000
+    assert reader.get_gpu_sample_times() == {1: 1030}
