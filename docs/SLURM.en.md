@@ -2,12 +2,23 @@
 
 [简体中文](SLURM.md) | English | [Documentation](README.en.md) | [Project home](../README.en.md)
 
-The optional Slurm module is disabled by default. Once enabled, each page reads the snapshot of
-one cluster. With several clusters configured, switch between them at the top of the Slurm page;
-the home page has a card per cluster with its allocation, cluster utilization (measured compute
-across all cards) and running and queued job counts. The Slurm page has Overview, Nodes and Jobs tabs, plus Finished jobs and
-Ranking when they are enabled. The overview opens with the accelerator allocation, the compute mean on
-cards held by jobs, the cluster utilization, the allocation of CPUs and memory, and the job counts. On the left, a per-card heatmap by hardware group; each node block also
+The optional Slurm module is disabled by default. Each page reads one cluster snapshot. To switch
+clusters, use the selector at the top of the Slurm page. Each home card shows the GPU allocation rate,
+job compute mean and counts of running and queued jobs. The smaller figures beneath the first two
+show allocated / total cards and the pool compute mean respectively. The Slurm page has Overview,
+Nodes and Jobs tabs, plus Finished jobs and Ranking when enabled. Overview shows three percentages
+side by side, alongside CPU and memory allocations and job counts.
+
+- **GPU allocation rate** divides cards allocated by Slurm (`allocated_gpus`) by cluster capacity
+  (`total_gpus`). An allocated card counts even at 0% compute. Unknown counts or zero capacity
+  leave the rate unknown. Node state and resource limits can prevent scheduling on unallocated cards.
+- **Job compute mean** gives equal weight to each valid reading that can be attributed to a single
+  current job. The page shows “—” when there are no eligible readings.
+- **Pool compute mean** (`compute_pct`) averages fresh readings across all sampled cards, including
+  unallocated ones. The denominator is the number of sampled cards (`compute_sampled`). Missing
+  readings are excluded, so multiplying the allocation rate by the job mean can give a different result.
+
+The left side of Overview shows a per-card heatmap by hardware group; each node block also
 carries the share of its CPUs and memory that is allocated. On the right, a job panel draws running
 and queued jobs as blocks of squares, one square per card, and pointing at a job marks its nodes
 and cards. When the job panel is longer than the screen, the heatmap stays on screen while the
@@ -138,7 +149,7 @@ memory no longer marks the telemetry partial. Such a cluster usually also needs
 `assigned_cards` retains the physical allocation even when the last reading predates the current
 attempt. The overview marks that reading with `job_sample=false`, as it does when the start time is
 unknown or the reading has expired. The job mean, board, detail, history curve and idle timer all
-exclude the sample. A fresh physical reading still contributes to the heatmap and cluster utilization.
+exclude the sample. A fresh physical reading still contributes to the heatmap and the pool compute mean.
 The series endpoint returns the cluster's `interval_s`, falling back to `poll_interval_s`. Charts
 break the line between samples more than two such intervals apart.
 

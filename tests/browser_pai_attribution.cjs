@@ -33,6 +33,7 @@ const fixtures = JSON.parse(execFileSync(process.env.PYTHON || path.join(root, '
       await page.setViewportSize({width,height:1000});
       await page.evaluate(async locale=>{window.locale=locale;window.fixture=structuredClone(window.originalFixture);await GM.render();},locale);
       const table=page.locator('.pai-rank-table.feature');
+      assert.match(await page.locator('.pai-rank-stats').innerText(),locale==='zh'?/窗口 GPU 占用率 62.5%/:/Window occupancy 62.5%/);
       const ranked=table.locator('tbody.ranked'), unranked=table.locator('tbody.unranked');
       assert.deepEqual(await ranked.locator('.c-rank .pai-rank-no').allTextContents(),['1','2']);
       assert.equal(await unranked.locator('tr.root').count(),1);
@@ -147,6 +148,7 @@ const fixtures = JSON.parse(execFileSync(process.env.PYTHON || path.join(root, '
     await page.getByRole('button',{name:'Feature',exact:true}).click();
     await page.evaluate(async()=>{window.fixture=structuredClone(window.emptyFixture);await GM.render();});
     assert.equal(await page.locator('.pai-rank-stat.total b').textContent(),'—');
+    assert.match(await page.locator('.pai-rank-stats').innerText(),/窗口 GPU 占用率 —/);
     assert.deepEqual(await page.locator('.pai-rank-table.feature tbody.ranked .pai-rank-no').allTextContents(),['—','—']);
     assert.equal(await page.locator('.pai-rank-table.feature tbody.unranked .c-usage').textContent(),'—');
     assert.deepEqual(errors,[]);

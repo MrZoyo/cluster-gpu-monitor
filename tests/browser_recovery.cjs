@@ -20,7 +20,7 @@ const workload = { WorkloadId: 'job-example', WorkloadName: 'Example development
 const pai = { enabled: true, state: 'ok', now, region: 'example-region', workspace_id: 'workspace-example',
   quota_id: 'quota-example', poll_interval_s: 120, round: { finished_at: now },
   sources: [{ name: 'nodes', state: 'ok', fetched_at: now }],
-  summary: { physical_gpus: 8, mapped_gpus: 1, measured_gpus: 1, compute_mean: 20,
+  summary: { physical_gpus: 8, pool_scheduled_gpus: 1, mapped_gpus: 1, measured_gpus: 1, compute_mean: 20,
     task_compute_mean: 20, task_measured_gpus: 1, cluster_compute_mean: 2.5, pool_compute_estimate: 2.5,
     cluster_known_gpus: 8, cluster_unallocated_gpus: 7 },
   quotas: [{ quota_id: 'quota-example', quota_name: 'Example quota', gpu_capacity: 8, gpu_used: 1 }],
@@ -141,12 +141,14 @@ const server = http.createServer((req, res) => {
       else if (pai.workloads.length > 1) pai.workloads.pop();
       await normal.evaluate(() => GM.render());
       const text = await normal.locator('.pai-scope .home-status').innerText();
-      check('home queue transition: no null ' + queued, !text.includes('null') && text.includes('排队') === queued);
+      const count = await normal.locator('.pai-scope .home-stats > :last-child b').innerText();
+      check('home queue transition: no null ' + queued, !text.includes('null') && count === (queued ? '1' : '0'));
     }
     pai.workloads.push(queuedWorkload);
     const homeStats = normal.locator('.pai-scope .home-stats > *');
-    check('home cluster denominator', (await homeStats.nth(1).innerText()).includes('3%'));
-    check('home task mean', (await homeStats.nth(2).innerText()).includes('20%'));
+    check('home allocation', await homeStats.nth(0).locator('b').innerText() === '12.5%');
+    check('home cluster denominator', (await homeStats.nth(1).locator('.home-metric-sub').innerText()).includes('2.5%'));
+    check('home task mean', await homeStats.nth(1).locator('b').innerText() === '20%');
     for (const route of ['overview', 'nodes', 'workloads', 'users', 'user/user-example', 'node/node-example', 'workload/job-example', 'ranking']) {
       await normal.evaluate(async route => { history.replaceState(null, '', '#/pai/' + route); await GM.render(); }, route);
       await normal.locator('.pai-tabs').waitFor();
@@ -159,9 +161,9 @@ const server = http.createServer((req, res) => {
       }
       if (route === 'workload/job-example') check('metric charts', await normal.locator('.pai-chart canvas').count() === 3);
       if (route === 'overview') {
-        const cluster = normal.locator('.pai-kpis .kpi').filter({ hasText: '集群 GPU 利用率（估算）' });
-        check('cluster utilization', await cluster.locator('.v').innerText() === '3%');
-        check('task mean label', (await normal.locator('.pai-kpis').innerText()).includes('计算均值（任务）'));
+        const cluster = normal.locator('.pai-kpis .kpi').filter({ hasText: '全池计算均值（估算）' });
+        check('pool compute mean', await cluster.locator('.v').innerText() === '2.5%');
+        check('task mean label', (await normal.locator('.pai-kpis').innerText()).includes('任务计算均值'));
         await shot(normal, 'pai-overview');
       }
     }

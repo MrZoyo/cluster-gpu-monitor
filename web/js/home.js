@@ -6,7 +6,10 @@ window.Home = (() => {
   const note = (text) => el("p", { class: "note" }, [text]);
   const STATE = { ok: ["正常", "Healthy", "ok"], stale: ["数据陈旧", "Stale", "warn"], error: ["采集失败", "Failed", "bad"] };
   const chip = (state) => el("span", { class: "pai-chip " + STATE[state][2] }, [t(STATE[state][0], STATE[state][1])]);
-  const stat = (k, v, hint) => el("div", { class: "mini-metric", title: hint || null }, [el("span", {}, [k]), el("b", {}, UI.figure(v))]);
+  const stat = (k, v, hint, sub) => el("div", { class: "mini-metric", title: hint || null }, [
+    el("span", {}, [k]), el("b", {}, UI.figure(v)),
+    sub == null ? null : el("small", { class: "home-metric-sub" }, [sub]),
+  ]);
   // 每格一张卡：数值按利用率着色，"free" 为空闲，null 为未知。
   // 8 格一组（常见的一台 8 卡机，或一柜 8 台），组间多留一点空，读出机器的节奏。
   const cell = (v) => el("i", { class: v === "free" ? "free" : v == null ? "none" : "", style: typeof v === "number" ? `--c:${UI.utilColor(v).bg}` : "" });

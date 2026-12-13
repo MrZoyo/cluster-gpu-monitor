@@ -214,7 +214,7 @@
         item(t("原配额空闲", "Quota idle"), String(s.free), s.free ? "good" : ""),
         item(t("已分配 GPU", "Allocated GPUs"), allocatedCount(m), "pai-slim-allocation", s.oversoldGpu
           ? el("small", { class: "pai-slim-borrowed", title: OVERSOLD_TIP() }, [el("i", { class: "pai-borrowed-swatch", "aria-hidden": "true" }), t(`借 ${gpus(s.oversoldGpu)}`, `${gpus(s.oversoldGpu)} borrowed`)]) : null),
-        item(t("计算均值（任务）", "Task compute mean"), pct(sum.task_compute_mean)),
+        item(t("任务计算均值", "Task compute"), meanPct(sum.task_compute_mean)),
         el("div", { class: "pai-slim-item" }, [estimateMetric(m, "slim")]),
         item(t("运行任务", "Running"), String(s.running)),
       ]),
@@ -229,7 +229,7 @@
   function estimateMetric(m, variant = "kpi") {
     const sum = m.summary || {}, info = m.estimateInfo || {}, available = num(sum.pool_compute_estimate) != null;
     const reasons = available ? [] : (info.reasons?.length ? info.reasons : [{labelZh:"当前快照未满足估算条件",labelEn:"The snapshot does not meet estimation requirements"}]);
-    const label = t("集群 GPU 利用率（估算）", "Pool GPU utilization (est.)");
+    const label = t("全池计算均值（估算）", "Pool compute (est.)");
     const reasonLabel = r => t(r.labelZh, r.labelEn);
     const taskState = status => ({Saving:t("保存中","saving"),Stopping:t("停止中","stopping"),Stopped:t("已停止","stopped"),
       Terminating:t("终止中","terminating"),Terminated:t("已终止","terminated"),Succeeded:t("已完成","completed"),Failed:t("已失败","failed"),
@@ -301,12 +301,19 @@
       tip.style.cssText = previousTip.style.cssText;
       requestAnimationFrame(()=>{if(UI.live(tip)===previousTip && previousTip.matches(":popover-open"))show();});
     }
+    const value = available ? meanPct(sum.pool_compute_estimate) : "—";
+    // 首页与任务计算均值共用一栏。短标签仍明确标出估算，全部原因随说明按钮展开。
+    if (variant === "home") return el("span", { class: "pai-estimate pai-estimate-home" }, [
+      el("span", { class: "pai-estimate-tag" }, [t("全池估算", "Pool est.")]),
+      el("span", { class: "pai-estimate-value" }, [value]), button, tip,
+      !available ? el("span", { class: "pai-home-reason" }, [shortReasons[0].text]) : null,
+    ]);
     const shown = shortReasons.slice(0, 2), rest = shortReasons.slice(2);
     return el("div", {class:"pai-estimate pai-estimate-" + variant + (available ? "" : " unavailable")}, [
       // 无值时显示等宽"—"，"暂无法估算"放在下方小字
-      el("div", {class:"pai-estimate-value v"}, [available ? pct(sum.pool_compute_estimate) : "—"]),
+      el("div", {class:"pai-estimate-value v"}, UI.figure(value)),
       // "（估算）"作为一段整体换行，不拆成"（估" / "算）"；textContent 与 label 相同
-      el("div", {class:"pai-estimate-heading k"}, [el("span", {}, [t("集群 GPU 利用率", "Pool GPU utilization "), el("span", {class:"pai-estimate-tag"}, [t("（估算）", "(est.)")])]), button]),
+      el("div", {class:"pai-estimate-heading k"}, [el("span", {}, [t("全池计算均值", "Pool compute "), el("span", {class:"pai-estimate-tag"}, [t("（估算）", "(est.)")])]), button]),
       available ? el("div", {class:"pai-estimate-summary hint"}, [t(`按 ${gpus(sum.physical_gpus)} 张物理卡折算`, `Across ${gpus(sum.physical_gpus)} physical GPUs`)])
         : el("div", {class:"pai-estimate-reasons hint"}, [el("span", {}, [t("暂无法估算", "Unavailable")]), ...shown.map(r=>el("span", {}, [r.text])),
           rest.length ? el("span", {class:"pai-estimate-more", title: rest.map(r=>r.text).join("\n")}, ["+" + rest.length]) : null]),
@@ -316,6 +323,9 @@
 
   const allocatedCount = (m) => m.summary?.pool_scheduled_gpus == null ? "—"
     : `${gpus(m.summary.pool_scheduled_gpus)} / ${gpus(m.summary.physical_gpus)}`;
+  const meanPct = (v) => v > 0 && v < 0.05 ? "<0.1%" : v > 0 && v < 9.95 ? pct1(v) : pct(v);
+  const allocationHint = () => t("运行任务的调度卡数 ÷ 物理卡总数，借用只计一次",
+    "Scheduled GPUs of running workloads / physical GPUs, borrowing counted once");
   // 借用是已分配量的子集：紫色只用于斜纹色块，文字保持中性色；完整口径在悬停提示里。
   const borrowedLabel = (m) => {
     const n = m.summary?.pool_scheduled_gpus == null ? "—" : gpus(m.sx.oversoldGpu);
@@ -327,13 +337,14 @@
     const s = m.sx, sum = m.summary || {};
     const scheduled = num(sum.pool_scheduled_gpus), physical = num(sum.physical_gpus);
     const part = (v) => (physical ? Math.max(0, Math.min(100, v / physical * 100)) : 0);
-    const meter = scheduled == null ? null : el("div", { class: "pai-kpi-meter", "aria-hidden": "true" }, [
+    const rate = UI.allocationPct(scheduled, physical);
+    const meter = rate === "—" ? null : el("div", { class: "pai-kpi-meter", "aria-hidden": "true" }, [
       el("i", { style: `width:${part(scheduled - s.oversoldGpu)}%` }), el("i", { class: "idle", style: `width:${part(s.oversoldGpu)}%` })]);
     const items = [
-      [String(s.physical), t("物理 GPU", "Physical GPUs"), plural(m.nodes.length, "节点", "node") + (s.types.length ? " · " + s.types.join(" / ") : "")],
-      [allocatedCount(m), t("已分配 GPU", "Allocated GPUs"), t("运行任务的调度卡数 / 物理卡；借用只计一次", "Scheduled GPUs of running workloads / physical GPUs; borrowing counted once"), "allocation"],
-      [pct(sum.task_compute_mean), t("计算均值（任务）", "Compute mean (tasks)"), taskMeanHint(sum)],
+      [rate, t("GPU 分配率", "GPU allocation"), allocationHint(), "allocation"],
+      [meanPct(sum.task_compute_mean), t("任务计算均值", "Task compute"), taskMeanHint(sum)],
       [null, null, null, "estimate"],
+      [String(s.physical), t("物理 GPU", "Physical GPUs"), plural(m.nodes.length, "节点", "node") + (s.types.length ? " · " + s.types.join(" / ") : "")],
       [String(s.running), t("运行中任务", "Running workloads"), `DSW ${s.dsw} · DLC ${s.dlc}`],
     ];
     // 来源陈旧时数值为最近成功值：整排压低明度并提示，不只靠页面级警告。
@@ -342,7 +353,9 @@
       el("div", { class: "v" }, UI.figure(v)), el("div", { class: "k" }, [k]),
       kind === "allocation" ? meter : null,
       // 长说明（口径）只进悬停提示：元素保留给读屏，视觉隐藏；短的节点/类型行照常显示
-      kind === "allocation" ? borrowedLabel(m) : el("div", { class: "hint" + (String(hint).length > 24 ? " tip-source" : "") }, [hint]),
+      kind === "allocation" ? el("div", {class:"hint pai-allocation-detail"}, [
+        el("span", {class:"pai-allocation-cards"}, [allocatedCount(m)]), borrowedLabel(m),
+      ]) : el("div", { class: "hint" + (String(hint).length > 24 ? " tip-source" : "") }, [hint]),
     ])));
   }
 
@@ -421,5 +434,5 @@
   }
 
   Object.assign(window.PaiUI, { cell, card, legend, header, slimHeader, kpis, taskMeanHint, clusterMeanHint, estimateMetric,
-    heatPanel, nodesPanel, healText, nodeChips, nodeTile, cardParts, allocatedCount });
+    heatPanel, nodesPanel, healText, nodeChips, nodeTile, cardParts, allocatedCount, allocationHint, meanPct });
 })();

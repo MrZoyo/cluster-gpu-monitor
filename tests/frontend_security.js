@@ -22,6 +22,11 @@ assert.equal(
   "&lt;img src=x onerror=&quot;alert(&#39;x&#39;)&quot;&gt; &amp;",
 );
 assert.equal(UI.escapeHtml(null), "");
+for (const [allocated, total, expected] of [
+  [0, 512, "0%"], [1, 512, "0.2%"], [448, 512, "87.5%"], [128, 128, "100%"],
+  [null, 8, "—"], [2, null, "—"], [0, 0, "—"], [-1, 8, "—"],
+  [9, 8, "—"], [1, 4096, "<0.1%"], [4095, 4096, ">99.9%"],
+]) assert.equal(UI.allocationPct(allocated, total), expected);
 
 const entry = (key, extra) => ({ key, enabled: true, order: 0, label: () => key, path: () => "/" + key, route: () => null,
   homeCard: () => ({}), health: {}, ...extra });

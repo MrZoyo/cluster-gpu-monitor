@@ -45,7 +45,8 @@ const { launch, loadPai, capture } = require('./pai_browser.cjs');
           borrowedTitle: cells.find(c => c.textContent === '47').title,
           heatNote: document.querySelector('#paiHeat .pai-note.oversold').textContent,
           title, cardLabel,
-          allocated: document.querySelector('.pai-allocation-kpi .v').textContent,
+          rate: document.querySelector('.pai-allocation-kpi .v').textContent,
+          allocated: document.querySelector('.pai-allocation-cards').textContent,
           borrowed: document.querySelector('.pai-allocation-kpi .pai-borrowed-subset').textContent,
           overflow: document.documentElement.scrollWidth > innerWidth };
       }, locale);
@@ -58,6 +59,7 @@ const { launch, loadPai, capture } = require('./pai_browser.cjs');
       assert.match(result.title, locale === 'zh' ? /Pod 映射一致/ : /match Pod mapping/);
       assert.match(result.heatNote, locale === 'zh' ? /已确认物理映射 2 卡/ : /2 have confirmed physical mappings/);
       assert.equal(result.allocated, '3 / 8');  // Borrowing is part of allocation, never added twice.
+      assert.equal(result.rate, '37.5%');
       assert.match(result.borrowed, locale === 'zh' ? /其中借用 2 卡/ : /Including 2 borrowed GPUs/);
       assert.equal(result.overflow, false);
       await capture(page, `borrowing-${locale}-${width}-top.png`);

@@ -141,10 +141,21 @@ If a round has finished and the state is `partial`, check `round.errors` for fai
 - A complete empty workload list confirms that the workspace has no workloads. If the nodes and
   both Pod views confirm zero allocations, this period contributes observed time at 0% physical
   utilization. Failed reads and incomplete pagination remain gaps.
-- “Compute mean (tasks)” on home and overview averages the latest fresh compute metrics across GPUs in
-  running tasks, with equal weight per GPU, including unmapped idle-time tasks. Unallocated GPUs and missing
-  or stale values are excluded. This is not an equal-weight average of task averages.
-- Pool GPU utilization is a monitored-workspace workload estimate over the owned physical capacity, including borrowing once.
+- Home highlights the **GPU allocation rate** and **task compute mean**. The smaller figures below them show
+  allocated / total GPUs and the estimated pool compute mean respectively. Overview places the three
+  percentages side by side. A GPU allocated to a task counts toward allocation even at 0% compute.
+- The **GPU allocation rate** divides the monitored workspace's running task GPU count
+  (`pool_scheduled_gpus`) by physical pool capacity (`physical_gpus`). Each task contributes its scheduled
+  count, falling back to requested GPUs only if the scheduled count is missing. A known zero stays zero.
+  Borrowed GPUs count once and do not increase capacity. If a running task lacks both counts, the total,
+  allocation rate and pool estimate remain unknown and unmapped cards cannot be certified idle. Missing
+  or zero capacity, or a task count exceeding physical capacity, also leaves the rate unknown.
+  Mapped allocation covers only GPUs with known placement.
+- The **task compute mean** (`task_compute_mean`) averages the latest fresh readings across GPUs in running
+  tasks, including unmapped idle-time tasks. Each GPU with a valid reading carries the same weight.
+  Unallocated GPUs and missing or stale readings are excluded.
+- The **estimated pool compute mean** (`pool_compute_estimate`) divides the sum of per-GPU compute
+  readings for running tasks in the monitored workspace by physical pool capacity, counting borrowing once.
   Unlocated workloads prevent counting unmapped cards as measured idle GPUs. It is not a complete per-card measurement of the whole tenant.
   The value also requires fresh topology/workloads, complete per-task compute metrics, counts within physical capacity,
   no conflicting/shared mappings, and no mapped allocation outside the running workload set.
@@ -153,11 +164,8 @@ If a round has finished and the state is `partial`, check `round.errors` for fai
   The backend remains the source of the value; the frontend explains a missing value from the same API snapshot.
   It neither substitutes zero nor relaxes the completeness checks. Stale mappings describe last-seen allocation,
   without claiming that the workload is still saving or stopping now.
-- “Allocated GPUs” sums running workloads’ scheduled GPUs, falling back to requested counts when absent,
-  and includes borrowing once. A purple “Including N borrowed GPUs” label appears in the same card.
-  Home and overview both use `pool_scheduled_gpus`. If a running workload lacks both counts, the total
-  and pool estimate remain unknown and unmapped cards cannot be certified idle. A known zero stays zero.
-  “Mapped allocation” describes only the subset with known physical mapping.
+- In the [demo](DEMO.en.md), 20 of 32 GPUs are allocated. Two of those GPUs lack compute readings.
+  Allocation remains 62.5%, the task compute mean uses the other 18 GPUs, and the pool estimate is unavailable.
 - The heatmap distinguishes physical allocation from measured compute. Only confirmed unallocated cards
   display `0`, requiring fresh, consistent nodes, workloads and both Pod views, with no unlocated running workloads.
   Located borrowed cards show the workload; compute stays unknown when metric indices cannot be safely joined.
@@ -250,8 +258,12 @@ boundaries, including the default, retain the existing accounting.
   coverage appears in the summary; a quota whose coverage differs clearly from the pool is marked in its row.
   With partial coverage, occupancy describes only observed intervals, and task history may be longer.
   Quota history is kept for 32 days with the same hourly boundaries as task rankings.
-- The page opens with a window summary: occupied GPU hours (deduplicated across all tasks), estimated pool GPU utilization, compute efficiency while occupied,
-  current pool task occupancy and active features (active users in the user view). “Near full” (window occupancy ≥ 90%) and “Low compute” (occupied-time compute efficiency
+- The ranking summary shows window occupancy, estimated pool compute mean, occupied GPU hours (deduplicated
+  across tasks), compute efficiency while occupied, current pool task occupancy and active features (active users in the user view).
+  **Window occupancy** divides occupied task GPU-hours, including borrowing, by physical capacity GPU-hours
+  over the same valid intervals as the estimated pool compute mean. Partial coverage describes only the
+  observed intervals. A missing or zero denominator yields “—”. Changing the window leaves current pool
+  task occupancy unchanged. “Near full” (window quota occupancy ≥ 90%) and “Low compute” (occupied-time compute efficiency
   < 10%) are cues only and do not change the order. Attribution rules, current-role history recalculation, observation times and denominators live in the collapsed reporting disclosure.
   The member-attribution update time includes the reporting timezone.
 - In feature usage bars, solid is direct submissions and outlined is attribution from the root quota, with both GPU-hour values, measurement time and denominators
@@ -303,7 +315,7 @@ The audit separates three questions:
    `gpu_metric_coverage_pct` reports the measured share of occupied GPU time. Missing samples are neither zero nor extrapolated to a full hour.
    Legacy `compute_mean` remains a sample mean; audit tables use GPU-time-weighted efficiency.
    GPU busy percentage is not FLOPS or training throughput efficiency.
-3. **Pool utilization over a period:** new `cluster` history integrates each observation with physical capacity counted once.
+3. **Window occupancy and estimated pool compute mean** use `cluster` history, integrating observations with physical capacity counted once.
    `task_utilization_estimate_pct` is workspace effective GPU time / physical pool capacity GPU time over the same valid intervals.
    `task_occupancy_pct` is occupied GPU time / capacity over those intervals. Borrowing contributes usage without adding capacity.
    This estimate covers the configured workspace; undisclosed workloads of other workspaces are not in its numerator.
@@ -387,7 +399,7 @@ from one SQLite read snapshot without computing recent means or user details.
 
 Overview `summary` adds `task_compute_mean` / `task_measured_gpus` and `cluster_compute_mean` /
 `cluster_known_gpus` / `cluster_unallocated_gpus`. The legacy `compute_mean` remains the fresh mapped
-physical-GPU mean; `metric_denominator` is the physical count, not the task mean denominator.
+physical-GPU mean. `metric_denominator` is the physical count. The task mean uses `task_measured_gpus` as its denominator.
 
 ## Validation, demo and limits
 

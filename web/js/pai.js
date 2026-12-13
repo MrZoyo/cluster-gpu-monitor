@@ -30,7 +30,7 @@ window.Modules?.register({
   // 排行使用独立的周报时间窗，不用顶栏时间窗。
   ranking: { label: () => PaiUI.t("排行", "Ranking"), path: "/pai/ranking", active: (view, params) => params.tab === "ranking" },
   homeCard(root) {
-    const { el, t, note, chip, pct, ago, nouns } = PaiUI;
+    const { el, t, note, chip, meanPct, ago, nouns } = PaiUI;
     const { stat, strip } = Home;
     const pai = Home.card("pai-scope", "PAI", t("PAI 平台", "PAI platform"), t("配额 · 节点与单卡 · DSW / DLC 任务 · 用户", "Quotas · nodes & GPUs · DSW / DLC · users"), "/pai", t("进入 PAI →", "Open PAI →"));
     const loaded = API.paiOverview().then((raw) => {
@@ -43,15 +43,16 @@ window.Modules?.register({
       }
       const m = PaiUI.prepare(raw), s = m.sx;
       pai.status.replaceChildren(...[chip(m.state), el("small", {}, [ago(m.updatedAt)]),
-        s.queued.length ? el("span", { class: "pai-chip " + (s.unschedulable.length ? "bad" : "warn") },
-          [t(`排队 ${s.queued.length}`, `${s.queued.length} queued`) + (s.unschedulable.length ? t(`（${s.unschedulable.length} 可能排不上）`, ` (${s.unschedulable.length} at risk)`) : "")]) : null].filter(Boolean));
+        s.unschedulable.length ? el("span", { class: "pai-chip bad" },
+          [t(`${s.unschedulable.length} 个任务可能排不上`, `${s.unschedulable.length} at risk`)]) : null].filter(Boolean));
       GM.setSourceHealth("pai", m.state, m.updatedAt, root);
       pai.body.replaceChildren(
         el("div", { class: "home-stats" }, [
-          stat(t("已分配 / 物理卡", "Allocated / physical"), PaiUI.allocatedCount(m)),
-          PaiUI.estimateMetric(m, "home"),
-          stat(t("计算均值（任务）", "Compute mean (tasks)"), pct(m.summary.task_compute_mean), PaiUI.taskMeanHint(m.summary)),
+          stat(t("GPU 分配率", "GPU allocation"), UI.allocationPct(m.summary.pool_scheduled_gpus, m.summary.physical_gpus),
+            PaiUI.allocationHint(), PaiUI.allocatedCount(m)),
+          stat(t("任务计算均值", "Task compute"), meanPct(m.summary.task_compute_mean), PaiUI.taskMeanHint(m.summary), PaiUI.estimateMetric(m, "home")),
           stat(t("运行任务", "Running"), String(s.running)),
+          stat(t("排队任务", "Queued"), String(s.queued.length)),
         ]),
         strip(m.cardsFlat.map((c) => c.state === "free" ? "free" : c.compute ? c.compute.value : null)),
         note([t(`每格一张物理卡（${s.physical}）。`, `One square per physical GPU (${s.physical}). `),

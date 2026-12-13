@@ -3,8 +3,8 @@
 简体中文 | [English](README.en.md)
 
 <p align="center">
-  <a href="docs/RELEASE_0.8.0.md">
-    <img src="docs/assets/badges/release.svg" alt="当前版本 Cluster GPU Monitor v0.8.0">
+  <a href="docs/RELEASE_0.8.1.md">
+    <img src="docs/assets/badges/release.svg" alt="当前版本 Cluster GPU Monitor v0.8.1">
   </a>
 </p>
 
@@ -33,8 +33,8 @@ Slurm 数据可由集群侧的只读采集服务提供给 Monitor 拉取，也�
 [原生部署](docs/DEPLOYMENT.md) ·
 [Docker Compose](docs/DOCKER.md)
 
-v0.8.0 统一裸金属加权均值和 PAI 分配口径，补充 Slurm 周排行覆盖提示，首页各数据源独立刷新。
-升级涉及采集器和 Web 后端，请先读 [v0.8.0 变更与升级说明](docs/RELEASE_0.8.0.md)。
+v0.8.1 在 PAI 和 Slurm 首页分开展示 GPU 分配率与计算负载。总览可对照任务或作业的计算均值和全池计算均值。
+从 v0.8.0 可只更新前端资源，详见 [v0.8.1 发布说明](docs/RELEASE_0.8.1.md)。
 
 ## 为什么用它
 
@@ -192,7 +192,7 @@ HTTPS 反向代理之后；仓库同时提供原生 systemd/Caddy 部署和 Dock
 | 选择文档 | [文档目录](docs/README.md) | [Documentation index](docs/README.en.md) |
 | 使用 PAI 监控 | [PAI 指南](docs/PAI.md) | [PAI guide](docs/PAI.en.md) |
 | 使用 Slurm 监控 | [Slurm 指南](docs/SLURM.md) | [Slurm guide](docs/SLURM.en.md) |
-| 了解本版变更 | [v0.8.0 发布说明](docs/RELEASE_0.8.0.md) | [Release notes](docs/RELEASE_0.8.0.md#english) |
+| 了解本版变更 | [v0.8.1 发布说明](docs/RELEASE_0.8.1.md) | [Release notes](docs/RELEASE_0.8.1.md#english) |
 | 配置机器与运行参数 | [配置参考](docs/CONFIGURATION.md) | [Configuration reference](docs/CONFIGURATION.en.md) |
 | 理解采集、存储与指标 | [架构与设计取舍](docs/ARCHITECTURE.md) | [Architecture and trade-offs](docs/ARCHITECTURE.en.md) |
 | 生成或发布演示数据 | [Demo 指南](docs/DEMO.md) | [Demo guide](docs/DEMO.en.md) |

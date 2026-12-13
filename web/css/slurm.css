@@ -36,6 +36,7 @@
 .slurm-kpis { grid-template-columns: repeat(7, minmax(0, 1fr)); }
 /* 数值字号随格子宽度和最长数值收缩（等宽字约 0.6em 一个字符），行高固定，各格高度一致。 */
 .slurm-kpis .kpi { container-type: inline-size; }
+.slurm-kpis .kpi .hint { color: var(--muted); font-variant-numeric: tabular-nums; line-height: 16px; }
 .slurm-kpis .kpi .v { overflow-wrap: anywhere; line-height: 32px; font-size: clamp(15px, calc(160cqi / var(--slurm-kpi-chars, 6)), 28px); }
 .slurm-kpis .kpi[tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .slurm-scope .slurm-panel { min-width: 0; }
@@ -326,8 +327,7 @@ body[data-theme="light"] .slurm-meter-bar { --slurm-track: color-mix(in srgb, va
 .slurm-home-strip .home-strip { gap: 4px 8px; }
 .slurm-home-strip .home-strip-g { grid-template-columns: repeat(8, 14px); grid-auto-rows: 14px; gap: 2px; }
 .slurm-home-strip .home-strip i { width: 14px; height: 14px; }
-/* 栏很窄时（英文、三个集群并排、约 1024 宽），英文读数标题缩小半号、格内间距收紧：
-   最长的 "Allocated / total cards" 与竖分隔线留出间隙，"Measured compute" 不越出格子。中文标题短，不受影响。 */
+/* 栏很窄时（英文、三个集群并排、约 1024 宽），英文读数标题缩小半号、格内间距收紧。 */
 .slurm-home-clusters > .slurm-home-cluster { container: slurm-home-col / inline-size; }
 @container slurm-home-col (max-width: 290px) {
   :lang(en) .slurm-home-card .slurm-home-cluster .home-stats > * { padding-right: 16px; }

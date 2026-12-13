@@ -19,6 +19,14 @@ window.UI = (function () {
   // 热力格的内联样式：填充色 + 格内字色
   const utilStyle = (v) => { const u = utilColor(v); return u.bg ? `--util-color:${u.bg};--util-ink:${u.ink}` : ""; };
   const fmtPct = (v) => (v == null ? "—" : Math.round(v) + "%");
+  // 分配率只看调度量和容量，不依赖单卡计算采样。容量缺失或为零时不显示 0%。
+  function allocationPct(allocated, total) {
+    if (!Number.isFinite(allocated) || !Number.isFinite(total) || total <= 0 || allocated < 0 || allocated > total) return "—";
+    const tenths = Math.round(allocated / total * 1000);
+    if (allocated > 0 && !tenths) return "<0.1%";
+    if (allocated < total && tenths === 1000) return ">99.9%";
+    return tenths / 10 + "%";
+  }
   // Older backends omit util_coverage. Preserve a measured zero, omit an unknown percentage.
   const utilCoverageHint = (ratio) => Number.isFinite(ratio)
     ? I18n.t("util_coverage_hint", { pct: Math.round(ratio * 1000) / 10 }) : null;
@@ -366,5 +374,5 @@ window.UI = (function () {
   }
 
   const live = node => window.LiveDOM ? LiveDOM.live(node) : node;
-  return { live, figure, segments, hostHealth, hostStatus, hostStatusDetail, utilColor, utilStyle, fmtPct, utilCoverageHint, fmtGB, clusterVar, escapeHtml, Palette, el, gpuCard, gpuPlaceholder, utilCell, ago, badgeRow };
+  return { live, figure, segments, hostHealth, hostStatus, hostStatusDetail, utilColor, utilStyle, fmtPct, allocationPct, utilCoverageHint, fmtGB, clusterVar, escapeHtml, Palette, el, gpuCard, gpuPlaceholder, utilCell, ago, badgeRow };
 })();

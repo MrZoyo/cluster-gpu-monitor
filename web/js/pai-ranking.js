@@ -310,7 +310,8 @@
       stat(t("占用 GPU·小时合计", "Total occupied GPU-hours"), hrs(total), [total == null ? small(t("该窗口无任务历史", "No task history in this window"))
         : small(t(`其中借用 ${hrs(idle)}`, `${hrs(idle)} borrowed`))],
         total ? usageBar([{ v: total - idle, color: "var(--accent)" }, { v: idle, idle: true }], total) : null, "total"),
-      stat(t("集群 GPU 利用率（估算）", "Pool GPU utilization (est.)"), pct1(cluster.task_utilization_estimate_pct), [
+      stat(t("全池计算均值（估算）", "Pool compute (est.)"), pct1(cluster.task_utilization_estimate_pct), [
+        small(t(`窗口 GPU 占用率 ${pct1(cluster.task_occupancy_pct)}`, `Window occupancy ${pct1(cluster.task_occupancy_pct)}`)),
         small(t(`时间覆盖 ${share(cluster.task_estimate_coverage_pct)}`, `${share(cluster.task_estimate_coverage_pct)} coverage`)),
         cover != null && cover < 95 ? small(t(`配额覆盖不足 ${share(cover)}`, `${share(cover)} quota coverage`), "warn") : null], meter(cluster.task_utilization_estimate_pct)),
       stat(t("占用期间计算效率", "Compute while occupied"), measured ? pct1(effective / measured * 100) : "—", [
@@ -387,8 +388,8 @@
       t("GPU·小时 = 调度卡数 × 采集器观测到的运行时长；用户用量条保留原始提交 Quota 分段，斜纹为闲时借用（自有资源）。", "Occupied GPU-hours = scheduled GPUs × observed running time; user bars retain submission Quota segments, hatched is borrowing within the owned pool."),
       t("有效 GPU·小时按单卡计算利用率加权；CPU、内存为申请量 × 时长，利用率为占 Pod limit 的百分比。缺测不计零。", "Effective GPU-hours are compute-weighted; CPU and RAM are requested amounts × time, utilization is relative to the Pod limit. Missing metrics are unknown."),
     ];
-    items.push(t("集群估算 = 监控工作空间任务的计算 GPU 时间 ÷ 同期物理池容量 GPU 时间。包含自有池借用，只使用任务和单卡指标完整、数量不超过物理容量的观测段；与总窗口的时间覆盖分别展示。普通与闲时 Pod 映射未确认时，不能将对应物理卡判为空闲。计算利用率不是 FLOPS 或训练吞吐效率。",
-      "Pool estimate = monitored workspace effective GPU time / physical pool capacity GPU time over the same valid intervals. Borrowing is included once. Only complete, capacity-consistent observations contribute; time coverage is separate. GPUs cannot be declared idle until regular and borrowed Pod mappings are confirmed. GPU utilization is not FLOPS or training throughput efficiency."));
+    items.push(t("全池计算均值（估算）和窗口 GPU 占用率分别用监控工作空间任务的有效计算卡时、占用卡时除以同期物理池容量卡时。借用只计一次。仅统计任务和单卡指标完整、数量不超过物理容量的观测段，同时显示时间覆盖率。普通与闲时 Pod 映射未确认时，不能将对应物理卡判为空闲。计算利用率不代表 FLOPS 或训练吞吐效率。",
+      "Pool compute and window occupancy divide effective and occupied GPU-hours, respectively, by physical capacity GPU-hours over the same valid intervals. Borrowing is included once. Only complete, capacity-consistent observations contribute. Time coverage is shown separately. GPUs cannot be declared idle until regular and borrowed Pod mappings are confirmed. GPU utilization does not measure FLOPS or training throughput efficiency."));
     items.push(t(`每周起点：${weekRule(data)}。历史按 UTC 小时汇总，保留 32 天；周界未对齐 UTC 整点时，边界小时按重叠时长估算。CSV 包含时区、周界、分母和覆盖率。`,
       `Weeks start ${weekRule(data)}. History uses UTC-hour buckets, kept for 32 days; partial boundary hours are estimated by overlap. CSV includes timezone, week rule, denominators and coverage.`));
     return el("details", { class: "pai-rank-method", open: rankState.methodOpen ? "" : null,

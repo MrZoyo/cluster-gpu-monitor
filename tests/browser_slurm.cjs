@@ -127,9 +127,13 @@ const web = path.resolve(__dirname, '../web');
       assert.equal(await page.locator('.slurm-map .slurm-cell.idle').count(), 2);
       assert.equal(await page.locator('.slurm-map .pai-legend i.slurm-idle-key').count(), 1);
       assert.match(await page.locator('.slurm-kpis').textContent(), /32 \/ 128 TiB/);
-      // The header reads like the PAI one: the compute mean on cards held by jobs, then the cluster-wide utilization.
-      assert.deepEqual(await page.locator('.slurm-kpis .kpi').evaluateAll(cells => cells.slice(1, 3).map(cell => cell.textContent)),
-        locale === 'zh' ? ['0%计算均值（作业）', '64%集群利用率'] : ['0%Compute mean (jobs)', '64%Cluster utilization']);
+      // Scheduling, attributed job samples and all physical samples have independent denominators.
+      const gpuLabels = locale === 'zh' ? ['GPU 分配率', '作业计算均值', '全池计算均值'] : ['GPU allocation', 'Job compute', 'Pool compute'];
+      const pair = locale === 'zh' ? '192 / 512 卡' : '192 / 512 GPUs';
+      assert.deepEqual((await page.locator('.slurm-kpis .kpi .k').allTextContents()).slice(0, 3), gpuLabels);
+      assert.deepEqual((await page.locator('.slurm-kpis .kpi .v').allTextContents()).slice(0, 3), ['37.5%', '0%', '64%']);
+      assert.equal(await page.locator('.slurm-kpis .kpi').first().locator('.hint').textContent(), pair);
+      assert.match(await page.locator('.slurm-kpis .kpi').nth(2).getAttribute('title'), /448/);
       // Placement is known, but a reading from the previous job remains a physical reading only.
       await page.evaluate(() => {
         Object.assign(window.sample.nodes[0].cards[0], { compute_pct: 95, job_sample: false });
@@ -467,13 +471,29 @@ const web = path.resolve(__dirname, '../web');
       assert.equal(await card.locator('.slurm-home-cluster').first().locator('.home-strip i').count(), 64);
       assert.match(await card.locator('.home-body > .note').textContent(), locale === 'zh' ? /每格一个节点/ : /One square per node/);
       assert.equal(await card.locator('.home-status').textContent(), '');
-      // Long values stay inside each metric cell.
-      await page.evaluate(() => Object.assign(window.sample.summary, { allocated_gpus: 1024, total_gpus: 2048, running: 12345, pending: 6789 }));
+      const stats = card.locator('.home-stats').first();
+      assert.deepEqual((await stats.locator('.mini-metric > span').allTextContents()).slice(0, 2), gpuLabels.slice(0, 2));
+      assert.deepEqual(await stats.locator('b').allTextContents(), ['37.5%', '0%', '2', '2']);
+      assert.deepEqual(await stats.locator('.home-metric-sub').allTextContents(), [pair, locale === 'zh' ? '全池均值 64%' : 'Pool 64%']);
+      // No allocation data and no assigned samples must not become zeros or inherit the pool value.
+      await page.evaluate(() => {
+        window.sample.summary.allocated_gpus = null;
+        window.sample.nodes[0].cards[0].job_sample = false;
+        window.sample.nodes[1].cards[0].fresh = false;
+      });
       card = await home();
-      const figuresFit = () => card.locator('.home-stats .mini-metric').evaluateAll(cells => cells.every(cell => {
-        const figure = cell.querySelector('b');
-        return figure.getBoundingClientRect().left + figure.scrollWidth <= cell.getBoundingClientRect().right + 1;
-      }));
+      assert.deepEqual((await stats.locator('b').allTextContents()).slice(0, 2), ['—', '—']);
+      assert.match(await stats.locator('.home-metric-sub').last().textContent(), /64%$/);
+      // Long values stay inside each metric cell.
+      await page.evaluate(() => {
+        delete window.sample.nodes[0].cards[0].job_sample;
+        delete window.sample.nodes[1].cards[0].fresh;
+        Object.assign(window.sample.summary, { allocated_gpus: 1024, total_gpus: 2048, running: 12345, pending: 6789 });
+      });
+      card = await home();
+      const figuresFit = () => card.locator('.home-stats .mini-metric').evaluateAll(cells => cells.every(cell =>
+        [...cell.querySelectorAll('b, small')].every(figure =>
+          figure.getBoundingClientRect().left + figure.scrollWidth <= cell.getBoundingClientRect().right + 1)));
       assert(await figuresFit());
       await page.evaluate(() => {
         SlurmUI.site.clusters = window.clusters.slice(0, 1);

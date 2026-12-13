@@ -1367,11 +1367,6 @@ body[data-theme="light"] { --pai: #0b5cad; --pai-dark: #084a8c; --pai-soft: rgba
 .pai-estimate-reasons { display: flex; flex-wrap: wrap; gap: 2px 8px; overflow-wrap: anywhere; color: var(--faint); }
 .pai-estimate-reasons > span + span::before { content: "·"; margin-right: 8px; color: var(--faint); }
 .pai-estimate-more { font-family: var(--mono); color: var(--faint); cursor: help; }
-.pai-estimate-home { display: flex; flex-direction: column; gap: 4px; }
-.pai-estimate-home .pai-estimate-heading { order: 2; color: var(--muted); font-size: 12px; line-height: 1.4; }
-.pai-estimate-home .pai-estimate-value { font: 500 22px/1.15 var(--mono); letter-spacing: -.3px; }
-.pai-estimate-home.unavailable .pai-estimate-value { font: 500 16px/1.6 var(--sans); color: var(--muted); }
-.pai-estimate-home .hint { order: 3; color: var(--faint); font-size: 11.5px; line-height: 1.45; }
 .pai-estimate-slim { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .pai-estimate-slim .pai-estimate-heading { order: -1; display: flex; align-items: center; gap: 2px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .pai-estimate-slim .pai-estimate-info { width: 20px; height: 20px; margin: -3px 0; }
@@ -2217,12 +2212,11 @@ td { font-variant-numeric: tabular-nums; }
 .home-stats .mini-metric { gap: 6px; }
 .home-stats .mini-metric > span { order: -1; font-size: 12px; line-height: 16px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .home-stats .mini-metric b { font-size: 32px; font-weight: 400; line-height: 36px; letter-spacing: -.6px; }
+.home-stats .home-metric-sub {
+  color: var(--muted); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums;
+  max-width: 100%; overflow-wrap: anywhere;
+}
 .home-card:not(.slurm-home-card) .home-stats { min-height: 88px; }
-.home-stats .pai-estimate-home { gap: 6px; }
-.home-stats .pai-estimate-home .pai-estimate-heading { order: -1; line-height: 16px; white-space: nowrap; }
-.home-stats .pai-estimate-home .pai-estimate-heading > span { overflow: hidden; text-overflow: ellipsis; }
-.home-stats .pai-estimate-home.unavailable .pai-estimate-value { font: 400 18px/36px var(--sans); }
-.home-stats .pai-estimate-home .hint { font-size: 11.5px; }
 .home-strip { display: flex; flex-wrap: wrap; gap: 6px 12px; max-width: none; }
 .home-strip-g { display: grid; grid-template-columns: repeat(8, 15px); grid-auto-rows: 15px; gap: 3px; }
 .home-strip i { width: 15px; height: 15px; border-radius: 1px; }
@@ -2269,8 +2263,6 @@ td { font-variant-numeric: tabular-nums; }
 /* 估算读数与相邻读数同一条基线：标题行固定 16px，信息按钮不撑高 */
 .pai-estimate-kpi .pai-estimate-heading { height: 16px; align-items: center; white-space: nowrap; }
 .pai-estimate-kpi .pai-estimate-info { width: 18px; height: 18px; margin: -1px 0 -1px 0; }
-.home-stats .pai-estimate-home .pai-estimate-heading { height: 16px; align-items: center; }
-.home-stats .pai-estimate-home .pai-estimate-info { width: 18px; height: 18px; margin: -1px 0; }
 /* 面板头里的标题不再带自己的下边距（与 .panel h3 同权重，放在后面） */
 .pai-panel-head h3, .pai-panel-head > h3 { margin: 0; }
 /* PAI 已分配读数：比例条和"其中借用"贴近数字 */
@@ -2309,7 +2301,7 @@ td { font-variant-numeric: tabular-nums; }
   .home-strip-g { grid-template-columns: repeat(8, 12px); grid-auto-rows: 12px; gap: 2px; }
   .home-strip i { width: 12px; height: 12px; }
 }
-.pai-estimate-kpi .pai-estimate-heading > span, .home-stats .pai-estimate-home .pai-estimate-heading > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pai-estimate-kpi .pai-estimate-heading > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 数字列：表头仍用正文字体；右对齐的数字列和后面左对齐的文字列之间多留一段空 */
 th.num { font-family: var(--sans); }
 @media (min-width: 761px) {
@@ -2484,8 +2476,7 @@ body[data-theme="light"] .cluster-block { background: #f7f6f2; }
 .pai-head .alert > span:not(.alert-sub) { white-space: normal; line-height: 16px; }
 /* 估算读数：信息图标不撑高标签行；无值时是等宽"—" */
 .pai-estimate-kpi .pai-estimate-info, .home-stats .pai-estimate-home .pai-estimate-info { width: 16px; height: 16px; margin: 0 0 0 2px; }
-.pai-estimate.unavailable .pai-estimate-value, .home-stats .pai-estimate-home.unavailable .pai-estimate-value { font: 400 30px/34px var(--mono); color: var(--faint); letter-spacing: 0; }
-.home-stats .pai-estimate-home.unavailable .pai-estimate-value { font-size: 32px; line-height: 36px; }
+.pai-estimate.unavailable .pai-estimate-value { font: 400 30px/34px var(--mono); color: var(--faint); letter-spacing: 0; }
 .pai-estimate-slim.unavailable .pai-estimate-value { font: 500 17px/1.2 var(--mono); color: var(--faint); }
 .pai-estimate-reasons > span:first-child { color: var(--muted); }
 
@@ -2660,11 +2651,8 @@ body[data-theme="light"] .cluster-block { background: #f9f6ee; }
 /* 首页与 PAI 页头 ≤760：读数标签换行显示完整，不用省略号（中英文都适用；宽屏版面不变） */
 @media (max-width: 760px) {
   .home-stats .mini-metric > span,
-  .home-stats .pai-estimate-home .pai-estimate-heading,
-  .home-stats .pai-estimate-home .pai-estimate-heading > span,
   .pai-estimate-kpi .pai-estimate-heading,
   .pai-estimate-kpi .pai-estimate-heading > span { white-space: normal; overflow: visible; text-overflow: clip; word-break: keep-all; overflow-wrap: anywhere; }
-  .home-stats .pai-estimate-home .pai-estimate-heading,
   .pai-estimate-kpi .pai-estimate-heading { height: auto; align-items: flex-start; }
 }
 /* 单卡页"各窗平均利用率"：表头与下面的读数同样右对齐（所有宽度），读起来是同一列；
@@ -2682,3 +2670,14 @@ body[data-theme="light"] .cluster-block { background: #f9f6ee; }
 }
 /* "（估算）""(est.)" 这类后缀整体换行，不拆成"（估" / "算）" */
 .pai-estimate-tag { white-space: nowrap; }
+/* 首页的全池估算是任务均值的副读数。按钮与数值同行，缺测时保留最优先的一条原因。 */
+.home-stats .mini-metric .pai-estimate-home {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px 4px;
+}
+.home-stats .mini-metric .pai-estimate-home span { order: 0; }
+.home-stats .mini-metric .pai-estimate-home .pai-info-icon { display: inline-grid; font-size: 9px; }
+.home-stats .pai-estimate-home .pai-estimate-value { white-space: nowrap; }
+.home-stats .pai-estimate-home .pai-home-reason { flex-basis: 100%; }
+.pai-allocation-kpi .pai-kpi-meter { margin-top: 0; }
+.pai-allocation-detail { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+.pai-allocation-cards { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }

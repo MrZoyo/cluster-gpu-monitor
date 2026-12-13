@@ -48,16 +48,28 @@ const { launch, loadPai, capture } = require('./pai_browser.cjs');
       for(const mode of ['overview','nodes','home']) {
         await page.evaluate(mode=>renderEstimate(mode),mode);
         // Saving jobs still have physical mappings. Only running allocations count here.
-        if (mode === 'home') assert.equal(await page.locator('.pai-scope .home-stats b').first().textContent(), '12 / 128');
-        if (mode === 'overview') assert.equal(await page.locator('.pai-allocation-kpi .v').textContent(), '12 / 128');
+        if (mode === 'home') {
+          const stats=page.locator('.home-card.pai-scope .home-stats > .mini-metric');
+          assert.deepEqual(await stats.locator('b').allTextContents(),['9.4%','25%','1','0']);
+          assert.equal(await stats.first().locator('.home-metric-sub').textContent(), '12 / 128');
+        }
+        if (mode === 'overview') {
+          assert.deepEqual((await page.locator('.pai-kpis .v').allTextContents()).slice(0,3),['9.4%','25%','—']);
+          assert.equal(await page.locator('.pai-allocation-cards').textContent(), '12 / 128');
+        }
         const metric=page.locator('.pai-estimate'),button=metric.locator('.pai-estimate-info'),tip=metric.locator('[popover]');
         assert.equal(await metric.count(),1);
         // No value: the reading is a monospaced dash and the reason line opens with "Unavailable".
         assert.equal(await metric.locator('.pai-estimate-value').innerText(),'—');
-        assert.equal(await metric.locator('.pai-estimate-reasons > span').first().innerText(),locale==='zh'?'暂无法估算':'Unavailable');
-        assert.equal(await metric.locator('.pai-estimate-heading > span').first().textContent(),locale==='zh'?'集群 GPU 利用率（估算）':'Pool GPU utilization (est.)');
-        assert.match(await metric.locator('.pai-estimate-reasons').innerText(),locale==='zh'?/8 张卡保存中/:/8 GPUs saving/);
-        assert.match(await metric.locator('.pai-estimate-reasons').innerText(),locale==='zh'?/2 张卡缺指标/:/2 GPUs missing metrics/);
+        if (mode === 'home') {
+          assert.equal(await metric.locator('.pai-estimate-tag').innerText(),locale==='zh'?'全池估算':'Pool est.');
+          assert.match(await metric.locator('.pai-home-reason').innerText(),locale==='zh'?/8 张卡保存中/:/8 GPUs saving/);
+        } else {
+          assert.equal(await metric.locator('.pai-estimate-reasons > span').first().innerText(),locale==='zh'?'暂无法估算':'Unavailable');
+          assert.equal(await metric.locator('.pai-estimate-heading > span').first().textContent(),locale==='zh'?'全池计算均值（估算）':'Pool compute (est.)');
+          assert.match(await metric.locator('.pai-estimate-reasons').innerText(),locale==='zh'?/8 张卡保存中/:/8 GPUs saving/);
+          assert.match(await metric.locator('.pai-estimate-reasons').innerText(),locale==='zh'?/2 张卡缺指标/:/2 GPUs missing metrics/);
+        }
         assert.equal(await tip.isVisible(),false);
         assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
         await metric.scrollIntoViewIfNeeded();
@@ -65,6 +77,7 @@ const { launch, loadPai, capture } = require('./pai_browser.cjs');
         if(mode !== 'home') continue;
         await button.hover();assert.equal(await tip.isVisible(),true);
         assert.match(await tip.innerText(),/Checkpoint example/);
+        assert.equal(await tip.locator('li').count(),2);
         assert(await tip.evaluate(n=>{const r=n.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth+1&&r.top>=0&&r.bottom<=innerHeight+1;}));
         await capture(page,`estimate-${locale}-${width}-${mode}-open.png`);
         await page.mouse.move(0,0);await tip.waitFor({state:'hidden',timeout:2000});
@@ -80,10 +93,19 @@ const { launch, loadPai, capture } = require('./pai_browser.cjs');
           const r=n.getBoundingClientRect(),b=document.querySelector('.pai-estimate-info').getBoundingClientRect();
           return r.left>=0&&r.right<=innerWidth+1&&r.top>=0&&r.bottom<=innerHeight+1&&(r.top>=b.bottom||r.bottom<=b.top);
         }));
-        assert.match(await metric.locator('.pai-estimate-reasons').innerText(),locale==='zh'?/8 张卡停止中/:/8 GPUs stopping/);
+        assert.match(await metric.locator('.pai-home-reason').innerText(),locale==='zh'?/8 张卡停止中/:/8 GPUs stopping/);
         assert.match(await tip.innerText(),/Updated checkpoint/);
         await button.click();assert.equal(await tip.isVisible(),false);
         await page.evaluate(()=>{fixture=structuredClone(original);});
+      }
+      for (const [scheduled, capacity, rate] of [[null,128,'—'],[0,null,'—'],[0,0,'—'],[0,128,'0%'],[128,128,'100%']]) {
+        await page.evaluate(async ([scheduled,capacity])=>{
+          fixture=structuredClone(original);
+          Object.assign(fixture.summary,{pool_scheduled_gpus:scheduled,physical_gpus:capacity});
+          await renderEstimate('overview');
+        },[scheduled,capacity]);
+        assert.equal(await page.locator('.pai-allocation-kpi .v').textContent(),rate);
+        assert.equal(await page.locator('.pai-kpi-meter').count(),rate==='—'?0:1);
       }
       for(const value of [0,14.0625]) {
         await page.evaluate(async value=>{

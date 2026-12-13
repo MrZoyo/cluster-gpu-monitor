@@ -3,11 +3,11 @@ window.Views = window.Views || {};
 window.SlurmUI = (() => {
   const { el } = UI;
   const {
-    t, href, link, note, number, count, omittedJobs, instant, clock, age, resourcePair,
-    setDocs, docsRow, chip, select, meanPct, computePct,
+    t, href, link, note, count, omittedJobs, instant, clock, age,
+    setDocs, docsRow, chip, select, computePct,
   } = window.SlurmUI.common;
   const { nodesPanel, nodeDetail, jobsPanel, jobDetail, sourcesPanel } = window.SlurmUI.details;
-  const { spotlight, overviewPanel } = window.SlurmUI.overview;
+  const { spotlight, overviewPanel, gpuMetrics } = window.SlurmUI.overview;
   const { historySpot, historyPanel, rankingPanel } = window.SlurmUI.accounting;
   // 启动时由状态接口填入：已配置的集群、采集间隔，以及最近打开的集群。
   const site = { clusters: [], pollInterval: null, selected: null };
@@ -104,12 +104,10 @@ window.SlurmUI = (() => {
     if (Object.keys(raw.sources || {}).length) root.appendChild(sourcesPanel(raw.sources));
   }
 
-  // 一个读数排出来大约多宽（em）：等宽数字每个 0.6em；UI.figure 把" / 总数"和"%"排成 0.56 倍的小字。
+  // 首页主读数的宽度（em）：等宽数字每个 0.6em，百分号排成 0.56 倍的小字。
   const figureEm = text => {
     const value = String(text);
-    const slash = value.indexOf(" / ");
-    const [main, rest] = slash > 0 ? [value.slice(0, slash), value.slice(slash)] : /%$/.test(value) ? [value.slice(0, -1), "%"] : [value, ""];
-    return 0.6 * [...main].length + 0.6 * 0.56 * [...rest].length;
+    return 0.6 * (value.length - (value.endsWith("%") ? 0.44 : 0));
   };
   // 首页色带：卡数不多时每格一张卡，否则每格一个节点（节点内各卡的均值）。
   const HOME_STRIP_CARDS = 96;
@@ -138,27 +136,28 @@ window.SlurmUI = (() => {
       const legend = strips.some(values => values.length) ? Home.note(perCard
         ? t("每格一张卡，颜色为最新计算利用率。", "One square per card, colored by latest compute utilization.")
         : t("每格一个节点，颜色为节点内各卡计算利用率的均值。", "One square per node, colored by the mean compute utilization of its cards.")) : null;
+      let widest = 3;
       const blocks = site.clusters.map((info, index) => {
         const raw = snapshots[index];
         const summary = raw.summary || {};
         const values = strips[index];
+        const { allocation, job, pool } = gpuMetrics(raw);
+        const running = count(summary.running), pending = count(summary.pending);
+        widest = Math.max(widest, ...[allocation.amount, job.amount, running, pending].map(figureEm));
         return el("div", { class: "slurm-home-cluster" }, [
           many ? el("div", { class: "slurm-home-cluster-head" }, [link(info.name || info.id, href(info.id)), ...status(raw)]) : null,
           raw.summary ? el("div", { class: "home-stats" }, [
-            stat(t("已分配 / 总卡数", "Allocated / total cards"), resourcePair(summary.allocated_gpus, summary.total_gpus)),
-            stat(t("集群利用率", "Utilization"), meanPct(number(summary.compute_pct)),
-              t("全部有读数的卡的实测计算均值", "Measured compute across all sampled cards")),
-            stat(t("运行作业", "Running jobs"), count(summary.running)),
-            stat(t("排队作业", "Queued jobs"), count(summary.pending)),
+            stat(allocation.label, allocation.amount, allocation.hint, allocation.sub),
+            stat(job.label, job.amount, `${job.hint} · ${pool.hint}`, t(`全池均值 ${pool.amount}`, `Pool ${pool.amount}`)),
+            stat(t("运行作业", "Running jobs"), running),
+            stat(t("排队作业", "Queued jobs"), pending),
           ]) : note(raw.state === "error" ? t("快照读取失败", "Unable to read snapshot") : t("等待首轮采集", "Waiting for the first snapshot")),
           // 只有一个集群时说明跟着色带走；多个集群共用一条，放在最下面。
           values.length ? el("div", { class: "slurm-home-strip" }, [strip(values), many ? null : legend]) : null,
         ]);
       });
       if (!many) home.status.replaceChildren(...status(snapshots[0]).filter(Boolean));
-      // 读数字号按各栏里最宽的读数定（所有栏同一个字号，数字仍在一条线上）：真实数据里"1,024 / 2,048"这类长数字也不越出格子
-      const widest = Math.max(3, ...snapshots.flatMap(raw => raw.summary ? [resourcePair(raw.summary.allocated_gpus, raw.summary.total_gpus),
-        meanPct(number(raw.summary.compute_pct)), count(raw.summary.running), count(raw.summary.pending)] : []).map(figureEm));
+      // 所有栏共用最宽主读数对应的字号，卡数在次行单独排版。
       home.body.replaceChildren(el("div", { class: "slurm-home-clusters", style: `--slurm-home-em:${widest.toFixed(2)}` }, blocks),
         // replaceChildren 会把 null 写成文字"null"，所以没有共用说明时什么都不传。
         ...(many && legend ? [legend] : []));

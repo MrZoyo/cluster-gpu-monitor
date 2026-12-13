@@ -8,37 +8,54 @@ window.SlurmUI.overview = (() => {
   } = window.SlurmUI.common;
   const { seriesPanel } = window.SlurmUI.details;
   const COMPACT_NODES = 24;  // 加速卡节点多于这个数时，热力图改用紧凑格子
-  // 和 PAI 页头同一组读数：已分配、作业占用的卡上的计算均值、摊到全部卡上的集群利用率。
-  function kpis(summary, raw = {}) {
-    const { compute_pct: compute, compute_sampled: sampled } = summary;
+  // 首页与总览共用同一批作业样本。调度分配率不依赖设备是否有读数。
+  function gpuMetrics(raw) {
+    const { allocated_gpus: allocated, total_gpus: total, compute_pct: compute, compute_sampled: sampled } = raw.summary || {};
     // 作业占用的卡（能对上唯一作业的）上的读数，每卡等权；没有读数的卡不计
     const owners = cardOwners(raw.jobs || []);
     const held = (raw.nodes || []).flatMap(node => (node.cards || [])
       .filter(card => jobSample(card, owners.get(`${node.name}/${card.index}`))).map(computePct)).filter(reading => reading != null);
     const jobMean = held.length ? held.reduce((sum, reading) => sum + reading, 0) / held.length : null;
-    const share = number(summary.allocated_gpus) != null && summary.total_gpus > 0 ? summary.allocated_gpus / summary.total_gpus * 100 : null;
+    const pair = resourcePair(allocated, total);
+    return {
+      allocation: {
+        label: t("GPU 分配率", "GPU allocation"),
+        amount: UI.allocationPct(allocated, total),
+        sub: t(`${pair} 卡`, `${pair} GPUs`),
+        hint: t("已分配卡数 / 总卡数。未分配的卡能否调度，还取决于节点状态和资源限制。",
+          "Allocated GPUs / total GPUs. Whether unallocated GPUs can be scheduled also depends on node state and resource limits."),
+      },
+      job: {
+        label: t("作业计算均值", "Job compute"), amount: meanPct(jobMean),
+        hint: held.length
+          ? t(`运行作业占用的 ${count(held.length)} 张卡的实测计算均值，每卡等权；没有读数的卡不计`,
+            `Measured compute across the ${count(held.length)} ${held.length === 1 ? "card" : "cards"} held by running jobs, weighted equally; cards without a reading are left out`)
+          : t("没有占卡的运行作业，或其占用的卡没有可归属的读数", "No running job holds a card, or no readings can be attributed to it"),
+      },
+      pool: {
+        label: t("全池计算均值", "Pool compute"), amount: meanPct(compute),
+        hint: t(`全部 ${count(sampled)} 张有读数的卡的实测计算均值，包含未分配的卡`,
+          `Measured compute across all ${count(sampled)} sampled ${sampled === 1 ? "card" : "cards"}, unallocated ones included`),
+      },
+    };
+  }
+  function kpis(raw) {
+    const summary = raw.summary || {};
+    const { allocation, job, pool } = gpuMetrics(raw);
     const fields = [
-      [t("加速卡 已分配 / 总数", "Allocated / cards"), resourcePair(summary.allocated_gpus, summary.total_gpus),
-        (share == null ? "" : t(`分配率 ${meanPct(share)}。`, `${meanPct(share)} allocated. `))
-          + t("未分配的卡能否调度，还取决于节点状态和资源限制。", "Whether an unallocated card can be scheduled also depends on node state and resource limits.")],
-      [t("计算均值（作业）", "Compute mean (jobs)"), meanPct(jobMean), held.length
-        ? t(`运行作业占用的 ${count(held.length)} 张卡的实测计算均值，每卡等权；没有读数的卡不计`,
-          `Measured compute across the ${count(held.length)} ${held.length === 1 ? "card" : "cards"} held by running jobs, weighted equally; cards without a reading are left out`)
-        : t("没有占卡的运行作业，或它们的卡没有读数", "No running job holds a card, or their cards have no reading")],
-      [t("集群利用率", "Cluster utilization"), meanPct(number(compute)), number(sampled) == null ? null
-        : t(`全部 ${count(sampled)} 张有读数的卡的实测计算均值，没分出去的卡也算在内`,
-          `Measured compute across all ${count(sampled)} sampled ${sampled === 1 ? "card" : "cards"}, unallocated ones included`)],
-      [t("CPU 已分配 / 总数", "Allocated / CPUs"), resourcePair(summary.allocated_cpus, summary.total_cpus)],
-      [t("内存 已分配 / 总量", "Allocated / memory"), memoryPair(summary.allocated_memory_mib, summary.total_memory_mib)],
-      [t("运行作业", "Running jobs"), count(summary.running)],
-      [t("排队作业", "Queued jobs"), count(summary.pending)],
+      allocation, job, pool,
+      { label: t("CPU 已分配 / 总数", "Allocated / CPUs"), amount: resourcePair(summary.allocated_cpus, summary.total_cpus) },
+      { label: t("内存 已分配 / 总量", "Allocated / memory"), amount: memoryPair(summary.allocated_memory_mib, summary.total_memory_mib) },
+      { label: t("运行作业", "Running jobs"), amount: count(summary.running) },
+      { label: t("排队作业", "Queued jobs"), amount: count(summary.pending) },
     ];
     // 各格共用一个字号，按最长的数值算，窄屏上“已分配 / 总数”也不折行。
-    const chars = Math.max(...fields.map(([, amount]) => String(amount).length));
-    return el("div", { class: "kpis slurm-kpis", style: `--slurm-kpi-chars:${chars}` }, fields.map(([label, amount, hint]) =>
+    const chars = Math.max(...fields.map(({ amount }) => String(amount).length));
+    return el("div", { class: "kpis slurm-kpis", style: `--slurm-kpi-chars:${chars}` }, fields.map(({ label, amount, hint, sub }) =>
       el("div", { class: "kpi", title: hint, tabindex: hint ? "0" : null,
-        "aria-label": hint ? `${label} ${amount} · ${hint}` : null }, [
+        "aria-label": hint ? [label, amount, sub, hint].filter(Boolean).join(" · ") : null }, [
         el("div", { class: "v" }, UI.figure(amount)), el("div", { class: "k" }, [label]),
+        sub ? el("div", { class: "hint" }, [sub]) : null,
       ])));
   }
 
@@ -540,7 +557,7 @@ window.SlurmUI.overview = (() => {
   }
 
   async function overviewPanel(root, cluster, raw, ui) {
-    root.appendChild(kpis(raw.summary || {}, raw));
+    root.appendChild(kpis(raw));
     // 热力图和作业面板放在一起：指到一个作业或一张卡，两边同时标出来。
     // 宽屏上两者左右并排；分配趋势也放进这一组，宽屏上总是整宽排在两栏下面（节点多少、吸附与否都一样）。
     // 两者包在 .slurm-pair 里：吸附时它自成一行，热力图只在这一行里上下移动，不会压到下面的趋势图。
@@ -562,5 +579,5 @@ window.SlurmUI.overview = (() => {
     if (raw.collected_at != null) await seriesPanel(stage, cluster, { hours: 6 });
   }
 
-  return { overviewPanel, spotlight };
+  return { overviewPanel, spotlight, gpuMetrics };
 })();
