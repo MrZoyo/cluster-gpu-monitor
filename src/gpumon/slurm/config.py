@@ -78,6 +78,8 @@ class ClusterSettings(BaseModel):
     history_enabled: bool = False
     ranking_enabled: bool = False
     idle_enabled: bool = False
+    # Service tier, independent of low-utilization alerts. List all idle-time QoS names.
+    idle_time_qos: tuple[Annotated[str, Field(pattern=r"^[^,\s]{1,128}$")], ...] = Field(default=(), max_length=128)
     # A [clusters.docs] table overrides single links; docs = false turns all of them off.
     docs: ClusterDocs | Literal[False] = Field(default_factory=ClusterDocs)
 

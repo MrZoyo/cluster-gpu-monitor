@@ -39,6 +39,37 @@ real Slurm 26.05 cluster. The pull-mode source service, the card telemetry it re
 its UUID mapping, and the NVIDIA adapter are tested against constructed samples only and have not
 yet been verified end to end on a real cluster.
 
+## Idle-time allocation and automatic requeue
+
+In Monitor's `config/slurm.toml`, list all idle-time QoS names for each applicable
+`[[clusters]]` entry, for example `idle_time_qos = ["opportunistic", "cpu-opportunistic"]`.
+Names match exactly. Omit the list to hide service classification. Low-utilization
+warnings have their own switch, `idle_enabled`.
+
+- Home and Overview show idle-time GPUs (`summary.idle_time_gpus`) under GPU allocation. They count toward allocated GPUs.
+  Queued requests do not count. A dash indicates incomplete job coverage, uncertain QoS
+  or allocation counts, or disagreement between job and node totals.
+- Blue labels and counts identify idle-time service. A light blue top edge marks cards mapped
+  to a single idle-time job. Fill shows compute utilization and a ring indicates an idle warning.
+  Allocations can count toward the total even when the exact cards are unknown.
+- Click “Idle-time” in the heatmap legend to draw mapped idle-time GPUs as hollow cells.
+  Click again to restore them. This only changes the heatmap. Allocation rates, job lists
+  and historical figures stay the same. Slurm determines when these GPUs can be reassigned.
+- Nodes lists current allocations. Hover for capacity, or open node details for totals when
+  they differ. If all allocated GPUs are mapped to idle-time jobs, one blue number shows
+  their count. A mixed node shows both the total allocation and its idle-time subset.
+- Jobs shows requests for queued jobs and actual allocations once assigned. When these differ,
+  hover or open job details for the request. Missing allocations display as a dash.
+- Filter jobs by service and requeue setting, or search for a QoS. Pending jobs show candidate
+  services, including “Regular or idle-time”. Allocated jobs use the selected QoS.
+  Finished jobs use the accounting QoS of each allocation.
+- A muted circular arrow indicates automatic requeue. No icon appears when disabled.
+  Hover over a question mark for the reason the setting is unknown.
+- The `squeue` field `requeue` reports eligibility. Cluster policy determines the outcome.
+  A requeued script starts from the beginning and the application handles checkpoint recovery.
+  Older snapshots without this field show an unknown setting. Update Monitor and the push
+  sender or pull source to collect it. Finished jobs do not infer eligibility from restart counts.
+
 ## Data flow
 
 A source service on the cluster side polls the Slurm CLI on a timer and can also read per-card

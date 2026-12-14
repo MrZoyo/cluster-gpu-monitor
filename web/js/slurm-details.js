@@ -2,9 +2,9 @@
 window.SlurmUI.details = (() => {
   const { el, fmtPct } = UI;
   const {
-    t, dash, href, link, note, number, value, omittedJobs, clock, age, resourcePair, unknown, groupLabel,
-    gib, memoryPair, chip, queueReason, panel, select, computePct, jobSample, cardMemory, memoryPct,
-    cardOwners, hasState, isPending,
+    t, dash, href, link, note, number, value, count, omittedJobs, clock, age, unknown, groupLabel,
+    gib, memory, chip, queueReason, panel, select, computePct, jobSample, cardMemory, memoryPct,
+    cardOwners, hasState, isPending, idleText, nodeCards, serviceTag, serviceLabel, requeueKey, requeueLabel, requeueIcon,
   } = window.SlurmUI.common;
   const PAGE_SIZE = 50;
   const jobKind = job => {
@@ -14,15 +14,22 @@ window.SlurmUI.details = (() => {
     return requested === 0 || allocated === 0 && hasState(job, "RUNNING") ? "cpu" : "unknown";
   };
   const jobKindName = kind => kind === "cpu" ? t("纯 CPU", "CPU only") : kind === "accelerator" ? t("加速卡", "Accelerator") : dash;
-  const jobLink = (cluster, job) => link(job.name || job.id, href(cluster, "job", job.id));
+  function jobLink(cluster, job) {
+    const policy = [serviceTag(job), requeueIcon(requeueKey(job))].filter(Boolean);
+    return el("span", { class: "slurm-job-link" }, [
+      link(job.name || job.id, href(cluster, "job", job.id)),
+      policy.length ? el("span", { class: "slurm-policy" }, policy) : null,
+    ]);
+  }
   const nodeLink = (cluster, name) => link(name, href(cluster, "node", name));
 
-  // 一列全是数字（含"已分配 / 申请"这种成对读数）时，表头和单元格都按数字列排：等宽、右对齐。
+  // 数字列可带闲时标记或申请说明，仍与其他数字右对齐。
   const NUMERIC = /^[\d.,\s/%—–-]*\d[\d.,\s/%—–-]*(?:\s?(?:[KMGT]i?B|核|卡|h|GPU·h))?$/;
   // opts.row(key)：给某一行加属性（如逐卡读数行悬停时高亮对应曲线）；opts.head[index]：表头文字后再放一个节点（如文档链接）。
   function table(columns, rows, empty, opts = {}) {
     if (!rows.length) return note(empty || t("暂无记录", "No records"));
     const numeric = columns.map((_, index) => {
+      if (opts.numeric?.includes(index)) return true;
       const cells = rows.map(([, values]) => values[index]).filter(item => item != null && item !== "" && item !== dash);
       return cells.length > 0 && cells.every(item => typeof item === "number" || (typeof item === "string" && NUMERIC.test(item)));
     });
@@ -48,30 +55,46 @@ window.SlurmUI.details = (() => {
     ].filter(Boolean))].sort((a, b) => a.localeCompare(b));
   }
 
+  // 排队时尚未分配。运行后只显示实配，申请不同才在详情和悬停中补充。
+  function jobResource(job, key, detail = false) {
+    const format = key === "memory_mib" ? memory : count;
+    const requested = number(job[`requested_${key}`]);
+    const allocated = number(job[`allocated_${key}`]);
+    if (isPending(job)) return detail || requested == null ? format(requested)
+      : t(`申请 ${format(requested)}`, `Req. ${format(requested)}`);
+    if (requested == null || allocated === requested) return format(allocated);
+    const note = t(`申请 ${format(requested)}`, `Requested ${format(requested)}`);
+    return el("span", { title: note }, [format(allocated), detail ? t(`（${note}）`, ` (${note})`) : null]);
+  }
+
   function jobTable(cluster, rows, showIdle, empty, idleDoc) {
     const columns = [t("作业", "Job"), t("用户", "User"), t("分区", "Partition"),
-      t("状态", "State"), t("类型", "Type"), t("卡分配 / 申请", "Cards allocated / requested"),
-      t("CPU 分配 / 申请", "CPUs allocated / requested"), t("排队原因", "Queue reason")];
+      t("状态", "State"), t("类型", "Type"), t("卡数", "Cards"),
+      t("CPU 核数", "CPUs"), t("排队原因", "Queue reason")];
     if (showIdle) columns.push(t("闲置状态", "Idle state"));
     return table(columns, rows.map(job => [job.id, [jobLink(cluster, job), job.user, job.partition,
-      chip(job.state, job.reason), jobKindName(jobKind(job)), resourcePair(job.allocated_gpus, job.requested_gpus),
-      resourcePair(job.allocated_cpus, job.requested_cpus), isPending(job) ? queueReason(job.reason) : dash,
+      chip(job.state, job.reason), jobKindName(jobKind(job)), jobResource(job, "gpus"),
+      jobResource(job, "cpus"), isPending(job) ? queueReason(job.reason) : dash,
       ...(showIdle ? [job.idle ? chip(job.idle.state) : dash] : []),
-    ]]), empty, { head: showIdle && idleDoc ? { [columns.length - 1]: idleDoc } : null });
+    ]]), empty, { numeric: [5, 6], head: showIdle && idleDoc ? { [columns.length - 1]: idleDoc } : null });
   }
 
   function jobsPanel(cluster, raw, ui) {
     const { jobs = [], features = {} } = raw;
     const partitionOptions = partitionsOf(raw);
+    const showService = "idle_time_gpus" in (raw.summary || {});
+    if (!showService) ui.service = "";
     if (ui.partition && !partitionOptions.includes(ui.partition)) ui.partition = "";
     const host = el("div", { class: "slurm-job-results" });
     const redraw = () => {
       const q = ui.query.trim().toLocaleLowerCase();
       const visible = jobs.filter(job => (!ui.partition || job.partition?.split(",").includes(ui.partition))
         && (!ui.kind || ui.kind === jobKind(job))
+        && (!ui.service || ui.service === job.service)
+        && (!ui.requeue || ui.requeue === requeueKey(job))
         && (ui.jobState !== "pending" || isPending(job))
         && (ui.jobState !== "running" || hasState(job, "RUNNING"))
-        && (!q || [job.id, job.name, job.user, job.account].some(text => String(text ?? "").toLocaleLowerCase().includes(q))));
+        && (!q || [job.id, job.name, job.user, job.account, job.qos].some(text => String(text ?? "").toLocaleLowerCase().includes(q))));
       const last = Math.max(0, Math.ceil(visible.length / PAGE_SIZE) - 1);
       ui.page = Math.min(ui.page, last);
       const from = ui.page * PAGE_SIZE;
@@ -95,7 +118,7 @@ window.SlurmUI.details = (() => {
       );
     };
     const update = (key, next) => { ui[key] = next; ui.page = 0; redraw(); };
-    const searchLabel = t("搜索作业、用户或 Account", "Search job, user or account");
+    const searchLabel = t("作业、用户、账户、QoS", "Job, user, account, QoS");
     const filters = el("div", { class: "slurm-toolbar slurm-filters" }, [
       el("input", { class: "pai-search", type: "search", value: ui.query, placeholder: searchLabel,
         "aria-label": searchLabel, oninput: event => update("query", event.currentTarget.value) }),
@@ -105,22 +128,44 @@ window.SlurmUI.details = (() => {
         ["cpu", jobKindName("cpu")], ["accelerator", jobKindName("accelerator")]], ui.kind, next => update("kind", next)),
       select(t("作业状态", "Job state"), [["", t("全部状态", "All states")],
         ["pending", t("排队中", "Pending")], ["running", t("运行中", "Running")]], ui.jobState, next => update("jobState", next)),
+      showService ? select(t("服务类型", "Service"), [["", t("全部服务", "All services")],
+        ...["idle_time", "either", "regular", "unknown"].map(service => [service, serviceLabel({ service })])],
+        ui.service, next => update("service", next)) : null,
+      select(t("自动重排", "Automatic requeue"), [["", t("全部重排设置", "All requeue settings")],
+        ...["on", "off", "unknown"].map(key => [key, requeueLabel(key)])], ui.requeue, next => update("requeue", next)),
     ]);
     redraw();
     return panel(t("作业", "Jobs"), [host], filters);
   }
 
+  // 列表只列当前分配。容量可悬停查看，详情中仅在不同时补充。
+  function nodeResources(node, owners, detail = false) {
+    const { idle, allocated: cards, conflict } = nodeCards(node, owners);
+    const tag = idleText(t(`闲时 ${count(idle)}`, `${count(idle)} idle-time`));
+    const cardText = cards == null || !idle ? count(cards) : idle === cards ? tag
+      : el("span", {}, [count(cards), " · ", tag]);
+    const item = (used, total, text, format = count) => {
+      const capacity = t(`总量 ${format(total)}`, `Capacity ${format(total)}`);
+      return el("span", { title: capacity }, [text,
+        detail && used !== total ? t(`（${capacity}）`, ` (${capacity})`) : null]);
+    };
+    return [
+      conflict ? el("span", { title: conflict }, [dash]) : item(cards, node.total_gpus, cardText),
+      item(node.allocated_cpus, node.total_cpus, count(node.allocated_cpus)),
+      item(node.allocated_memory_mib, node.total_memory_mib, memory(node.allocated_memory_mib), memory),
+    ];
+  }
+  const nodeLabels = () => [t("已分配卡数", "Allocated cards"), t("已分配 CPU", "Allocated CPUs"), t("已分配内存", "Allocated memory")];
+
   function nodesPanel(cluster, raw) {
-    // 集群没有硬件分组时不留一列空值。
     const grouped = (raw.nodes || []).some(node => node.group);
+    const owners = cardOwners(raw.jobs || []);
     const columns = [t("节点", "Node"), ...(grouped ? [groupLabel(raw.cluster)] : []), t("分区", "Partitions"),
-      t("状态", "State"), t("已分配 / 总卡数", "Allocated / total cards"), t("CPU 已分配 / 总数", "Allocated / CPUs"),
-      t("内存 已分配 / 总量", "Allocated / memory")];
+      t("状态", "State"), ...nodeLabels()];
     return panel(t("节点", "Nodes"), [table(columns, (raw.nodes || []).map(node => [node.name, [
       nodeLink(cluster, node.name), ...(grouped ? [node.group] : []), (node.partitions || []).join(", "), chip(node.state, node.reason),
-      resourcePair(node.allocated_gpus, node.total_gpus), resourcePair(node.allocated_cpus, node.total_cpus),
-      memoryPair(node.allocated_memory_mib, node.total_memory_mib),
-    ]]))]);
+      ...nodeResources(node, owners),
+    ]]), null, { numeric: [columns.length - 3, columns.length - 2, columns.length - 1] })]);
   }
 
   // 逐卡曲线：两张图（计算、显存）是一组，悬停某条线、图例或上面表格里的某一行时，两张图里这张卡的线一起高亮。
@@ -258,20 +303,20 @@ window.SlurmUI.details = (() => {
     const tools = link(t("节点列表", "All nodes"), href(cluster, "nodes"));
     if (!node) { root.appendChild(panel(t("节点未找到", "Node not found"), [], tools)); return; }
     const cards = node.cards || [];
+    const owners = cardOwners(raw.jobs || []);
+    const resources = nodeResources(node, owners, true);
     root.appendChild(panel(node.name, [metaList([
       [t("状态", "State"), chip(node.state, node.reason)],
       ...(node.group ? [[groupLabel(raw.cluster), node.group]] : []),
       [t("分区", "Partitions"), node.partitions?.join(", ")],
-      [t("已分配 / 总卡数", "Allocated / total cards"), resourcePair(node.allocated_gpus, node.total_gpus)],
-      [t("CPU 已分配 / 总数", "Allocated / CPUs"), resourcePair(node.allocated_cpus, node.total_cpus)],
-      [t("内存 已分配 / 总量", "Allocated / memory"), memoryPair(node.allocated_memory_mib, node.total_memory_mib)],
+      ...nodeLabels().map((label, index) => [label, resources[index]]),
       ...(node.reason ? [[t("节点原因", "Node reason"), node.reason]] : []),
     ])], tools));
     const jobs = (raw.jobs || []).filter(job => job.nodes?.includes(node.name));
     const palette = cardPalette(cards.map(card => card.index));
     if (node.total_gpus > 0 || cards.length) {
       root.appendChild(panel(t("逐卡读数", "Per-card readings"), [
-        cardTable(cluster, cards.map(card => ({ node: node.name, card })), false, cardOwners(jobs), (_, index) => palette.get(index), cardMemory(raw)),
+        cardTable(cluster, cards.map(card => ({ node: node.name, card })), false, owners, (_, index) => palette.get(index), cardMemory(raw)),
       ]));
     }
     root.appendChild(panel(t("节点作业", "Node jobs"), [jobTable(cluster, jobs, raw.features?.idle)]));
@@ -292,14 +337,19 @@ window.SlurmUI.details = (() => {
       root.appendChild(panel(t("作业未找到", "Job not found"), hint, tools));
       return;
     }
+    const pending = isPending(job);
     const nodes = (job.nodes || []).map(name => nodeLink(cluster, name));
     root.appendChild(panel(job.name || job.id, [metaList([
       [t("作业 ID", "Job ID"), job.id], [t("用户", "User"), job.user], ["Account", job.account],
       [t("分区", "Partition"), job.partition], ["QoS", job.qos], [t("状态", "State"), chip(job.state, job.reason)],
+      ...(job.service ? [[isPending(job) ? t("候选服务", "Requested service") : t("服务类型", "Service"), serviceTag(job)]] : []),
+      ...(job.requeue === false ? [] : [[t("自动重排", "Automatic requeue"), job.requeue === true
+        ? t("开启 · 重排后脚本从头执行，断点恢复由程序处理", "On · The script starts over. The application must restore its checkpoint.")
+        : t("未知，快照中没有此作业的重排设置", "Unknown. The snapshot has no requeue setting for this job.")]]),
       [t("类型", "Type"), jobKindName(jobKind(job))],
-      [t("卡分配 / 申请", "Cards allocated / requested"), resourcePair(job.allocated_gpus, job.requested_gpus)],
-      [t("CPU 分配 / 申请", "CPUs allocated / requested"), resourcePair(job.allocated_cpus, job.requested_cpus)],
-      [t("内存 分配 / 申请", "Memory allocated / requested"), memoryPair(job.allocated_memory_mib, job.requested_memory_mib)],
+      [pending ? t("申请卡数", "Requested cards") : t("已分配卡数", "Allocated cards"), jobResource(job, "gpus", true)],
+      [pending ? t("申请 CPU", "Requested CPUs") : t("已分配 CPU", "Allocated CPUs"), jobResource(job, "cpus", true)],
+      [pending ? t("申请内存", "Requested memory") : t("已分配内存", "Allocated memory"), jobResource(job, "memory_mib", true)],
       [t("节点", "Nodes"), nodes.length ? nodes.flatMap((node, i) => i ? [", ", node] : [node]) : dash],
       [t("提交时间", "Submitted"), clock(job.submitted_at)], [t("启动时间", "Started"), clock(job.started_at)],
       ...(job.reason ? [[t("原因", "Reason"), queueReason(job.reason)]] : []),

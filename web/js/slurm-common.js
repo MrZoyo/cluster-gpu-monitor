@@ -160,11 +160,63 @@ window.SlurmUI.common = (() => {
   }
 
   const hasState = (job, state) => job.state?.toUpperCase().split(/[+,]/).includes(state);
-  const isPending = job => hasState(job, "PENDING");
+  const isPending = job => hasState(job, "PENDING") && !hasState(job, "CONFIGURING");
+
+  const serviceLabel = job => {
+    if (job.service === "idle_time") return isPending(job) ? t("仅闲时", "Idle-time only") : t("闲时", "Idle-time");
+    if (job.service === "either") return t("常规或闲时", "Regular or idle-time");
+    if (job.service === "regular") return t("常规", "Regular");
+    return job.service ? t("服务未知", "Service unknown") : null;
+  };
+  const requeueKey = job => job.requeue === true ? "on" : job.requeue === false ? "off" : "unknown";
+  const requeueLabel = key => key === "on" ? t("自动重排", "Requeue on")
+    : key === "off" ? t("不自动重排", "Requeue off") : t("重排未知", "Requeue unknown");
+  const policyText = job => [serviceLabel(job), job.qos && `QoS ${job.qos}`, job.requeue === true && requeueLabel("on")].filter(Boolean).join(" · ");
+  // 关闭时不占位置，缺少设置时仍保留问号。
+  const requeuePaths = {
+    on: "M20 5v6h-6 M20 11a8 8 0 1 0-1.6 6",
+    unknown: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M9.5 9a2.6 2.6 0 1 1 4.1 2.2Q12 12.2 12 13.5 M12 16.5h.01",
+  };
+  function requeueIcon(key) {
+    if (key === "off") return null;
+    const label = requeueLabel(key);
+    const tip = key === "unknown" ? t("自动重排设置未知", "This job has no requeue setting in the snapshot.") : null;
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", requeuePaths[key]);
+    svg.appendChild(path);
+    return el("span", { class: `slurm-requeue ${key}${tip ? " slurm-tip" : ""}`, role: "img",
+      title: tip ? "" : label, "data-tip": tip, "aria-label": tip || label }, [svg]);
+  }
+  const idleText = text => el("span", { class: "slurm-idle-time" }, [text]);
+  function serviceTag(job) {
+    if (!job.service) return null;
+    const label = serviceLabel(job);
+    const parts = job.service === "either" ? [t("常规或", "Regular or "), idleText(t("闲时", "idle-time"))]
+      : [job.service === "idle_time" ? idleText(label) : label];
+    return el("span", { class: "slurm-service", title: job.qos ? `QoS ${job.qos}` : null }, parts);
+  }
+
+  // 两次查询之间可能发生调度。映射与节点读数冲突时不把两者拼成分配数。
+  function nodeCards(node, owners) {
+    let mapped = 0, idle = 0;
+    for (const card of node.cards || []) {
+      const job = owners.get(`${node.name}/${card.index}`);
+      if (job) mapped++;
+      if (job?.service === "idle_time") idle++;
+    }
+    const allocated = number(node.allocated_gpus);
+    const conflict = allocated != null && mapped > allocated
+      ? t("节点与作业的分配读数不同步", "Node and job allocations are out of sync") : null;
+    return { idle, allocated: conflict ? null : allocated, conflict };
+  }
 
   return {
     t, dash, href, link, note, number, value, count, omittedJobs, instant, clock, age, resourcePair, unknown,
     groupLabel, gib, memory, memoryPair, STATES, doc, setDocs, docsRow, plural, stateTone, chip, reasonText,
     queueReason, panel, select, meanPct, computePct, jobSample, cardMemory, memoryPct, cardOwners, hasState, isPending,
+    policyText, serviceTag, serviceLabel, requeueKey, requeueLabel, requeueIcon, idleText, nodeCards,
   };
 })();

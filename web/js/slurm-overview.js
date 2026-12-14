@@ -4,7 +4,7 @@ window.SlurmUI.overview = (() => {
   const {
     t, dash, href, link, note, number, value, count, omittedJobs, clock, resourcePair, unknown,
     memory, memoryPair, STATES, doc, plural, stateTone, chip, reasonText, panel, meanPct, computePct,
-    jobSample, cardMemory, memoryPct, cardOwners, isPending,
+    jobSample, cardMemory, memoryPct, cardOwners, isPending, serviceTag, policyText, idleText, nodeCards, requeueKey, requeueLabel, requeueIcon,
   } = window.SlurmUI.common;
   const { seriesPanel } = window.SlurmUI.details;
   const COMPACT_NODES = 24;  // 加速卡节点多于这个数时，热力图改用紧凑格子
@@ -17,13 +17,19 @@ window.SlurmUI.overview = (() => {
       .filter(card => jobSample(card, owners.get(`${node.name}/${card.index}`))).map(computePct)).filter(reading => reading != null);
     const jobMean = held.length ? held.reduce((sum, reading) => sum + reading, 0) / held.length : null;
     const pair = resourcePair(allocated, total);
+    const idleTime = raw.summary?.idle_time_gpus;
+    const sub = idleTime === undefined ? t(`${pair} 卡`, `${pair} GPUs`)
+      : el("span", {}, [t(`${pair} 卡 `, `${pair} `), "·\u00a0",
+        idleText(t(`闲时\u00a0${count(idleTime)}`, `${count(idleTime)}\u00a0idle‑time`))]);
     return {
       allocation: {
         label: t("GPU 分配率", "GPU allocation"),
         amount: UI.allocationPct(allocated, total),
-        sub: t(`${pair} 卡`, `${pair} GPUs`),
+        sub,
         hint: t("已分配卡数 / 总卡数。未分配的卡能否调度，还取决于节点状态和资源限制。",
-          "Allocated GPUs / total GPUs. Whether unallocated GPUs can be scheduled also depends on node state and resource limits."),
+          "Allocated GPUs / total GPUs. Whether unallocated GPUs can be scheduled also depends on node state and resource limits.")
+          + (idleTime === undefined ? "" : t("闲时卡已计入分配数，不含排队申请。无法确认时显示 —。",
+            " Idle-time GPUs are included in allocations, excluding queued requests. A dash means unknown.")),
       },
       job: {
         label: t("作业计算均值", "Job compute"), amount: meanPct(jobMean),
@@ -45,7 +51,7 @@ window.SlurmUI.overview = (() => {
     const fields = [
       allocation, job, pool,
       { label: t("CPU 已分配 / 总数", "Allocated / CPUs"), amount: resourcePair(summary.allocated_cpus, summary.total_cpus) },
-      { label: t("内存 已分配 / 总量", "Allocated / memory"), amount: memoryPair(summary.allocated_memory_mib, summary.total_memory_mib) },
+      { label: t("内存 已分配 / 总量", "Memory allocated"), amount: memoryPair(summary.allocated_memory_mib, summary.total_memory_mib) },
       { label: t("运行作业", "Running jobs"), amount: count(summary.running) },
       { label: t("排队作业", "Queued jobs"), amount: count(summary.pending) },
     ];
@@ -53,7 +59,7 @@ window.SlurmUI.overview = (() => {
     const chars = Math.max(...fields.map(({ amount }) => String(amount).length));
     return el("div", { class: "kpis slurm-kpis", style: `--slurm-kpi-chars:${chars}` }, fields.map(({ label, amount, hint, sub }) =>
       el("div", { class: "kpi", title: hint, tabindex: hint ? "0" : null,
-        "aria-label": hint ? [label, amount, sub, hint].filter(Boolean).join(" · ") : null }, [
+        "aria-label": hint ? [label, amount, sub?.textContent ?? sub, hint].filter(Boolean).join(" · ") : null }, [
         el("div", { class: "v" }, UI.figure(amount)), el("div", { class: "k" }, [label]),
         sub ? el("div", { class: "hint" }, [sub]) : null,
       ])));
@@ -110,7 +116,7 @@ window.SlurmUI.overview = (() => {
 
   // 一张卡的格子。free：确定没有分给任何作业，画成空心（上面有明显读数时仍按读数上色）。
   // idle：所属作业有闲置提醒，加一圈提醒色。compact：节点很多时缩成小方块，不写数字。
-  function heatCell(card, { owner, free, idle, compact, withMemory = true } = {}) {
+  function heatCell(card, { owner, free, idle, compact, hideMapIdle, withMemory = true } = {}) {
     const compute = computePct(card);
     const memory = withMemory ? memoryPct(card) : null;
     const hollow = !!free && compute != null && compute < 10;
@@ -120,15 +126,21 @@ window.SlurmUI.overview = (() => {
       memory == null ? null : `--slurm-memory:${memory}%`].filter(Boolean).join(";");
     const readings = [`${t("计算", "Compute")} ${fmtPct(compute)}`, withMemory ? `${t("显存", "Memory")} ${fmtPct(memory)}` : null,
       owner ? owner.name || owner.id : free ? t("未分配", "Not allocated") : null,
+      owner ? policyText(owner) : null,
       owner && !jobSample(card, owner) && (compute != null || memory != null)
         ? t("该读数未计入当前作业", "Reading excluded from the current job") : null,
       stray ? STRAY_TIP() : null].filter(Boolean);
     const kind = compute == null ? "unknown" : hollow ? "free" : compute < 10 ? "measured cold" : "measured";
+    const hidden = hideMapIdle && owner?.service === "idle_time";
     const node = el("span", {
-      class: `pai-cell slurm-cell ${kind}${idle ? " idle" : ""}`,
-      "data-index": card.index, "data-job": owner?.id, style,
-      title: card.index == null ? unknown() : `#${card.index} · ${readings.join(" · ")}`, "aria-hidden": "true",
-    }, [compact || hollow ? "" : compute == null ? dash : Math.round(compute)]);
+      class: hidden ? "pai-cell slurm-cell free" : `pai-cell slurm-cell ${kind}${idle ? " idle" : ""}${owner?.service === "idle_time" ? " idle-time" : ""}`,
+      "data-index": card.index, "data-job": hidden ? null : owner?.id, style: hidden ? "" : style,
+      title: hidden ? `#${card.index} · ${t("已隐藏闲时占用，资源可回收", "Idle-time allocation hidden · reclaimable")}`
+        : card.index == null ? unknown() : `#${card.index} · ${readings.join(" · ")}`, "aria-hidden": "true",
+    }, [hidden || compact || hollow ? "" : compute == null ? dash : Math.round(compute)]);
+    // 图例和作业栏共用，隐藏闲时只改变卡格的画法。
+    node._idle = idle;
+    node._unknown = compute == null;
     // 记下这一格落在哪一档，图例只列画出来了的档
     if (compute != null && !hollow) node._level = UI.utilColor(compute).level;
     node._stray = stray;
@@ -150,7 +162,7 @@ window.SlurmUI.overview = (() => {
     return parts.map(part => el("span", { class: /^[（(]/.test(part) ? "slurm-nowrap" : "slurm-keep" }, [part]));
   };
   const legendKey = (cls, label, title) => el("span", { title }, [el("i", { class: cls, "aria-hidden": "true" }), label]);
-  const idleKey = () => legendKey("slurm-idle-key", t("闲置提醒", "Idle notice"));
+  const idleKey = () => legendKey("slurm-idle-key", t("闲置提醒", "Idle warning"));
   const waitKey = () => legendKey("slurm-wait-key", t("申请的卡", "Requested"));
   const unknownKey = () => legendKey("unknown", t("未知", "Unknown"));
 
@@ -180,14 +192,14 @@ window.SlurmUI.overview = (() => {
   }
 
   // drawn：记下这里的图例已经解释过哪些画法，下面的作业面板不再重复。
-  function heatmap(cluster, raw, drawn = {}) {
+  function heatmap(cluster, raw, ui, drawn = {}) {
     const nodes = raw.nodes || [];
     const jobs = raw.jobs || [];
     const groups = new Map();
     const owners = cardOwners(jobs);
     // 每个节点上有哪些作业，供作业面板联动时找到它所在的节点。
     const hosted = new Map();
-    for (const job of jobs) if (!isPending(job)) for (const name of job.nodes || []) {
+    for (const job of jobs) if (!isPending(job) && !(ui.hideMapIdle && job.service === "idle_time")) for (const name of job.nodes || []) {
       if (!hosted.has(name)) hosted.set(name, []);
       hosted.get(name).push(job.id);
     }
@@ -212,7 +224,7 @@ window.SlurmUI.overview = (() => {
     // 各分组一样大（常见的一柜 8 台）时，宽屏上一行正好排一个分组。
     const sizes = new Set([...groups.values()].map(members => members.length));
     const rack = compact && sizes.size === 1 && [...sizes][0] >= 5 && [...sizes][0] <= 8 ? [...sizes][0] : null;
-    const seen = { free: false, idle: false, unknown: false, meters: false, stray: 0, levels: new Set(), alerts: { bad: new Set(), warn: new Set() } };
+    const seen = { free: false, idle: false, idleTime: 0, unknown: false, meters: false, stray: 0, levels: new Set(), alerts: { bad: new Set(), warn: new Set() } };
     const withMemory = cardMemory(raw);
     const nodeTile = node => {
       const cards = node.cards || [];
@@ -220,11 +232,15 @@ window.SlurmUI.overview = (() => {
       const settled = number(node.allocated_gpus) != null && (owned.get(node.name) || 0) === node.allocated_gpus;
       const cells = cards.map(card => {
         const owner = owners.get(`${node.name}/${card.index}`);
-        return heatCell(card, { owner, free: settled && !owner, idle: !!raw.features?.idle && idleFlagged(owner), compact, withMemory });
+        return heatCell(card, { owner, free: settled && !owner, idle: !!raw.features?.idle && idleFlagged(owner), compact, withMemory, hideMapIdle: ui.hideMapIdle });
       });
       for (let i = 0; i < absent; i++) cells.push(heatCell({}, { compact, withMemory }));
+      const { idle: idleTime, allocated, conflict } = nodeCards(node, owners);
+      seen.idleTime += idleTime;
       for (const cell of cells) {
-        for (const key of ["free", "idle", "unknown"]) if (cell.classList.contains(key)) seen[key] = true;
+        if (cell.classList.contains("free")) seen.free = true;
+        if (cell._idle) seen.idle = true;
+        if (cell._unknown) seen.unknown = true;
         if (cell._level != null) seen.levels.add(cell._level);
         if (cell._stray) seen.stray++;
       }
@@ -239,9 +255,10 @@ window.SlurmUI.overview = (() => {
       if (meters.length) seen.meters = true;
       const alert = nodeAlert(node);
       if (alert && compact) seen.alerts[alert.tone].add(alert.label);
-      const tally = `${t("加速卡已分配", "Cards allocated")} ${resourcePair(node.allocated_gpus, node.total_gpus)}`;
+      const tally = conflict || `${t("加速卡已分配", "Cards allocated")} ${resourcePair(allocated, node.total_gpus)}`;
       // 紧凑显示时方格本身就是计数，数字和需要留意的状态都在悬停提示里；有状态的节点块换一个边框色，所有块一样高。
-      const about = [node.name, tally, alert ? `${alert.label}（${alert.detail}）` : null].filter(Boolean).join(" · ");
+      const about = [node.name, tally, !conflict && idleTime ? t(`闲时 ${idleTime} 卡`, `${idleTime} idle-time`) : null,
+        alert ? `${alert.label}（${alert.detail}）` : null].filter(Boolean).join(" · ");
       return el("a", {
         class: `pai-node-tile${alert && compact ? ` alert-${alert.tone}` : ""}`, href: href(cluster, "node", node.name), "data-refresh-key": node.name,
         "data-jobs": hosted.has(node.name) ? `|${hosted.get(node.name).join("|")}|` : null,
@@ -250,8 +267,8 @@ window.SlurmUI.overview = (() => {
         el("div", { class: "pai-node-tile-head" }, [
           el("span", { class: "pai-node-name slurm-node-name", title: compact ? about : node.name }, [short(node)]),
           alert && !compact ? el("span", { class: `pai-chip ${alert.tone}`, title: alert.detail }, [alert.label]) : null,
-          compact ? null : el("span", { class: "slurm-node-count", title: t("已分配 / 总卡数", "Allocated / total cards") },
-            [resourcePair(node.allocated_gpus, node.total_gpus)]),
+          compact ? null : el("span", { class: "slurm-node-count", title: conflict || t("已分配 / 总卡数", "Allocated / total cards") },
+            [resourcePair(allocated, node.total_gpus)]),
         ]),
         el("div", { class: "pai-cells", style: `--slurm-cols:${Math.max(1, Math.min(8, cells.length))}` }, cells),
         meters.length ? el("div", { class: "slurm-meters" }, meters) : null,
@@ -271,11 +288,23 @@ window.SlurmUI.overview = (() => {
       groups.size > 1 || group ? groupHead(group) : null,
       el("div", { class: "pai-node-grid" }, members.map(nodeTile)),
     ]));
+    // 只重绘热力图，保留作业、实际分配数和其他页签的统计口径。
+    const toggleIdle = () => {
+      ui.hideMapIdle = !ui.hideMapIdle;
+      LiveDOM.commit(UI.live(section), heatmap(cluster, raw, ui));
+    };
     // 图例只列画出来了的东西。
     const legend = el("div", { class: "pai-legend" }, [
       ...bandKeys(seen.levels),
       compact || !withMemory ? null : legendKey("mem", t("显存", "Memory")),
-      seen.free ? legendKey("slurm-free-key", t("未分配", "Not allocated")) : null,
+      seen.free ? legendKey("slurm-free-key", seen.idleTime && ui.hideMapIdle
+        ? t("未分配或可回收", "Unallocated or reclaimable") : t("未分配", "Not allocated")) : null,
+      seen.idleTime ? el("button", {
+        type: "button", class: "slurm-idle-toggle", "data-refresh-key": "map-idle",
+        "aria-pressed": String(ui.hideMapIdle), "aria-label": t("隐藏闲时", "Hide idle-time"),
+        title: ui.hideMapIdle ? t("显示闲时占用", "Show idle-time allocations") : t("隐藏闲时占用", "Hide idle-time allocations"),
+        onclick: toggleIdle,
+      }, [el("i", { class: "idle-time", "aria-hidden": "true" }), t("闲时", "Idle-time")]) : null,
       seen.idle ? idleKey() : null,
       seen.unknown ? unknownKey() : null,
       // 样例就是两条真的分配条（左 CPU，右内存），颜色和空心轨道与节点块里一致。
@@ -287,6 +316,10 @@ window.SlurmUI.overview = (() => {
       // "闲置规则"不放进图例（会独占一行）；页底"集群文档"那条里有。
     ]);
     Object.assign(drawn, { idle: seen.idle, unknown: seen.unknown, stray: seen.stray });
+    if (raw.summary?.idle_time_gpus > seen.idleTime) {
+      const missing = count(raw.summary.idle_time_gpus - seen.idleTime);
+      content.push(note(t(`另有 ${missing} 张闲时卡尚未定位到具体格子。`, `Additional idle-time GPUs without a confirmed cell: ${missing}.`)));
+    }
     const section = panel(t("加速卡热力图", "Accelerator heatmap"), content.length ? content : [note(t("暂无加速卡节点", "No accelerator nodes"))], legend);
     section.classList.add("slurm-map");
     if (compact) section.classList.add("compact");
@@ -325,7 +358,8 @@ window.SlurmUI.overview = (() => {
       sheet.replaceSync(rules.join("\n"));
     };
   })();
-  const spotlightOn = event => spotlight(event.target.closest?.("[data-job]")?.dataset.job ?? null, event.currentTarget);
+  const spotlightOn = event => spotlight(event.target.closest?.(".slurm-requeue.unknown")
+    ? null : event.target.closest?.("[data-job]")?.dataset.job ?? null, event.currentTarget);
 
   // 后台刷新之后：作业块从旧位置滑到新位置（包括从排队列到运行列），新出现的淡入，结束的在原地淡出。
   const moving = new WeakSet();
@@ -454,11 +488,14 @@ window.SlurmUI.overview = (() => {
     const cardAt = new Map((raw.nodes || []).flatMap(node => (node.cards || []).map(card => [`${node.name}/${card.index}`, card])));
     const flagged = job => !!raw.features?.idle && idleFlagged(job);
     const cardsOf = job => number(isPending(job) ? job.requested_gpus : job.allocated_gpus) ?? 0;
-    const seen = { wait: false, idle: false, unknown: false };
+    const seen = { wait: false, idle: false, unknown: false, requeue: false };
     const tile = job => {
       const pending = isPending(job);
       const total = cardsOf(job);
       const idle = flagged(job);
+      const idleTime = job.service === "idle_time";
+      const requeue = requeueKey(job);
+      if (requeue === "on") seen.requeue = true;
       const mapped = pending ? [] : (job.assigned_cards || []).filter(({ node, index }) => owners.get(`${node}/${index}`) === job)
         .sort((a, b) => a.node.localeCompare(b.node, undefined, { numeric: true }) || a.index - b.index);
       // 方格按所在节点分组；不知道落在哪个节点的，每 8 个一组。
@@ -487,24 +524,28 @@ window.SlurmUI.overview = (() => {
       if (textEm(job.name || job.id) > 9) for (let width = 0; cut > 1 && width < 3; ) width += textEm(letters[--cut]);
       // 悬停提示里是完整的一行：在哪些节点上、什么时候提交、闲置状态。
       const facts = [job.name || job.id, job.user, total ? t(`${count(total)} 卡`, `${count(total)} cards`) : null, usage,
-        pending || !job.nodes?.length ? null : hostRange(job.nodes), reason,
+        policyText(job), pending || !job.nodes?.length ? null : hostRange(job.nodes), reason,
         pending && number(job.submitted_at) != null ? t(`提交于 ${clock(job.submitted_at)}`, `submitted ${clock(job.submitted_at)}`) : null,
         idle ? t(...STATES[job.idle.state]) : null].filter(Boolean).join(" · ");
       return el("a", {
-        class: `slurm-job${pending ? " pending" : ""}${total > BOARD_WIDE ? " wide" : ""}`,
+        class: `slurm-job${pending ? " pending" : ""}${idleTime ? " idle-service" : ""}${total > BOARD_WIDE ? " wide" : ""}`,
         href: href(cluster, "job", job.id), "data-job": job.id, "data-refresh-key": job.id, title: facts, "aria-label": facts,
       }, [
         el("span", { class: "slurm-job-head" }, [
           idle ? el("i", { class: "slurm-job-flag", "aria-hidden": "true" }) : null,
           // 名字完整显示，只控制断行位置：间隔号两侧不断开，括号连同里面的字作为一个整体
           el("b", { class: "slurm-job-name" }, nameParts(job.name || job.id)),
+          requeueIcon(requeue),
         ]),
         groups.length ? el("span", { class: "slurm-squares", "aria-hidden": "true" }, [
           ...groups.map(group => el("span", { class: "slurm-squares-node", style: `--n:${Math.min(8, group.squares.length)}` }, group.squares)),
           total > BOARD_SQUARES ? el("small", {}, [`+${count(total - BOARD_SQUARES)}`]) : null,
         ]) : null,
         el("span", { class: "slurm-job-foot" }, [
-          el("span", { class: "slurm-job-user" }, [value(job.user)]),
+          el("span", { class: "slurm-policy" }, [
+            el("span", { class: "slurm-job-user" }, [value(job.user)]),
+            idleTime || job.service === "either" ? serviceTag(job) : null,
+          ]),
           usage ? el("span", { class: "slurm-job-usage" }, [usage]) : null,
           // 排队原因和已等时长各占一行，折行时不会有一行以"·"开头
           reason ? el("span", { class: "slurm-job-wait" }, [reason]) : null,
@@ -518,7 +559,7 @@ window.SlurmUI.overview = (() => {
       rows.length ? el("div", { class: "slurm-lane-jobs" }, rows.slice(0, BOARD_JOBS).map(tile)) : note(empty),
       rows.length > BOARD_JOBS ? el("a", {
         class: "slurm-more", href: href(cluster, "jobs"),
-        onclick: () => { Object.assign(ui, { jobState: key, query: "", partition: "", kind: "", page: 0 }); },
+        onclick: () => { Object.assign(ui, { jobState: key, query: "", partition: "", kind: "", service: "", requeue: "", page: 0 }); },
       }, [omittedJobs(raw) ? t(`查看列出的 ${count(rows.length)} 个`, `View the ${count(rows.length)} listed`)
         : t(`查看全部 ${count(rows.length)} 个`, `Open all ${count(rows.length)}`)]) : null,
     ]);
@@ -542,7 +583,9 @@ window.SlurmUI.overview = (() => {
           : t("没有排队的作业", "No queued jobs")),
     ]) : note(t("没有运行或排队的作业", "No running or queued jobs"));
     // 方格的颜色和上面的热力图是同一把尺，那边的图例解释过的不再重复，这里只补它没有的。
-    const keys = [seen.wait ? waitKey() : null, seen.idle && !drawn.idle ? idleKey() : null,
+    const keys = [
+      seen.requeue ? el("span", {}, [requeueIcon("on"), requeueLabel("on")]) : null,
+      seen.wait ? waitKey() : null, seen.idle && !drawn.idle ? idleKey() : null,
       seen.unknown && !drawn.unknown ? unknownKey() : null].filter(Boolean);
     const legend = keys.length ? el("div", { class: "pai-legend" }, keys) : null;
     // 热力图上有卡亮着、这边却没有对应的作业：写一句原因，免得看着像漏了作业。详细说明在悬停提示里。
@@ -562,7 +605,7 @@ window.SlurmUI.overview = (() => {
     // 宽屏上两者左右并排；分配趋势也放进这一组，宽屏上总是整宽排在两栏下面（节点多少、吸附与否都一样）。
     // 两者包在 .slurm-pair 里：吸附时它自成一行，热力图只在这一行里上下移动，不会压到下面的趋势图。
     const drawn = {};
-    const map = heatmap(cluster, raw, drawn);
+    const map = heatmap(cluster, raw, ui, drawn);
     const stage = el("div", {
       class: `slurm-stage${map.classList.contains("compact") ? " compact" : ""}${ui.pin.on ? " pinned" : ""}`,
       style: ui.pin.on ? `--slurm-pin-top:${ui.pin.top}px` : null,

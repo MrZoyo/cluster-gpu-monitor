@@ -4,6 +4,7 @@ import logging
 import sqlite3
 import time
 from datetime import datetime, timedelta
+from functools import partial
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -14,7 +15,7 @@ from ..config import load_settings
 from .accounting import usage_ranking
 from .config import SlurmSettings, load_slurm_settings
 from .store import ACCOUNTING_RETENTION_S, MAX_RANKING_ROWS, SlurmStore
-from .view import overview
+from .view import overview, service_tier
 
 router = APIRouter(prefix="/api/slurm", tags=["slurm"])
 log = logging.getLogger(__name__)
@@ -133,6 +134,8 @@ def slurm_history(cluster_id: str, response: Response,
         for item, conflict in rows[:limit]:
             if not conflict:
                 item["user"] = mask_username(item["user"])
+                if cluster.idle_time_qos:
+                    item["service"] = service_tier(item.get("qos"), cluster.idle_time_qos)
                 jobs.append(item)
         # Same zone as the ranking windows; the page groups finished jobs by day in it.
         return {"jobs": jobs, "truncated": len(rows) > limit, "state": state,
@@ -152,7 +155,9 @@ def ranking_report(store: SlurmStore, cluster_id: str, cfg: SlurmSettings, now: 
     state = "partial" if source_state == "ok" and coverage["state"] != "complete" else source_state
     if len(rows) > MAX_RANKING_ROWS:
         raise HTTPException(503, "Slurm accounting range exceeded")
-    result = usage_ranking([row for row, conflict in rows if not conflict], since=since, until=until)
+    idle_time_qos = next(cluster.idle_time_qos for cluster in cfg.clusters if cluster.id == cluster_id)
+    result = usage_ranking((row for row, conflict in rows if not conflict), since=since, until=until,
+                           service_for_qos=partial(service_tier, idle_time_qos=idle_time_qos) if idle_time_qos else None)
     result["conflicts"] = sum(conflict for _, conflict in rows)
     # A rolling sacct query can include rows already stored. Its omissions are
     # neither unique missing allocations nor necessarily in the requested week.

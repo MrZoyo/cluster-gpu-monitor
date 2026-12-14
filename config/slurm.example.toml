@@ -29,6 +29,8 @@ history_enabled = false
 ranking_enabled = false
 # idle_enabled needs jobs_complete = true: without the whole queue no idle state is judged.
 idle_enabled = false
+# Optional, independent of idle alerts. List every idle-time QoS by exact name.
+# idle_time_qos = ["opportunistic", "cpu-opportunistic"]
 
 # Links shown on the Slurm page. Without this table all four point at the bundled placeholder
 # page ./help/cluster.html. Each value takes https://, ./ or /; keys left out keep the default,

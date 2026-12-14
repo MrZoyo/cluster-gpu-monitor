@@ -71,7 +71,7 @@ ALLOWLIST = {
     "jobs": (
         "job_state", "nodes", "tres_req_str", "tres_alloc_str", "tres_per_job", "tres_per_node",
         "tres_per_socket", "tres_per_task", "job_size_str", "job_resources.nodes.list", "gres_detail",
-        "name", "user_name", "account", "partition", "qos", "state_reason",
+        "name", "user_name", "account", "partition", "qos", "requeue", "state_reason",
     ) + _numbers(
         "job_id", "array_job_id", "array_task_id", "het_job_id", "het_job_offset", "tasks", "node_count",
         "max_nodes", "job_resources.cpus", "cpus", "submit_time", "start_time",
@@ -180,6 +180,8 @@ def keep(value, tree):
         if key not in value:
             continue
         item = value[key]
+        if key == "requeue" and not isinstance(item, bool):
+            continue
         if sub is not True:
             if isinstance(item, dict):
                 kept[key] = keep(item, sub)
@@ -879,8 +881,8 @@ def _names_bound(hostlist):
 
 
 # Bytes of one snapshot record with every number at its widest and no text, measured on GPU Monitor's
-# models (job 436, node 243, card 175, partition 36, finished 213, placement 25, frame 567), rounded up.
-SNAPSHOT_FIXED = {"job": 448, "node": 256, "card": 184, "partition": 48, "finished": 224, "placement": 32, "frame": 1024}
+# models (job 452, node 243, card 175, partition 36, finished 213, placement 25, frame 567), rounded up.
+SNAPSHOT_FIXED = {"job": 464, "node": 256, "card": 184, "partition": 48, "finished": 224, "placement": 32, "frame": 1024}
 
 
 def _rows(sections, field):

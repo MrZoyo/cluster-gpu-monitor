@@ -13,6 +13,38 @@ def has_state(job: Job, state: str) -> bool:
     return state in job.state.upper().replace("+", ",").split(",")
 
 
+def service_tier(qos: str | None, idle_time_qos: tuple[str, ...], *, pending: bool = False) -> str:
+    """Only queued jobs can advertise a choice of services."""
+    names = {name.strip() for name in (qos or "").split(",")}
+    if any(name.lower() in {"", "(null)", "none", "n/a", "unknown"} for name in names):
+        return "unknown"
+    if not pending and len(names) != 1:
+        return "unknown"
+    idle = names.intersection(idle_time_qos)
+    if not idle:
+        return "regular"
+    return "idle_time" if idle == names else "either"
+
+
+def _idle_time_gpus(view: dict) -> int | None:
+    """Count allocations even without telemetry, only when the two scheduler totals agree."""
+    total = view["summary"]["allocated_gpus"]
+    if not view["jobs_complete"] or total is None:
+        return None
+    held = borrowed = 0
+    for job in view["jobs"]:
+        states = set(job["state"].upper().replace("+", ",").split(","))
+        if not states.intersection(ALLOCATED_STATES):
+            continue
+        cards = job["allocated_gpus"]
+        if cards is None or (cards and job["service"] not in {"regular", "idle_time"}):
+            return None
+        held += cards
+        if job["service"] == "idle_time":
+            borrowed += cards
+    return borrowed if held == total else None
+
+
 def placements(snapshot: Snapshot) -> dict[tuple[str, int], Job]:
     """Keep only unambiguous placement supplied by the controller source."""
     jobs = [job for job in snapshot.jobs if any(has_state(job, state) for state in ALLOCATED_STATES)]
@@ -107,7 +139,10 @@ def overview(cluster: ClusterSettings, snapshot: Snapshot | None, failed: bool,
                 card.update(compute_pct=None, memory_used_mib=None, memory_total_mib=None)
             if owner := alloc.get((node["name"], card["index"])):
                 card["job_sample"] = fresh and sample_for_job(owner, sampled_at)
-    for job in data["jobs"]:
+    for record, job in zip(snapshot.jobs, data["jobs"]):
+        if cluster.idle_time_qos:
+            pending = has_state(record, "PENDING") and not has_state(record, "CONFIGURING")
+            job["service"] = service_tier(record.qos, cluster.idle_time_qos, pending=pending)
         job["assigned_cards"] = [
             card for card in job["assigned_cards"]
             if (owner := alloc.get((card["node"], card["index"]))) and owner.id == job["id"]
@@ -128,4 +163,6 @@ def overview(cluster: ClusterSettings, snapshot: Snapshot | None, failed: bool,
                 job["idle"] = {"state": "unknown", "seconds": None}
     view.update(data, state=state, summary=summarize(snapshot, now, max_age))
     view["jobs_complete"] = bool(snapshot.jobs_complete and sources.get("jobs", {}).get("state") == "ok")
+    if cluster.idle_time_qos:
+        view["summary"]["idle_time_gpus"] = _idle_time_gpus(view)
     return view

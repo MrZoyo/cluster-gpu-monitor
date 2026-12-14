@@ -96,6 +96,36 @@ body[data-theme="light"] .slurm-stage { --slurm-idle: #d98200; --slurm-hollow: c
 .slurm-map .slurm-cell.idle { box-shadow: inset 0 0 0 2px var(--slurm-idle), inset 0 0 0 3px var(--panel); }
 .slurm-map.compact .slurm-cell.idle { box-shadow: inset 0 0 0 1.5px var(--slurm-idle), inset 0 0 0 2.5px var(--panel); }
 .slurm-squares i.idle, .pai-legend i.slurm-idle-key { box-shadow: inset 0 0 0 1.5px var(--slurm-idle), inset 0 0 0 2.5px var(--panel); }
+.slurm-scope { --slurm-borrowed: color-mix(in srgb, var(--pai) 60%, var(--panel)); }
+/* 细线在卡格上沿，下沿留给显存，闲置提醒仍用原来的圈。 */
+.slurm-idle-toggle {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 0; margin: -3px 0;
+  background: transparent; border: 0; color: var(--pai); font: inherit; cursor: pointer;
+}
+.slurm-idle-toggle:hover { text-decoration: underline; text-underline-offset: 3px; }
+.slurm-idle-toggle[aria-pressed="true"] { text-decoration: line-through; color: var(--muted); }
+.slurm-idle-toggle[aria-pressed="true"] i { opacity: .4; }
+.slurm-idle-toggle:focus-visible { outline: 2px solid var(--pai); outline-offset: 3px; }
+.slurm-map .pai-legend i.idle-time { position: relative; background: var(--util-idle); }
+.slurm-map .idle-time::before {
+  content: ""; position: absolute; inset: 0 0 auto; height: 2px;
+  background: var(--slurm-borrowed); box-shadow: 0 1px var(--panel); pointer-events: none;
+}
+.slurm-job.idle-service:not(.pending) { border-top-color: var(--slurm-borrowed); }
+.slurm-job-link { display: grid; min-width: 0; gap: 3px; }
+.slurm-policy { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
+.slurm-policy > span { white-space: nowrap; }
+.slurm-home-card .mini-metric .home-metric-sub span { display: inline; }
+.slurm-home-card .mini-metric .slurm-idle-time, .slurm-idle-time { color: var(--pai); font-weight: 600; }
+.slurm-requeue { display: inline-flex; flex: none; color: var(--muted); vertical-align: middle; }
+.slurm-requeue.unknown { cursor: help; }
+.slurm-requeue svg {
+  width: 14px; height: 14px; fill: none; stroke: currentColor;
+  stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; pointer-events: none;
+}
+.slurm-job-head .slurm-requeue { margin: 1.5px 0 0 auto; }
+.slurm-requeue.slurm-tip::after { max-width: 13em; }
+.slurm-job-head .slurm-requeue.slurm-tip::after { left: auto; right: 0; max-width: 10em; }
 /* 计算利用率的图例与 PAI 相同（色块 + 档名），只列出现过的档（见 slurm.js bandKeys） */
 /* 图例样例由 JS 用两条真实的分配条拼成（左 CPU，右内存），画法与节点块里完全相同。 */
 .pai-legend i.slurm-meter-key { display: inline-grid; grid-template-columns: 14px 14px; gap: 4px; width: auto; height: auto; border-radius: 0; background: none; }
@@ -288,7 +318,7 @@ body[data-theme="light"] .slurm-meter-bar { --slurm-track: color-mix(in srgb, va
 @media (max-width: 1180px) {
   .slurm-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
-/* 七格排成 4 + 3：竖发丝线按四列算（通用规则按三列） */
+/* 竖发丝线按四列算（通用规则按三列） */
 @media (min-width: 761px) and (max-width: 1180px) {
   #view > div > .slurm-kpis > .kpi:nth-child(3n+1) { box-shadow: inset 1px 0 0 var(--line); }
   #view > div > .slurm-kpis > .kpi:nth-child(4n+1) { box-shadow: none; }
@@ -694,6 +724,7 @@ body[data-theme="light"] .slurm-scope { --slurm-h-timeout: color-mix(in srgb, va
 /* 细条可聚焦（每条泳道一个 Tab 停点，方向键移动），提示框与折线图提示同款 */
 .slurm-h-chart { position: relative; }
 .slurm-h-bar { cursor: default; }
+.slurm-h-key.idle-time, .slurm-h-bar.idle-time { border-top: 2px solid var(--slurm-borrowed); }
 .slurm-h-bar:focus { outline: none; }
 .slurm-h-bar:focus-visible { z-index: 3; box-shadow: 0 0 0 1px var(--panel), 0 0 0 3px var(--accent); }
 .slurm-h-tip {
@@ -717,6 +748,8 @@ body[data-theme="light"] .slurm-scope { --slurm-h-timeout: color-mix(in srgb, va
 
 /* 排行条用 PAI 排行条的默认色；用户榜与 Account 榜约 2:1，顶部对齐，Account 下方自然留白 */
 .slurm-rank-bar i { background: var(--pai); }
+.slurm-rank-bar i:has(.slurm-rank-idle) { display: flex; background: color-mix(in srgb, var(--ink) 55%, var(--panel)); }
+.slurm-rank-bar .slurm-rank-idle { display: block; height: 100%; margin-left: auto; background: var(--slurm-borrowed); }
 .slurm-rank-summary { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 28px; margin-bottom: 26px; padding-top: 16px; border-top: 1px solid var(--line); }
 .slurm-rank-summary .pai-rank-stat.total > b { font-size: 28px; line-height: 32px; }
 .slurm-rank-notes { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; padding-bottom: 4px; color: var(--muted); font-size: 12px; }
@@ -738,6 +771,9 @@ body[data-theme="light"] .slurm-scope { --slurm-h-timeout: color-mix(in srgb, va
 }
 /* 排行口径提示以口径那一行为定位框，窄屏上不会伸出页面 */
 .slurm-rank-notes { position: relative; }
+.slurm-rank-notes .slurm-idle-time::before {
+  content: ""; display: inline-block; width: 14px; height: 6px; margin-right: 6px; vertical-align: middle; background: var(--slurm-borrowed);
+}
 .slurm-rank-notes .slurm-tip { position: static; }
 .slurm-rank-notes .slurm-tip::after { left: 0; }
 @media (max-width: 760px) {

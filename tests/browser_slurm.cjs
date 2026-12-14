@@ -80,8 +80,10 @@ const web = path.resolve(__dirname, '../web');
           slurmRanking: async (id, window) => {
             globalThis.calls.push(['ranking', id, window]);
             return { state: 'partial', coverage: { state: 'partial', through: now - 60, truncated: true },
-              latest_query: { omitted: 7, card_rows_omitted: 1 }, users: [{ name: 'user1', gpu_hours: 5.4 }, { name: 'user1', gpu_hours: 1.5 }],
-              accounts: [{ name: 'acct-user1', gpu_hours: 6.9 }], omitted: 2, conflicts: 1, timezone: 'Asia/Shanghai', since: now - 86400, until: now };
+              latest_query: { omitted: 7, card_rows_omitted: 1 }, users: [
+                { name: 'user1', gpu_hours: 5.4, idle_time_gpu_hours: 5, gpu_hours_excluding_idle_time: 0.4 },
+                { name: 'user1', gpu_hours: 1.5, idle_time_gpu_hours: 0, gpu_hours_excluding_idle_time: 1.5 }],
+              accounts: [{ name: 'acct-user1', gpu_hours: 6.9, idle_time_gpu_hours: 5, gpu_hours_excluding_idle_time: 1.9 }], omitted: 2, conflicts: 1, timezone: 'Asia/Shanghai', since: now - 86400, until: now };
           },
         };
       }, { locale, theme });
@@ -134,6 +136,109 @@ const web = path.resolve(__dirname, '../web');
       assert.deepEqual((await page.locator('.slurm-kpis .kpi .v').allTextContents()).slice(0, 3), ['37.5%', '0%', '64%']);
       assert.equal(await page.locator('.slurm-kpis .kpi').first().locator('.hint').textContent(), pair);
       assert.match(await page.locator('.slurm-kpis .kpi').nth(2).getAttribute('title'), /448/);
+      // Service, requeue eligibility and idle warnings vary independently, including on refresh.
+      await page.evaluate(() => {
+        window.noPolicy = structuredClone(window.sample);
+        window.sample.features.card_memory = false;
+        window.sample.summary.idle_time_gpus = 3;
+        const [train, cpu, queued, either] = window.sample.jobs;
+        Object.assign(train, { service: 'idle_time', qos: 'opportunistic', allocated_gpus: 3, requeue: false });
+        Object.assign(cpu, { service: 'regular', requeue: true });
+        Object.assign(queued, { service: 'idle_time', requeue: true });
+        Object.assign(either, { service: 'either', qos: 'normal,opportunistic' });
+        return window.draw('overview', null, true);
+      });
+      assert.equal(await page.locator('.slurm-kpis .kpi').count(), 7);
+      assert.match(await page.locator('.slurm-kpis .kpi').first().locator('.hint').textContent(),
+        /192 \/ 512.*(闲时\s*3|3\s*idle[-‑]time)/);
+      assert.equal(await page.locator('.slurm-map .slurm-cell.idle.idle-time').count(), 2);
+      assert.equal(await page.locator('.slurm-map .slurm-cell').evaluateAll(cells =>
+        cells.every(cell => !cell.textContent && !/显存|Memory/.test(cell.title))), true);
+      assert.equal(await page.locator('.slurm-map .pai-node-tile').evaluateAll(nodes =>
+        nodes.every(node => getComputedStyle(node).borderTopColor === 'rgba(0, 0, 0, 0)')), true);
+      assert.match(await page.locator('.slurm-map .slurm-cell.idle-time').first().getAttribute('title'),
+        /opportunistic/);
+      assert.match(await page.locator('.slurm-map .slurm-note').textContent(), /1/);
+      assert.equal(await page.locator('.slurm-job.pending .idle-time').count(), 0);
+      assert.match(await page.locator('.slurm-job[data-job="job-wait"]').textContent(), /常规或闲时|Regular or idle-time/);
+      const icon = id => page.locator(`.slurm-job[data-job="${id}"] .slurm-requeue`);
+      const onLabel = locale === 'zh' ? '自动重排' : 'Requeue on';
+      assert.equal(await icon('job-cpu').getAttribute('aria-label'), onLabel);
+      assert.equal(await icon('job-ppu').count(), 0);
+      assert.equal(await icon('job-queued').getAttribute('title'), onLabel);
+      await icon('job-wait').hover();
+      const tip = await icon('job-wait').evaluate(el => getComputedStyle(el, '::after').content);
+      assert.match(tip, /自动重排设置未知|no requeue setting/);
+      assert.deepEqual(await page.locator('.slurm-board-tools .slurm-requeue').evaluateAll(icons =>
+        icons.map(icon => icon.parentElement.textContent)), [onLabel]);
+      const idleToggle = page.locator('.slurm-map .pai-legend .slurm-idle-toggle');
+      assert.equal(await idleToggle.textContent(), locale === 'zh' ? '闲时' : 'Idle-time');
+      const idleCount = page.locator('.slurm-kpis .slurm-idle-time');
+      assert.equal(await idleCount.evaluate(n => getComputedStyle(n).color !== getComputedStyle(n.parentElement).color), true);
+      const before = await page.locator('.slurm-kpis, #slurmJobs').allTextContents();
+      const calls = await page.evaluate(() => window.calls.length);
+      await idleToggle.click();
+      assert.equal(await page.evaluate(() => window.calls.length), calls);
+      assert.equal(await page.locator('.slurm-map .slurm-cell.free').count(), 2);
+      await page.evaluate(() => window.draw('overview', null, true));
+      assert.equal(await idleToggle.getAttribute('aria-pressed'), 'true');
+      assert.deepEqual(await page.locator('.slurm-kpis, #slurmJobs').allTextContents(), before);
+      assert.equal(await page.locator('.slurm-map .slurm-cell').count(), 512);
+      assert.equal(await page.locator('.slurm-map .slurm-cell.free').count(), 2);
+      assert.equal(await page.locator('.slurm-map .slurm-cell[data-job="job-ppu"], .slurm-stray').count(), 0);
+      await page.evaluate(() => window.draw('node', 'accelerator-execution-node-0'));
+      assert.equal(await page.locator('td a[href$="job/job-ppu"]').count(), 2);
+      await page.evaluate(() => window.draw('jobs'));
+      assert.equal(await page.locator('.slurm-job-results tbody tr').count(), 4);
+      const jobCells = id => page.locator(`.slurm-job-results tr[data-refresh-key="${id}"] td`).allTextContents();
+      assert.deepEqual((await jobCells('job-cpu')).slice(5, 7), ['0', '8']);
+      assert.deepEqual((await jobCells('job-wait')).slice(5, 7), locale === 'zh' ? ['申请 4','申请 32'] : ['Req. 4','Req. 32']);
+      assert.equal((await jobCells('job-ppu'))[5], '3');
+      await page.evaluate(() => window.draw('overview'));
+      await idleToggle.press('Enter');
+      assert.equal(await idleToggle.getAttribute('aria-pressed'), 'false');
+      assert.equal(await page.locator('.slurm-map .slurm-cell.idle-time').count(), 2);
+      await page.evaluate(() => { window.sample.jobs[1].requeue = false; return window.draw('overview', null, true); });
+      assert.equal(await icon('job-cpu').count(), 0);
+      await page.evaluate(() => { window.sample.summary.idle_time_gpus = null; return window.draw('overview', null, true); });
+      assert.match(await page.locator('.slurm-kpis .hint').first().textContent(), /闲时\s*—|—\s*idle[-‑]time/);
+      await page.evaluate(() => window.draw('jobs'));
+      const byService = page.getByRole('combobox', { name: locale === 'zh' ? '服务类型' : 'Service', exact: true });
+      const byRequeue = page.getByRole('combobox', { name: locale === 'zh' ? '自动重排' : 'Automatic requeue' });
+      await byService.selectOption('idle_time');
+      assert.equal(await page.locator('.slurm-job-results tbody tr').count(), 2);
+      await byRequeue.selectOption('off');
+      await page.evaluate(() => window.draw('jobs', null, true));
+      assert.equal(await page.locator('.slurm-job-results tbody tr').count(), 1);
+      assert.equal(await page.locator('.slurm-job-results .slurm-requeue').count(), 0);
+      assert.equal(await page.locator('td a[href$="job/job-ppu"]').count(), 1);
+      await byService.selectOption('');
+      await byRequeue.selectOption('unknown');
+      assert.equal(await page.locator('td a[href$="job/job-wait"]').count(), 1);
+      await byRequeue.selectOption('');
+      await page.evaluate(() => window.draw('job', 'job-ppu'));
+      assert.match(await page.locator('.slurm-meta .slurm-idle-time').first().textContent(), /闲时|Idle-time/);
+      assert.match(await page.locator('.slurm-meta').first().textContent(), /3（申请 2）|3 \(Requested 2\)/);
+      await page.evaluate(() => {
+        const [full, mixed, partial] = window.sample.nodes;
+        full.allocated_gpus = 8;
+        window.sample.jobs[0].assigned_cards = [...full.cards.map(c => ({ node: full.name, index: c.index })), {node: mixed.name, index: 0}];
+        partial.allocated_cpus = null;
+        return window.draw('nodes');
+      });
+      const nodeCells = index => page.locator('.slurm-table tbody tr').nth(index).locator('td');
+      assert.deepEqual((await nodeCells(0).allTextContents()).slice(-3), [locale === 'zh' ? '闲时 8' : '8 idle-time', '30', '512 GiB']);
+      assert.match((await nodeCells(1).allTextContents()).at(-3), /3 · (闲时 1|1 idle-time)/);
+      assert.deepEqual((await nodeCells(2).allTextContents()).slice(-3), ['3', '—', '512 GiB']);
+      assert.match(await nodeCells(2).nth(-3).locator('span').getAttribute('title'), /8$/);
+      await page.evaluate(() => { window.sample.nodes[0].allocated_gpus = 0; return window.draw('nodes', null, true); });
+      assert.equal((await nodeCells(0).allTextContents()).at(-3), '—');
+      await page.evaluate(() => window.draw('overview'));
+      assert.match(await page.locator('.slurm-node-name').first().getAttribute('title'), /不同步|out of sync/);
+      assert.equal(await page.locator('.pai-node-tile').first().locator('.slurm-cell.idle-time').count(), 8);
+      await page.evaluate(() => { window.sample.nodes[0].allocated_gpus = 8; return window.draw('node', 'accelerator-execution-node-0'); });
+      assert.match(await page.locator('.slurm-meta').first().textContent(), /30（总量 128）|30 \(Capacity 128\)/);
+      await page.evaluate(() => { window.sample = window.noPolicy; return window.draw('overview'); });
       // Placement is known, but a reading from the previous job remains a physical reading only.
       await page.evaluate(() => {
         Object.assign(window.sample.nodes[0].cards[0], { compute_pct: 95, job_sample: false });
@@ -318,7 +423,11 @@ const web = path.resolve(__dirname, '../web');
       await page.evaluate(() => window.draw('job', 'job-ppu'));
       await page.locator('.slurm-panel select').selectOption('accelerator-execution-node-1');
       await page.waitForFunction(() => window.calls.at(-1)?.[2]?.node === 'accelerator-execution-node-1');
-      await page.evaluate(() => { window.sample.features.history = true; window.sample.features.ranking = true; });
+      await page.evaluate(() => {
+        window.sample.features.history = true;
+        window.sample.features.ranking = true;
+        window.finished.jobs[0].service = 'idle_time';
+      });
 
       // Finished jobs: summary, timeline and a list grouped by day in the server's reporting timezone.
       await page.evaluate(() => window.draw('history'));
@@ -331,8 +440,10 @@ const web = path.resolve(__dirname, '../web');
       const batch = list.locator('tr.slurm-h-batch');
       assert.equal(await batch.count(), 1);
       assert.match(await batch.textContent(), /Sweep\s*×2/);
+      assert.match(await batch.locator('.slurm-idle-time').textContent(), /×1/);
       await batch.locator('button.slurm-h-toggle').click();
       assert.equal(await list.locator('tr.slurm-h-child').count(), 2);
+      assert.equal(await list.locator('tr.slurm-h-child .slurm-idle-time').count(), 1);
       assert.equal(await list.locator('button.slurm-h-toggle').getAttribute('aria-expanded'), 'true');
       assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('slurm-h-toggle')), true);
       assert.equal(await list.getByText('Requeued run', { exact: true }).count(), 2);
@@ -370,6 +481,8 @@ const web = path.resolve(__dirname, '../web');
       assert.match(await page.locator('.slurm-rank .pai-rank-range').textContent(), /记账截至|Accounting through/);
       assert.equal(await page.locator('.slurm-rank-notes a.slurm-doc[href="./help/cluster.html#accounting"]').count(), 1);
       assert.equal(await page.locator('.slurm-rank .pai-seg.period button[aria-pressed="true"]').getAttribute('data-refresh-key'), 'win:week');
+      assert.match(await page.locator('.slurm-rank-summary .slurm-idle-time').textContent(), /5\.0/);
+      assert.equal(await page.locator('.slurm-rank-summary b').first().textContent(), '6.9');
       await page.locator('.slurm-rank .pai-seg.period button[data-refresh-key="win:last_week"]').click();
       await page.waitForFunction(() => window.calls.at(-1)?.[2] === 'last_week');
       await page.waitForFunction(() => document.querySelector('.slurm-rank .pai-seg.period button[aria-pressed="true"]')?.dataset.refreshKey === 'win:last_week');
@@ -475,6 +588,13 @@ const web = path.resolve(__dirname, '../web');
       assert.deepEqual((await stats.locator('.mini-metric > span').allTextContents()).slice(0, 2), gpuLabels.slice(0, 2));
       assert.deepEqual(await stats.locator('b').allTextContents(), ['37.5%', '0%', '2', '2']);
       assert.deepEqual(await stats.locator('.home-metric-sub').allTextContents(), [pair, locale === 'zh' ? '全池均值 64%' : 'Pool 64%']);
+      await page.evaluate(() => { window.sample.summary.idle_time_gpus = 44; });
+      card = await home();
+      const borrowed = stats.locator('.home-metric-sub .slurm-idle-time');
+      assert.match(await borrowed.textContent(), /44/);
+      assert(await borrowed.evaluate(n => getComputedStyle(n).color !== getComputedStyle(n.parentElement).color
+        && getComputedStyle(n).display === 'inline'));
+      await page.evaluate(() => { delete window.sample.summary.idle_time_gpus; });
       // No allocation data and no assigned samples must not become zeros or inherit the pool value.
       await page.evaluate(() => {
         window.sample.summary.allocated_gpus = null;

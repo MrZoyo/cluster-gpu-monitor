@@ -428,6 +428,7 @@ def normalize_jobs(
             "account": _text(record.get("account")),
             "partition": _text(record.get("partition")),
             "qos": _text(record.get("qos")),
+            "requeue": record["requeue"] if isinstance(record.get("requeue"), bool) else None,
             "state": state,
             "reason": _text(record.get("state_reason")),
             "requested_gpus": req_gpus,

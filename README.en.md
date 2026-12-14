@@ -3,8 +3,8 @@
 [简体中文](README.md) | English
 
 <p align="center">
-  <a href="docs/RELEASE_0.8.1.md#english">
-    <img src="docs/assets/badges/release.svg" alt="Current version Cluster GPU Monitor v0.8.1">
+  <a href="docs/RELEASE_0.9.0.md#english">
+    <img src="docs/assets/badges/release.svg" alt="Current version Cluster GPU Monitor v0.9.0">
   </a>
 </p>
 
@@ -37,8 +37,8 @@ program either way.
 [Native deployment](docs/DEPLOYMENT.en.md) ·
 [Docker Compose](docs/DOCKER.en.md)
 
-v0.8.1 separates GPU allocation from compute load on PAI and Slurm home cards. Compare job or task
-compute with pool compute on each overview. See the [upgrade and release notes](docs/RELEASE_0.8.1.md#english).
+v0.9.0 shows idle-time allocations and automatic requeue settings in Slurm, with simpler
+node and job resource counts. See the [upgrade and release notes](docs/RELEASE_0.9.0.md#english).
 
 ## Why use it
 
@@ -217,7 +217,7 @@ and rollback.
 | Choose a guide | [Documentation index](docs/README.en.md) | [文档目录](docs/README.md) |
 | Use PAI monitoring | [PAI guide](docs/PAI.en.md) | [PAI 指南](docs/PAI.md) |
 | Use Slurm monitoring | [Slurm guide](docs/SLURM.en.md) | [Slurm 指南](docs/SLURM.md) |
-| Read about this release | [Release notes](docs/RELEASE_0.8.1.md#english) | [v0.8.1 发布说明](docs/RELEASE_0.8.1.md) |
+| Read about this release | [Release notes](docs/RELEASE_0.9.0.md#english) | [v0.9.0 发布说明](docs/RELEASE_0.9.0.md) |
 | Configure hosts and runtime | [Configuration reference](docs/CONFIGURATION.en.md) | [配置参考](docs/CONFIGURATION.md) |
 | Understand collection and metrics | [Architecture and trade-offs](docs/ARCHITECTURE.en.md) | [架构与设计取舍](docs/ARCHITECTURE.md) |
 | Generate or publish demo data | [Demo guide](docs/DEMO.en.md) | [Demo 指南](docs/DEMO.md) |

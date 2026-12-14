@@ -109,6 +109,14 @@ def test_normalizes_real_26_05_parser_shape_and_preserves_cpu_jobs():
     assert allocations["41"] == {"node001": {"ppu": [0, 3]}}
 
 
+def test_requeue_needs_an_explicit_boolean_even_for_restarted_jobs():
+    rows, _ = normalize_jobs([
+        _job(restart_cnt=2), _job(42, requeue="false"), _job(43, requeue=1),
+        _job(44, requeue=False, restart_cnt=1), _job(45, requeue=True),
+    ], _config())
+    assert [job["requeue"] for job in rows] == [None, None, None, False, True]
+
+
 def test_host_memory_is_read_in_mib_and_doubtful_amounts_stay_unknown():
     job = _job(tres_req_str="mem=1.5G", tres_alloc_str="mem=1G,mem=2G")
     rows, _ = normalize_jobs([job], _config())

@@ -5,6 +5,10 @@ into the cluster and the cluster cannot run the source service. It is one file, 
 Python standard library, and runs on Python 3.6 and later. It parses nothing: it keeps an
 allowlist of raw fields and GPU Monitor normalizes them. See [push mode](../../docs/SLURM.en.md#push-mode).
 
+The jobs allowlist includes `qos` and the boolean `requeue` from the existing `squeue` query.
+Older senders omit the requeue setting. Configure the idle-time QoS names on Monitor as
+described in [Idle-time allocation and automatic requeue](../../docs/SLURM.en.md#idle-time-allocation-and-automatic-requeue).
+
 ## Steps
 
 `collect` runs the same read-only queries as the source service (`scontrol show nodes`,

@@ -2,7 +2,7 @@
 window.SlurmUI.accounting = (() => {
   const { el } = UI;
   const {
-    t, dash, note, number, value, count, instant, clock, doc, plural, stateTone, chip, panel, select,
+    t, dash, note, number, value, count, instant, clock, doc, plural, stateTone, chip, panel, select, serviceLabel, serviceTag, idleText,
   } = window.SlurmUI.common;
 
   // ── 已完成作业 ─────────────────────────────────────────────────────
@@ -32,6 +32,8 @@ window.SlurmUI.accounting = (() => {
   const sumHours = jobs => jobs.reduce((sum, job) => sum + cardHours(job), 0);
   const hoursText = hours => number(hours) == null ? dash
     : hours.toLocaleString(I18n.getLocale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const idleHoursText = hours => t(`其中闲时 ${hoursText(hours)}`, `Idle-time ${hoursText(hours)}`);
+  const idleHours = hours => hours > 0 ? idleText(idleHoursText(hours)) : null;
   const pad = n => String(n).padStart(2, "0");
   const spanText = seconds => {
     const minutes = Math.round(seconds / 60);
@@ -143,6 +145,7 @@ window.SlurmUI.accounting = (() => {
       el("b", {}, [job.name || job.id]),
       el("div", { class: "slurm-h-tip-grid" }, [
         ...row(t("用户", "User"), value(job.user)),
+        ...(job.service ? row(t("服务类型", "Service"), serviceTag(job)) : []),
         ...row(t("卡数", "Cards"), count(number(job.allocated_gpus) ?? 0)),
         ...row(t("时长", "Run time"), spanText(elapsedOf(job))),
         ...row(t("结束状态", "End state"), endChip(state)),
@@ -212,11 +215,12 @@ window.SlurmUI.accounting = (() => {
         const swatch = endSwatch(state);
         if (!swatches.has(swatch)) swatches.set(swatch, new Set());
         swatches.get(swatch).add(state);
-        const facts = [job.name || job.id, job.user, cardsText(number(job.allocated_gpus) ?? 0), spanText(elapsedOf(job)), endLabel(state),
+        const facts = [job.name || job.id, job.user, ...(job.service ? [serviceLabel(job)] : []),
+          cardsText(number(job.allocated_gpus) ?? 0), spanText(elapsedOf(job)), endLabel(state),
           t(`结束于 ${mmdd(job.ended_at)} ${hhmm(job.ended_at)}`, `ended ${mmdd(job.ended_at)} ${hhmm(job.ended_at)}`)].join(" · ");
         // 每条泳道只有第一根细条进 Tab 顺序，泳道内用左右方向键、泳道之间用上下方向键移动（roving tabindex）
         return el("i", {
-          class: `slurm-h-bar s-${swatch}${number(job.started_at) != null && job.started_at < start ? " cut" : ""}`, "data-hjob": hid(job),
+          class: `slurm-h-bar s-${swatch}${job.service === "idle_time" ? " idle-time" : ""}${number(job.started_at) != null && job.started_at < start ? " cut" : ""}`, "data-hjob": hid(job),
           role: "img", "aria-label": facts, tabindex: at === 0 ? "0" : "-1",
           style: `left:${x(from).toFixed(3)}%;width:${Math.max(0, x(job.ended_at) - x(from)).toFixed(3)}%;--row:${row}`,
         });
@@ -304,6 +308,8 @@ window.SlurmUI.accounting = (() => {
     const items = SWATCH_ORDER.filter(key => swatches.has(key)).map(key =>
       el("span", {}, [el("i", { class: `slurm-h-key s-${key}`, "aria-hidden": "true" }),
         [...swatches.get(key)].sort((a, b) => endRank(a) - endRank(b)).map(endLabel).join(t("、", ", "))]));
+    if (body.querySelector(".slurm-h-bar.idle-time")) items.push(el("span", {}, [
+      el("i", { class: "slurm-h-key s-done idle-time", "aria-hidden": "true" }), idleText(t("闲时", "Idle-time"))]));
     if (rest.length) items.push(el("span", { title: t("其他用户的作业不单独画，按时段汇总卡时", "Other users' jobs are summed per period, not drawn one by one") }, [
       el("i", { class: "slurm-h-dens-key", "aria-hidden": "true" }, [el("b"), el("b"), el("b")]), t("其他用户 · 卡时密度", "Others · card-hour density")]));
     const legend = items.length ? el("div", { class: "pai-legend slurm-h-legend" }, items) : null;
@@ -344,11 +350,15 @@ window.SlurmUI.accounting = (() => {
     const td = (index, children, extra = {}) => el("td", { "data-label": cols[index][0], class: [cols[index][1], extra.class].filter(Boolean).join(" ") || null, title: extra.title || null }, children);
     // 一格里两样东西（名称 + 调暗的 ID，用户 + 调暗的 Account）包成一段，窄屏卡片化时仍是一格
     const who = (user, account) => [el("span", { class: "slurm-h-cell" }, [value(user), account ? el("small", { class: "slurm-h-sub" }, [account]) : null])];
+    const idleTime = jobs => {
+      const n = jobs.filter(job => job.service === "idle_time").length;
+      return n ? el("small", { class: "slurm-idle-time" }, [t("闲时", "Idle-time"), jobs.length > 1 ? ` ×${n}` : ""]) : null;
+    };
     const jobRow = (job, child) => el("tr", { class: child ? "slurm-h-child" : null, "data-refresh-key": `job:${hid(job)}`, "data-hjobs": `|${hid(job)}|` }, [
       td(0, [el("span", { class: "slurm-h-cell" }, [el("span", { class: "slurm-h-name" }, [job.name || job.id]), el("small", { class: "slurm-h-sub mono" }, [job.id])])]),
       td(1, who(job.user, job.account)),
       td(2, [value(job.partition)]),
-      td(3, [endChip(endState(job))]),
+      td(3, [el("span", { class: "slurm-h-mix" }, [endChip(endState(job)), idleTime([job])])]),
       td(4, [count(number(job.allocated_gpus))]),
       td(5, [spanText(elapsedOf(job))]),
       td(6, [hoursText(cardHours(job))]),
@@ -378,7 +388,7 @@ window.SlurmUI.accounting = (() => {
         td(1, who(list[0].user, list[0].account)),
         td(2, [parts.join(", ") || dash]),
         td(3, [el("span", { class: "slurm-h-mix" }, [...states].sort((a, b) => endRank(a[0]) - endRank(b[0])).map(([state, n]) =>
-          endChip(state, `${endLabel(state)} ${n}`)))]),
+          endChip(state, `${endLabel(state)} ${n}`)).concat(idleTime(list)))]),
         td(4, [gpus.length > 1 ? `${gpus[0]}–${gpus.at(-1)}` : count(gpus[0])]),
         td(5, [spanText(list.reduce((sum, job) => sum + elapsedOf(job), 0))], { title: t("合计", "Total") }),
         td(6, [hoursText(sumHours(list))], { title: t("合计", "Total") }),
@@ -456,12 +466,16 @@ window.SlurmUI.accounting = (() => {
         onclick: () => key ? pick(key) : update("hState", "", "state:"),
       }, [swatch ? el("i", { class: `slurm-h-key s-${swatch}`, "aria-hidden": "true" }) : null, label,
         key ? el("span", { class: "count" }, [count(n)]) : null]);
-      const figure = (label, amount, hint) => el("div", { class: "kpi", title: hint || null }, [el("div", { class: "v" }, UI.figure(amount)), el("div", { class: "k" }, [label])]);
+      const figure = (label, amount, hint, sub) => el("div", { class: "kpi", title: hint || null }, [
+        el("div", { class: "v" }, UI.figure(amount)), el("div", { class: "k" }, [label]),
+        sub ? el("div", { class: "hint" }, [sub]) : null,
+      ]);
       UI.live(summaryHost).replaceChildren(
         el("div", { class: "slurm-h-figs" }, [
           figure(t("结束作业", "Finished jobs"), narrowed ? `${count(visible.length)} / ${count(all.length)}` : count(all.length),
             narrowed ? t("筛选后 / 最近记录", "Filtered / latest records") : null),
-          figure(t("卡时合计", "Card-hours"), hoursText(sumHours(visible)), t("卡数 × 运行时长", "Cards × run time")),
+          figure(t("卡时合计", "Card-hours"), hoursText(sumHours(visible)), t("卡数 × 运行时长", "Cards × run time"),
+            idleHours(sumHours(visible.filter(job => job.service === "idle_time")))),
         ]),
         el("div", { class: "slurm-h-mixbox" }, [
           el("div", { class: "slurm-h-mixlabel" }, [t("结束状态", "End state")]),
@@ -537,11 +551,20 @@ window.SlurmUI.accounting = (() => {
 
   function rankBoard(key, title, unitText, items, expanded, toggle) {
     const rows = (items || []).filter(item => item && item.name != null)
-      .map(item => ({ name: String(item.name), hours: number(item.gpu_hours) }))
+      .map(item => ({ name: String(item.name), hours: number(item.gpu_hours), idle: number(item.idle_time_gpu_hours) }))
       .sort((a, b) => (b.hours ?? -1) - (a.hours ?? -1) || a.name.localeCompare(b.name));
     const total = rows.reduce((sum, row) => sum + (row.hours ?? 0), 0);
     const max = Math.max(0, ...rows.map(row => row.hours ?? 0)) || 1;
     const shown = expanded || rows.length <= RANK_TOP ? rows : rows.slice(0, RANK_TOP);
+    const bar = row => {
+      const width = row.hours > 0 ? Math.max(0.8, row.hours / max * 100).toFixed(2) : 0;
+      const segment = row.idle != null && row.hours > 0 ? el("span", { class: "slurm-rank-idle",
+        style: `width:${(row.idle / row.hours * 100).toFixed(2)}%` }) : null;
+      return el("span", { class: "slurm-rank-bar", "aria-hidden": "true", title: hoursTitle(row) },
+        [el("i", { style: `width:${width}%` }, [segment])]);
+    };
+    const hoursTitle = row => [t(`${hoursText(row.hours)} 卡时`, `${hoursText(row.hours)} card-hours`),
+      row.idle > 0 ? idleHoursText(row.idle) : null].filter(Boolean).join(" · ");
     return el("section", { class: `slurm-rank-board ${key}`, "data-refresh-key": `board:${key}` }, [
       el("div", { class: "slurm-rank-board-head" }, [
         el("h4", {}, [title]), el("span", { class: "slurm-muted" }, [unitText(rows.length)]),
@@ -550,8 +573,8 @@ window.SlurmUI.accounting = (() => {
       rows.length ? el("ol", { class: "slurm-rank-list" }, shown.map((row, index) => el("li", { class: "slurm-rank-row", "data-refresh-key": `${index}:${row.name}` }, [
         el("span", { class: `pai-rank-no${index < 3 && row.hours > 0 ? " top" : ""}` }, [String(index + 1)]),
         el("span", { class: "slurm-rank-name", title: row.name }, [row.name]),
-        el("span", { class: "slurm-rank-bar", "aria-hidden": "true" }, [el("i", { style: `width:${row.hours > 0 ? Math.max(0.8, row.hours / max * 100).toFixed(2) : 0}%` })]),
-        el("span", { class: "slurm-rank-hours", title: t(`${hoursText(row.hours)} 卡时`, `${hoursText(row.hours)} card-hours`) }, [hoursText(row.hours)]),
+        bar(row),
+        el("span", { class: "slurm-rank-hours", title: hoursTitle(row) }, [hoursText(row.hours)]),
         el("span", { class: "slurm-rank-share", title: t("占本榜合计", "Share of this board's total") }, [rankShare(row.hours, total)]),
       ]))) : note(t("这段时间内还没有记录。", "No records in this window yet.")),
       toggle && rows.length > RANK_TOP ? el("button", { type: "button", class: "pai-rank-more", "data-focus": `more:${key}`, "aria-expanded": String(!!expanded), onclick: toggle },
@@ -601,9 +624,13 @@ window.SlurmUI.accounting = (() => {
       win === "week" && data.coverage?.through ? el("span", {}, [
         t("记账截至 ", "Accounting through ") + reportClock(data.coverage.through, data.timezone)]) : null,
     ]);
-    const users = (data.users || []).filter(item => number(item?.gpu_hours) != null);
+    // 排行按整个统计周算，不能从已完成页有限的最近记录扣减，也不能按脱敏后的用户名合并。
+    const users = data.users || [], accounts = data.accounts || [];
+    const measured = users.filter(item => number(item?.gpu_hours) != null);
+    const idle = measured.every(item => number(item.idle_time_gpu_hours) != null)
+      ? measured.reduce((sum, item) => sum + item.idle_time_gpu_hours, 0) : null;
     const incomplete = data.coverage && data.coverage.state !== "complete";
-    const total = incomplete && !users.length ? null : users.reduce((sum, item) => sum + item.gpu_hours, 0);
+    const total = incomplete && !measured.length ? null : measured.reduce((sum, item) => sum + item.gpu_hours, 0);
     const excluded = (number(data.omitted) ?? 0) + (number(data.conflicts) ?? 0);
     // 口径收进提示：配置了文档时是"卡时口径 ↗"链接，没配置时是一个低调的"口径"提示，悬停 / 聚焦时都能看到那句话
     const basis = data.completed_only === false ? t("卡时 = 卡数 × 运行时长。", "Card-hours = cards × run time.")
@@ -613,9 +640,9 @@ window.SlurmUI.accounting = (() => {
     const boards = el("div", { class: "slurm-rank-boards" });
     const drawBoards = focus => {
       UI.live(boards).replaceChildren(
-        rankBoard("users", t("用户", "Users"), n => t(`${count(n)} 位`, `${count(n)}`), data.users, ui.rankAll,
+        rankBoard("users", t("用户", "Users"), n => t(`${count(n)} 位`, `${count(n)}`), users, ui.rankAll,
           () => { ui.rankAll = !ui.rankAll; drawBoards("more:users"); }),
-        rankBoard("accounts", "Account", n => t(`${count(n)} 个`, `${count(n)}`), data.accounts, true, null),
+        rankBoard("accounts", "Account", n => t(`${count(n)} 个`, `${count(n)}`), accounts, true, null),
       );
       if (focus) UI.live(boards).querySelector(`[data-focus="${CSS.escape(focus)}"]`)?.focus();
     };
@@ -630,6 +657,8 @@ window.SlurmUI.accounting = (() => {
           el("span", {}, [incomplete ? t("已统计卡时", "Recorded card-hours") : t("卡时合计", "Total card-hours")]),
           el("b", {}, [hoursText(total)])]),
         el("div", { class: "slurm-rank-notes" }, [
+          idleHours(idle),
+          data.unknown_service ? el("span", {}, [t("服务未知的卡时仍计入合计", "Totals include card-hours with unknown service")]) : null,
           excluded > 0 ? el("span", {}, [t(`${count(excluded)} 条分配记录未计入`, `${count(excluded)} allocation ${excluded === 1 ? "record" : "records"} omitted`)]) : null,
           basisNode,
         ]),

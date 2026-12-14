@@ -77,6 +77,7 @@ class Job(BaseModel):
     account: Label | None = None
     partition: Label | None = None
     qos: Label | None = None
+    requeue: bool | None = Field(default=None, strict=True)
     state: Label
     reason: Label | None = None
     requested_gpus: Count | None = None

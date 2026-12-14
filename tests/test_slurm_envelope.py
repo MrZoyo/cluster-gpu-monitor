@@ -357,7 +357,7 @@ def _largest(cards=8192, jobs=5000, per_node=8):
             "job_resources": {"nodes": {"list": node}, "cpus": _count(16)} if running else {},
             "gres_detail": [f"ppu:1(IDX:{j // 1024})"] if running else [], "name": "training-run-%05d" % j,
             "user_name": "user%03d" % (j % 300), "account": "group-%02d" % (j % 40), "partition": "train",
-            "qos": "normal", "state_reason": "None" if running else "Resources", "cpus": _count(16),
+            "qos": "normal", "requeue": False, "state_reason": "None" if running else "Resources", "cpus": _count(16),
             "submit_time": _count(NOW - 7200), "start_time": _count(NOW - 3600 if running else 0)})
     partitions = [{"name": f"part{i:03d}", "partition": {"state": ["UP"]}, "nodes": {"configured": "node[0001-1024]"}}
                   for i in range(128)]

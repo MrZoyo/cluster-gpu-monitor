@@ -15,7 +15,7 @@ window.SlurmUI = (() => {
   function uiFor(cluster) {
     if (!uiByCluster.has(cluster)) {
       uiByCluster.set(cluster, {
-        query: "", partition: "", kind: "", jobState: "", page: 0, lastWeek: false,
+        query: "", partition: "", kind: "", jobState: "", service: "", requeue: "", page: 0, lastWeek: false, hideMapIdle: false,
         chartJob: null, chartNode: null, cardNode: null, cardIndex: null,
         // 已完成作业页：搜索、分区、结束状态（"" 全部，或某个状态）、页码、展开的批次
         hQuery: "", hPartition: "", hState: "", hPage: 0, hOpen: new Set(),
@@ -184,7 +184,7 @@ window.Modules?.register({
   enabled: false,
   order: 20,
   homeOrder: 30,
-  interactive: ".slurm-sources summary, .slurm-pagination button, .slurm-h-toggle, .slurm-h-seg button, .slurm-h-mixbar i, .slurm-rank .pai-rank-more",
+  interactive: ".slurm-idle-toggle, .slurm-sources summary, .slurm-pagination button, .slurm-h-toggle, .slurm-h-seg button, .slurm-h-mixbar i, .slurm-rank .pai-rank-more",
   label: () => "Slurm",
   path: () => SlurmUI.href(SlurmUI.site.selected || SlurmUI.site.clusters[0].id).slice(1),
   // 接口明确返回 enabled=true 且至少配置了一个集群时才显示 Slurm。

@@ -43,8 +43,8 @@ def _nodes():
 
 def _jobs():
     return [
-        _planted(_job()),
-        _job(42, job_state=["PENDING"], tres_req_str="cpu=32,mem=8G", tres_per_node="gres:ppu:2", nodes="",
+        _planted(_job(requeue=True)),
+        _job(42, job_state=["PENDING"], requeue=False, tres_req_str="cpu=32,mem=8G", tres_per_node="gres:ppu:2", nodes="",
              tres_alloc_str="", job_resources={}, gres_detail=[], node_count=_slurm_value(2),
              max_nodes=_slurm_value(2), state_reason="Resources"),
         _job(43, array_job_id=_slurm_value(43), array_task_id=_slurm_value(1), gres_detail=["ppu:1(IDX:4)"],
@@ -94,7 +94,7 @@ def test_kept_leaves_carry_no_nested_objects(sender):
     assert kept["real_memory"] == {"set": True, "infinite": False, "number": 2048}
     job = _job(submit_time={"set": True, "number": 100, "infinite": False, "when": planted},
                job_resources={"nodes": {"list": "node001", "whole": planted}, "cpus": 16, "extra": planted},
-               gres_detail=["ppu:2(IDX:0,3)", planted])
+               gres_detail=["ppu:2(IDX:0,3)", planted], requeue="/home/alice")
     kept = sender.slurm_section("jobs", _envelope("jobs", [job]), NOW)["rows"][0]
     assert "/home/alice" not in json.dumps(kept)
     assert kept["job_resources"] == {"nodes": {"list": "node001"}, "cpus": 16}
@@ -159,6 +159,7 @@ def test_collect_from_dir_and_dry_run_produce_an_accepted_envelope(sender, tmp_p
     assert snapshot.sources["nodes"].state == snapshot.sources["jobs"].state == "ok"
     assert snapshot.sources["telemetry"].state == "ok" and snapshot.sources["accounting"].state == "ok"
     assert [job.id for job in snapshot.jobs] == ["41", "42", "43_1", "40+1", "45"]
+    assert [job.requeue for job in snapshot.jobs] == [True, False, None, None, None]
     assert {job.id: [(card.node, card.index) for card in job.assigned_cards] for job in snapshot.jobs}["41"] == [
         ("node001", 0), ("node001", 3)]
     assert snapshot.finished[0].allocated_gpus == 2

@@ -10,7 +10,7 @@ from gpumon.slurm.api import accounting_state, ranking_report
 from gpumon.slurm.config import ClusterSettings, SlurmSettings
 from gpumon.slurm.model import Snapshot
 from gpumon.slurm.store import ACCOUNTING_RETENTION_S, SlurmStore
-from gpumon.slurm.view import overview
+from gpumon.slurm.view import overview, service_tier
 
 STEP = 120
 JOB_MIB_PER_CPU = 4 * 1024   # host memory a demo job asks for with each CPU
@@ -216,7 +216,7 @@ def _big_jobs() -> list[tuple]:
 CLUSTERS = [
     {
         "settings": {"id": "demo-ppu", "name": "演示 PPU 集群", "group_label": {"zh": "机柜", "en": "Rack"},
-                     "history_enabled": True, "ranking_enabled": True, "idle_enabled": True},
+                     "history_enabled": True, "ranking_enabled": True, "idle_enabled": True, "idle_time_qos": ["opportunistic"]},
         "partition": "ppu", "model": "Demo PPU 96G", "memory_mib": 96 * 1024, "cards": 8, "cpus": 128,
         "nodes": [(f"demo-ppu-{n:02d}", "rack-a" if n <= 4 else "rack-b") for n in range(1, 9)],
         "cpu_node": "demo-cpu-01", "drained": "demo-ppu-08", "missing": ("demo-ppu-04", 7),
@@ -244,7 +244,7 @@ CLUSTERS = [
     {
         "settings": {"id": "demo-big", "name": "演示大集群（64 节点）", "group_label": {"zh": "机柜", "en": "Rack"},
                      "history_enabled": True, "ranking_enabled": True, "idle_enabled": True,
-                     "card_memory": False, "idle_uses_memory": False},
+                     "card_memory": False, "idle_uses_memory": False, "idle_time_qos": ["opportunistic"]},
         "partition": "big", "model": "Demo PPU 96G", "memory_mib": None, "cards": 8, "cpus": 256,
         "omitted_pending": 146,  # queued CPU-only array tasks the sender did not list
         "nodes": [(f"demo-big-{n:02d}", f"rack-{'abcdefgh'[(n - 1) // 8]}") for n in range(1, 65)],
@@ -272,8 +272,15 @@ def _snapshot(spec: dict, ts: int, now: int, finished: list[dict]) -> Snapshot:
             cpus[node] = cpus.get(node, 0) + job_cpus // len(nodes)
             for index in places[node]:
                 owners[node, index] = (util, memory)
+        qos = "normal"
+        if spec["settings"].get("idle_time_qos"):
+            if job_id in {"1002", "1003", "1006", "3002", "3012", "3022", "3024", "3027"}:
+                qos = "opportunistic"
+            elif not running and job_id in {"1005", "3026"}:
+                qos = "normal,opportunistic"
         jobs.append({
-            "id": job_id, "name": name, "user": user, "account": account, "qos": "normal",
+            "id": job_id, "name": name, "user": user, "account": account, "qos": qos,
+            "requeue": int(job_id) % 2 == 0,
             "partition": "cpu" if spec.get("cpu_node") in places else spec["partition"],
             "state": "RUNNING" if running else "PENDING", "reason": None if running else reason or "Priority",
             "requested_gpus": cards, "allocated_gpus": cards if running else None,
@@ -342,6 +349,9 @@ def fixtures(now: int) -> dict:
         for spec, cluster in zip(CLUSTERS, cfg.clusters):
             # The newest closed allocation ended a few minutes before the snapshot.
             finished = spec["history"](random.Random(SEED), _minute(now - 14 * 60)) if "history" in spec else []
+            if cluster.idle_time_qos:
+                for row in finished[::5]:
+                    row["qos"] = "opportunistic"
             for ts in range(now - TREND_HOURS * 3600, now + 1, STEP):
                 store.ingest(_snapshot(spec, ts, now, finished), cluster, cfg)
             snapshot, failed, idle = store.latest(cluster.id)
@@ -362,8 +372,12 @@ def fixtures(now: int) -> dict:
             if cluster.history_enabled:
                 rows = store.finished(cluster.id, now - ACCOUNTING_RETENTION_S, HISTORY_LIMIT + 1, until=now, terminal_only=True)
                 # Same shape as the API: the reporting timezone comes from the ranking setting.
+                history = [row for row, _ in rows[:HISTORY_LIMIT]]
+                if cluster.idle_time_qos:
+                    for row in history:
+                        row["service"] = service_tier(row.get("qos"), cluster.idle_time_qos)
                 out[f"slurm_history.{cluster.id}.json"] = {
-                    "jobs": [row for row, _ in rows[:HISTORY_LIMIT]], "truncated": len(rows) > HISTORY_LIMIT,
+                    "jobs": history, "truncated": len(rows) > HISTORY_LIMIT,
                     "state": accounting_state(snapshot, failed, now, cfg.stale_after_s), "timezone": cfg.ranking_timezone}
             if cluster.ranking_enabled:
                 for window in ("week", "last_week"):

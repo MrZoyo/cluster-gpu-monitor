@@ -109,6 +109,65 @@ def test_ingest_and_web_read_one_cluster(local):
         db.execute("DELETE FROM snapshots")
 
 
+def test_service_counts_allocations_not_requests_or_measurements(local):
+    cfg, store, client = local
+    cluster = cfg.clusters[0]
+    data = example_snapshot(int(time.time()), compute=None)
+    train, cpu, queued = data["jobs"]
+    train.update(qos="opportunistic", requeue=False, assigned_cards=[])
+    cpu.update(qos="cpu-low", requeue=True)
+    queued.update(qos="normal,opportunistic", requested_gpus=12)
+    data["jobs"].append(dict(queued, id="33", qos="opportunistic"))
+    store.init()
+    store.ingest(Snapshot.model_validate(data), cluster, cfg)
+
+    def read():
+        return client.get("/api/slurm/pilot/overview").json()
+
+    # Classification is per-cluster and can be enabled on an existing snapshot.
+    assert "idle_time_gpus" not in read()["summary"]
+    cluster.idle_time_qos = ("opportunistic", "cpu-low")
+    view = read()
+    assert view["summary"]["idle_time_gpus"] == view["summary"]["allocated_gpus"] == 1
+    assert [(j["service"], j["requeue"]) for j in view["jobs"]] == [
+        ("idle_time", False), ("idle_time", True), ("either", None), ("idle_time", None)]
+    cluster.idle_time_qos = ("cpu-low", "opp")
+    assert read()["summary"]["idle_time_gpus"] == 0
+
+
+@pytest.mark.parametrize("case", ["missing", "placeholder", "ambiguous", "incomplete", "stale", "mismatch", "no_count"])
+def test_idle_time_occupancy_requires_complete_allocations(local, case):
+    cfg, store, client = local
+    cluster = cfg.clusters[0]
+    cluster.idle_time_qos = ("opportunistic",)
+    ts = int(time.time())
+    data = example_snapshot(ts)
+    job = data["jobs"][0]
+    job["qos"] = "opportunistic"
+    if case == "missing":
+        job.pop("qos")
+    elif case == "placeholder":
+        job["qos"] = "None"
+    elif case == "ambiguous":
+        job["qos"] = "normal,opportunistic"
+    elif case == "incomplete":
+        data["jobs_complete"] = False
+    elif case == "stale":
+        data["sources"]["jobs"]["at"] -= cfg.stale_after_s + 60
+    elif case == "mismatch":
+        data["nodes"][0]["allocated_gpus"] = 2
+    else:
+        job["allocated_gpus"] = None
+    store.init()
+    store.ingest(Snapshot.model_validate(data), cluster, cfg)
+    view = client.get("/api/slurm/pilot/overview").json()
+    assert view["summary"]["idle_time_gpus"] is None
+    if case in {"missing", "placeholder", "ambiguous"}:
+        assert view["jobs"][0]["service"] == "unknown"
+    if case == "stale":
+        assert not view["jobs"][0]["assigned_cards"]
+
+
 def test_group_label_is_optional_and_can_be_translated(local):
     cfg, _, client = local
     assert client.get("/api/slurm/pilot/overview").json()["cluster"] == {
@@ -192,13 +251,14 @@ def test_accounting_is_separate_and_retains_cpu_jobs(local):
     cfg, store, client = local
     cluster = cfg.clusters[0]
     cluster.history_enabled = cluster.ranking_enabled = True
+    cluster.idle_time_qos = ("cpu-low",)
     cfg.ranking_timezone = "Europe/Berlin"
     assert client.get("/api/slurm/pilot/history").json()["state"] == "waiting"
     ts = int(time.time())
     data = example_snapshot(ts)
     data["finished"] = [
         {"id": "20", "allocation_id": "closed-cpu", "state": "COMPLETED", "started_at": ts - 250,
-         "ended_at": ts - 50, "elapsed_s": 200, "allocated_gpus": 0},
+         "ended_at": ts - 50, "elapsed_s": 200, "allocated_gpus": 0, "qos": "cpu-low"},
         {"id": "21", "allocation_id": "closed-attempt", "state": "REQUEUED", "started_at": ts - 60,
          "ended_at": ts - 30, "elapsed_s": 30, "allocated_gpus": 2, "user": "example-user", "account": "test"},
     ]
@@ -207,10 +267,49 @@ def test_accounting_is_separate_and_retains_cpu_jobs(local):
     history = client.get("/api/slurm/pilot/history").json()
     assert history["state"] == "ok"
     assert [(job["id"], job["allocated_gpus"]) for job in history["jobs"]] == [("20", 0)]
+    assert history["jobs"][0]["service"] == "idle_time"
     ranking = client.get("/api/slurm/pilot/ranking").json()
     assert history["timezone"] == ranking["timezone"] == "Europe/Berlin"
     assert ranking["completed_only"] is True and ranking["source_state"] == "ok"
     assert ranking["state"] == "partial" and ranking["coverage"]["state"] == "unknown"
+
+
+def test_ranking_splits_services_after_clipping_and_conflict_checks(local):
+    cfg, store, _ = local
+    cluster = cfg.clusters[0]
+    cluster.ranking_enabled = True
+    cluster.idle_time_qos = ("opportunistic",)
+    monday = 1_795_968_000
+    now = monday + 7200
+
+    def allocation(job, key, qos, start, end, user="alice"):
+        return dict(id=job, allocation_id=key, state="COMPLETED", user=user, account="team", qos=qos,
+                    started_at=monday + start, ended_at=monday + end, elapsed_s=end-start, allocated_gpus=2)
+
+    snapshot = example_snapshot(now)
+    snapshot["finished"] = [
+        # Same job requeued across the week boundary and resumed under a different QoS.
+        dict(allocation("1", "first", "opportunistic", -1800, 1800), state="REQUEUED"),
+        allocation("1", "resumed", "normal", 1800, 3600),
+        allocation("2", "unknown", None, 0, 1, "bob"),
+        # Both overlapping attempts are omitted, even though only one used idle-time.
+        allocation("3", "overlap-a", "opportunistic", 0, 1200),
+        allocation("3", "overlap-b", "normal", 60, 900),
+    ]
+    store.init()
+    store.ingest(Snapshot.model_validate(snapshot), cluster, cfg)
+    result = slurm.ranking_report(store, cluster.id, cfg, now, "week")
+    assert result["omitted"] == 2 and result["unknown_service"]
+    assert result["users"] == [
+        {"name": "alice", "gpu_hours": 2, "idle_time_gpu_hours": 1, "gpu_hours_excluding_idle_time": 1},
+        {"name": "bob", "gpu_hours": 2/3600, "idle_time_gpu_hours": 0, "gpu_hours_excluding_idle_time": 2/3600},
+    ]
+    assert result["accounts"] == [{"name": "team", "gpu_hours": 7202/3600, "idle_time_gpu_hours": 1,
+                                    "gpu_hours_excluding_idle_time": 3602/3600}]
+    previous = slurm.ranking_report(store, cluster.id, cfg, now, "last_week")
+    assert previous["users"][0]["gpu_hours_excluding_idle_time"] == 0
+    assert previous["users"][0]["idle_time_gpu_hours"] == 1
+    assert previous["unknown_service"] is False
 
 
 def test_last_week_counts_crossing_jobs_before_the_row_cap_and_conflict_check(local):

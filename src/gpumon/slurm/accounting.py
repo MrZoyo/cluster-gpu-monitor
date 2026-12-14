@@ -1,7 +1,7 @@
 """Slurm allocation accounting and GPU-hour aggregation."""
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 import re
 from typing import TypedDict
@@ -140,14 +140,19 @@ def _overlapping_attempts(jobs: Iterable[FinishedJob]) -> set[str]:
     return conflicts
 
 
-def _hours(seconds_by_name: dict[str, int]) -> list[dict]:
-    return [
-        {"name": name, "gpu_hours": seconds / 3600}
-        for name, seconds in sorted(seconds_by_name.items(), key=lambda item: (-item[1], item[0]))
-    ]
+def _hours(seconds_by_name: dict[str, int], idle_seconds: dict[str, int] | None) -> list[dict]:
+    result = []
+    for name, seconds in sorted(seconds_by_name.items(), key=lambda item: (-item[1], item[0])):
+        row = {"name": name, "gpu_hours": seconds / 3600}
+        if idle_seconds is not None:
+            idle = idle_seconds.get(name, 0)
+            row.update(idle_time_gpu_hours=idle / 3600, gpu_hours_excluding_idle_time=(seconds - idle) / 3600)
+        result.append(row)
+    return result
 
 
-def usage_ranking(jobs: Iterable[FinishedJob], *, since: int, until: int) -> dict:
+def usage_ranking(jobs: Iterable[FinishedJob], *, since: int, until: int,
+                  service_for_qos: Callable[[str | None], str] | None = None) -> dict:
     """Rank accounted accelerator hours in the half-open interval [since, until)."""
     if until < since:
         raise ValueError("Invalid Slurm accounting time window")
@@ -163,6 +168,9 @@ def usage_ranking(jobs: Iterable[FinishedJob], *, since: int, until: int) -> dic
 
     users: dict[str, int] = defaultdict(int)
     accounts: dict[str, int] = defaultdict(int)
+    idle_users: dict[str, int] = defaultdict(int)
+    idle_accounts: dict[str, int] = defaultdict(int)
+    unknown_service = False
     omitted = 0
     for job in by_allocation.values():
         started, ended = job["started_at"], job["ended_at"]
@@ -179,12 +187,25 @@ def usage_ranking(jobs: Iterable[FinishedJob], *, since: int, until: int) -> dic
             continue
 
         gpu_seconds = min(overlap, elapsed) * cards
+        # Split only accepted, clipped allocations. Filtering earlier could hide a conflict
+        # between two attempts of the same job that used different QoS.
+        service = service_for_qos(job.get("qos")) if service_for_qos else None
+        if service == "unknown":
+            unknown_service = True
         if job["user"]:
             users[job["user"]] += gpu_seconds
+            if service == "idle_time":
+                idle_users[job["user"]] += gpu_seconds
         if job["account"]:
             accounts[job["account"]] += gpu_seconds
+            if service == "idle_time":
+                idle_accounts[job["account"]] += gpu_seconds
         if not job["user"] or not job["account"]:
             omitted += 1
 
-    return {"users": _hours(users), "accounts": _hours(accounts),
-            "since": since, "until": until, "omitted": omitted}
+    result = {"users": _hours(users, idle_users if service_for_qos else None),
+              "accounts": _hours(accounts, idle_accounts if service_for_qos else None),
+              "since": since, "until": until, "omitted": omitted}
+    if service_for_qos:
+        result["unknown_service"] = unknown_service
+    return result

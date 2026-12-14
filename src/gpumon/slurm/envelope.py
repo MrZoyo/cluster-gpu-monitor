@@ -31,7 +31,7 @@ MAX_TELEMETRY_CARDS = 16_384
 # from the fields the sender keeps. Containers: a node record with 3 lists and 4 count objects (8),
 # a job record with 3 lists, 2 resource objects and 12 count objects (18), a partition record (4),
 # a list per telemetry node and an object per card, and the frame. Separators: per node up to 128
-# keys and list items (20 for keys, the rest for partitions, features and states), per job 96 (53 for
+# keys and list items (20 for keys, the rest for partitions, features and states), per job 96 (54 for
 # keys, the rest for states and sizes) plus one gres_detail entry per job node name, per partition
 # 16, per card 7, per telemetry node 1, and the frame with its warnings.
 MAX_JSON_CONTAINERS = (8 * MAX_ROWS["nodes"] + 18 * MAX_ROWS["jobs"] + 4 * MAX_ROWS["partitions"]

@@ -215,6 +215,8 @@ def test_slurm_demo_covers_grouped_and_plain_clusters_without_runtime_config(mon
     assert nvidia["features"] == {"history": False, "ranking": False, "idle": False, "card_memory": True}
     assert not any(name.startswith(("slurm_history.demo-nvidia", "slurm_ranking.demo-nvidia")) for name in data)
     assert ppu["summary"]["allocated_gpus"] == sum(len(job["assigned_cards"]) for job in ppu["jobs"]) == 30
+    assert ppu["summary"]["idle_time_gpus"] == 6
+    assert {job["requeue"] for job in ppu["jobs"] if job["service"] == "idle_time"} == {True, False}
     assert [job["idle"]["state"] for job in ppu["jobs"] if job["id"] == "1003"] == ["warning"]
     assert any(card["compute_pct"] is None for node in ppu["nodes"] for card in node["cards"])
     # The trend covers the six hours the overview asks for; card curves are bundled per node.

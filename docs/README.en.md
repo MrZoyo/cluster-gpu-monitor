@@ -8,6 +8,8 @@ manual.
 
 ## Where to start
 
+[v0.9.0 release notes](RELEASE_0.9.0.md#english) cover Slurm idle-time usage, automatic requeue and upgrade order.
+
 [v0.8.1 release notes](RELEASE_0.8.1.md#english) explain GPU allocation, task or job compute and pool compute.
 
 [v0.8.0 release notes](RELEASE_0.8.0.md#english) cover metric definitions, refresh isolation, query performance and upgrade steps. See also [v0.7.1](RELEASE_0.7.1.md#english) and [v0.7.0](RELEASE_0.7.0.md#english).
