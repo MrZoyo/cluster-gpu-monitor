@@ -121,6 +121,7 @@ window.I18n = {
 
       // 错误与空状态
       'load_failed': '加载失败',
+      'retry': '重试',
       'empty_state': '暂无设备',
 
       // 健康状态
@@ -316,6 +317,7 @@ window.I18n = {
 
       // Error & Empty State
       'load_failed': 'Load Failed',
+      'retry': 'Retry',
       'empty_state': 'No Devices',
 
       // Health Status
@@ -431,7 +433,7 @@ window.I18n = {
     this.locale = locale;
     localStorage.setItem('gpumon.locale', locale);
     document.documentElement.lang = locale === 'en' ? 'en' : 'zh-CN';
-    if (window.PageRecovery && document.getElementById('page-recovery')) PageRecovery.show();
+    window.PageRecovery?.refreshLocale?.();
     // 触发重新渲染
     if (window.GM) {
       if (GM.buildLangSwitch) GM.buildLangSwitch();

@@ -490,7 +490,7 @@
     host.appendChild(box);
     try { data = await API.paiRanking(rankState.window); } catch (e) {
       if (!host.isConnected) return;
-      if (!GM.refreshFailed?.(host)) PageRecovery.show();
+      GM.refreshFailed?.(host);
       failed = true; draw();
       return;
     }

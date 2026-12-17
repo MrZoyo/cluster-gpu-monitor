@@ -3,8 +3,8 @@
 简体中文 | [English](README.en.md)
 
 <p align="center">
-  <a href="docs/RELEASE_0.9.0.md">
-    <img src="docs/assets/badges/release.svg" alt="当前版本 Cluster GPU Monitor v0.9.0">
+  <a href="docs/RELEASE_0.9.1.md">
+    <img src="docs/assets/badges/release.svg" alt="当前版本 Cluster GPU Monitor v0.9.1">
   </a>
 </p>
 
@@ -33,8 +33,8 @@ Slurm 数据可由集群侧的只读采集服务提供给 Monitor 拉取，也�
 [原生部署](docs/DEPLOYMENT.md) ·
 [Docker Compose](docs/DOCKER.md)
 
-v0.9.0 在 Slurm 页面标出闲时占用和自动重排设置，并简化节点和作业的资源读数。
-升级步骤见 [v0.9.0 发布说明](docs/RELEASE_0.9.0.md)。
+v0.9.1 缩小了强制刷新提示的触发范围，增加了关闭按钮。视图加载失败时可以原地重试。
+升级步骤见 [v0.9.1 发布说明](docs/RELEASE_0.9.1.md)。
 
 ## 为什么用它
 
@@ -62,7 +62,7 @@ v0.9.0 在 Slurm 页面标出闲时占用和自动重排设置，并简化节点
   inventory 填写 `vendor`，跳过首次额外探测。
 - **可选 PAI 监控**：只读云 API，经独立 SQLite 快照展示配额、物理卡、任务曲线与 Feature / 用户周排行，区分占用 GPU 时间、计算效率及池内借用（周界可配置）；默认关闭。
 - **可选 Slurm 监控**：Monitor 拉取集群侧只读服务的快照，或接收集群主机推送的签名数据；页面展示节点热图、作业与队列（CPU-only 作业同列）、分配趋势、闲置提醒、已完成作业和卡时排行。计算节点不部署常驻程序，默认关闭。
-- **页面异常提示**：加载失败或前后端不兼容时，提示按操作系统使用强制刷新快捷键。
+- **页面异常提示**：视图加载失败时可原地重试。看板脚本、样式加载失败或应用无法启动时，显示可关闭的强制刷新提示。
 - **轻量自托管**：SQLite、FastAPI、原生 JavaScript 和本地 ECharts，无前端构建步骤。
 
 摘要接口供脚本和 agent 查询近期 GPU 利用率，默认启用，可通过
@@ -192,7 +192,7 @@ HTTPS 反向代理之后；仓库同时提供原生 systemd/Caddy 部署和 Dock
 | 选择文档 | [文档目录](docs/README.md) | [Documentation index](docs/README.en.md) |
 | 使用 PAI 监控 | [PAI 指南](docs/PAI.md) | [PAI guide](docs/PAI.en.md) |
 | 使用 Slurm 监控 | [Slurm 指南](docs/SLURM.md) | [Slurm guide](docs/SLURM.en.md) |
-| 了解本版变更 | [v0.9.0 发布说明](docs/RELEASE_0.9.0.md) | [Release notes](docs/RELEASE_0.9.0.md#english) |
+| 了解本版变更 | [v0.9.1 发布说明](docs/RELEASE_0.9.1.md) | [Release notes](docs/RELEASE_0.9.1.md#english) |
 | 配置机器与运行参数 | [配置参考](docs/CONFIGURATION.md) | [Configuration reference](docs/CONFIGURATION.en.md) |
 | 理解采集、存储与指标 | [架构与设计取舍](docs/ARCHITECTURE.md) | [Architecture and trade-offs](docs/ARCHITECTURE.en.md) |
 | 生成或发布演示数据 | [Demo 指南](docs/DEMO.md) | [Demo guide](docs/DEMO.en.md) |

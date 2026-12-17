@@ -10,7 +10,7 @@
 //   path()       入口地址
 //   init()       启动时探测是否启用，可省略；出错只影响该模块
 //   route(seg)   解析前缀之后的地址段，返回 { view, params, redirect? }，view 对应 Views[view]；不认识的地址返回 null，
-//                回到入口页。解析时抛出的错误不会被外壳接住，页面会提示强制刷新
+//                回到入口页。地址解码抛出 URIError 时，外壳也会回到入口页
 //   refresh(view, params)  自动刷新间隔（秒），不刷新则返回 null
 //   homeCard(root) 首页卡片，返回 { node, loaded }。数据写入后完成 loaded，读取失败时令其 reject，
 //                  首页负责保留这一张卡片的上次数据和标记读取失败。不要让整个首页刷新失败。

@@ -73,7 +73,10 @@ instances. A failed request keeps the last successful view and shows a stale-dat
 succeeds. Responses from a route that has been left cannot overwrite the new page.
 
 The browser identifies its loaded version from pinned `/_frontend/<version>/` URLs and checks the
-existing `/api/frontend-release` endpoint at most once per minute. A changed version prompts the user
-to reload; it never reloads automatically. Failed version checks do not interrupt data updates.
-The existing script/style and unhandled-error recovery notice remains available. Static demos without
-version-pinned assets do not perform version checks.
+existing `/api/frontend-release` endpoint at most once per minute. Users can reload or dismiss
+the update notice. Polling only prompts again for a different version. Failed version checks do
+not interrupt data updates. Static demos without version-pinned assets skip these checks.
+
+The force-reload notice appears only if a dashboard script or stylesheet fails to load or the
+application cannot start. Dismissing it suppresses repeat alerts until the next page load.
+Ordinary request failures and uncaught runtime errors do not trigger this notice.

@@ -271,7 +271,7 @@
     let data;
     try { data = await API.paiSeries(w.WorkloadId); } catch (e) {
       if (!host.isConnected) return;
-      if (!GM.refreshFailed?.(host)) PageRecovery.show();
+      GM.refreshFailed?.(host);
       Object.values(boxes).forEach((b) => b.lastChild.replaceChildren(note(t("曲线读取失败", "Failed to load series"))));
       return;
     }

@@ -1695,7 +1695,7 @@ a.pai-user-chip:hover { color: var(--ink); text-decoration: underline; text-unde
   right: 16px;
   max-width: 800px;
   margin: 0 auto;
-  padding: 16px 20px;
+  padding: 16px 54px 16px 20px;
   border: 1px solid #d5a348;
   border-radius: 10px;
   background: #fff3d6;
@@ -1704,6 +1704,32 @@ a.pai-user-chip:hover { color: var(--ink); text-decoration: underline; text-unde
   font: 500 14px/1.7 system-ui, sans-serif;
   overflow-wrap: anywhere;
 }
+.page-close {
+  position: absolute;
+  right: 8px;
+  top: 10px;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: 22px/1 system-ui, sans-serif;
+}
+.page-close:hover, .page-close:focus-visible { background: #49330f15; }
+.page-reload, .view-retry {
+  cursor: pointer;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: 5px 12px;
+  font: inherit;
+}
+.page-reload { margin-left: 12px; white-space: nowrap; }
+.view-retry:hover { background: var(--surface-low); }
 
 /* PAI 排行：头部（标题 + 统计区间 + 切换），汇总指标，带内联用量条的排行榜，折叠的统计口径 */
 .pai-rank-head { align-items: flex-start; margin-bottom: 14px; }
@@ -1945,7 +1971,6 @@ a.pai-user-chip:hover { color: var(--ink); text-decoration: underline; text-unde
   background: var(--panel, #171c26); color: var(--ink, #f7f7f7); font-size: 13px;
   box-shadow: 0 4px 20px #0003;
 }
-#frontend-update button { margin-left: 12px; cursor: pointer; }
 
 /* ── 配额标签页：根配额全宽卡 + 子配额卡片网格；详情页汇总节点、任务、用户与本周统计 ───── */
 .pai-q-grid + * { margin-top: 20px; }

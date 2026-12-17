@@ -1,33 +1,86 @@
 // Load before the application: this fallback must work without UI, I18n or ECharts.
 window.PageRecovery = (function () {
-  // Version-pinned assets identify what this tab actually loaded, including old tabs.
-  const loadedVersion = (document.currentScript?.src || '').match(/\/_frontend\/([a-f0-9]{64})\//)?.[1];
+  const script = document.currentScript.src;
+  const assetRoot = new URL("../", script).href;
+  const loadedVersion = script.match(/\/_frontend\/([a-f0-9]{64})\//)?.[1];
   let checkedAt = 0, checking = false;
-  function message() {
+  // Dismissals live only in this document. A later release gets its own notice.
+  let dismissed = false, dismissedVersion = null;
+
+  function isEnglish() {
+    // The app may have failed before I18n.init() read the saved locale.
+    try {
+      const locale = localStorage.getItem("gpumon.locale");
+      if (locale) return locale === "en";
+    } catch (_) { /* Storage can be disabled. */ }
+    return document.documentElement.lang.startsWith("en");
+  }
+
+  function message(english) {
     const platform = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || "";
     const shortcut = /mac|iphone|ipad|ipod/i.test(platform) ? "Command+Shift+R" : "Ctrl+Shift+R";
-    let english = document.documentElement.lang.startsWith("en");
-    try { if (window.I18n) english = I18n.getLocale() === "en"; } catch (_) { /* Partially loaded application. */ }
     return english
-      ? `The page may have been updated. Press ${shortcut} to force reload. If the problem persists, contact your administrator.`
-      : `网页可能已经更新，请使用 ${shortcut} 进行强制重载刷新；如果依然不行，请联系管理员。`;
+      ? `The page could not load fully. Press ${shortcut} to force reload. If the problem persists, contact your administrator.`
+      : `页面未能完整加载，请使用 ${shortcut} 进行强制重载刷新；如果依然不行，请联系管理员。`;
+  }
+
+  function notice(version) {
+    const id = version ? "frontend-update" : "page-recovery";
+    const english = isEnglish();
+    const lang = english ? "en" : "zh-CN";
+    let banner = document.getElementById(id);
+    // Keep focus on the button across repeated failures and version polls.
+    if (banner && banner.lang === lang && banner.dataset.version === version) return;
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.id = id;
+      banner.className = "page-recovery";
+      banner.setAttribute("role", version ? "status" : "alert");
+      document.body.prepend(banner);
+    }
+    banner.lang = lang;
+    // Never insert error details or server responses into the page.
+    if (version) {
+      banner.dataset.version = version;
+      banner.textContent = english ? "A new frontend version is available. Reload when ready."
+        : "前端已有新版本，可在方便时重载刷新。";
+      const reload = document.createElement("button");
+      reload.type = "button";
+      reload.className = "page-reload";
+      reload.textContent = english ? "Reload" : "重载刷新";
+      reload.onclick = () => location.reload();
+      banner.appendChild(reload);
+    } else {
+      banner.textContent = message(english);
+    }
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "page-close";
+    close.title = english ? "Close" : "关闭";
+    close.setAttribute("aria-label", close.title);
+    close.textContent = "×";
+    close.onclick = () => {
+      if (version) dismissedVersion = version;
+      else dismissed = true;
+      banner.remove();
+    };
+    banner.appendChild(close);
   }
 
   function show() {
+    if (dismissed) return;
     if (!document.body) {
       document.addEventListener("DOMContentLoaded", show, { once: true });
       return;
     }
-    let banner = document.getElementById("page-recovery");
-    if (!banner) {
-      banner = document.createElement("div");
-      banner.id = "page-recovery";
-      banner.className = "page-recovery";
-      banner.setAttribute("role", "alert");
-      document.body.prepend(banner);
-    }
-    // Error messages may contain server responses or user data; don't insert them into the UI.
-    banner.textContent = message();
+    document.getElementById("frontend-update")?.remove();
+    notice();
+  }
+
+  function refreshLocale() {
+    if (document.getElementById("page-recovery")) notice();
+    const update = document.getElementById("frontend-update");
+    if (update) notice(update.dataset.version);
   }
 
   async function checkVersion() {
@@ -39,29 +92,24 @@ window.PageRecovery = (function () {
       });
       if (!response.ok) return;
       const data = await response.json();
-      if (data.protocol !== 1 || !/^[a-f0-9]{64}$/.test(data.version)) return;
-      if (data.version === loadedVersion) { document.getElementById('frontend-update')?.remove(); return; }
-      let banner = document.getElementById('frontend-update');
-      if (!banner) {
-        banner = document.createElement('div'); banner.id = 'frontend-update'; banner.className = 'page-recovery';
-        banner.setAttribute('role', 'status'); document.body.prepend(banner);
+      if (data.protocol !== 1 || typeof data.version !== "string" || !/^[a-f0-9]{64}$/.test(data.version)) return;
+      if (data.version === loadedVersion || data.version === dismissedVersion) {
+        document.getElementById("frontend-update")?.remove();
+      } else if (!document.getElementById("page-recovery")) {
+        notice(data.version);
       }
-      const english = window.I18n ? I18n.getLocale() === 'en' : document.documentElement.lang.startsWith('en');
-      banner.textContent = english ? 'A new frontend version is available. Reload when ready; your current view remains open.'
-        : '前端已有新版本，可在方便时重载刷新；当前页面会继续保留。';
-      const button = document.createElement('button'); button.type = 'button';
-      button.textContent = english ? 'Reload' : '重载刷新'; button.onclick = () => location.reload();
-      banner.appendChild(button);
     } catch (_) { /* A failed version check must not interrupt data refresh. */ }
     finally { checking = false; }
   }
 
-  window.addEventListener("error", function (event) {
-    // Resource errors do not bubble. Only failed scripts/styles threaten page rendering.
-    const target = event.target;
-    if (target === window || target?.tagName === "SCRIPT" ||
-        (target?.tagName === "LINK" && target.rel === "stylesheet")) show();
+  // Capture resource failures for this build only. Runtime errors and promise
+  // rejections can come from unrelated scripts or already usable views.
+  window.addEventListener("error", ({ target }) => {
+    const url = target?.tagName === "SCRIPT" ? target.src
+      : target?.tagName === "LINK" && target.rel === "stylesheet" ? target.href : null;
+    if (url?.startsWith(assetRoot) && /^(js|vendor|css)\//.test(url.slice(assetRoot.length))) show();
   }, true);
-  window.addEventListener("unhandledrejection", show);
-  return { show, message, checkVersion };
+  // A syntax error in the entry script can leave the page without an init handler.
+  document.addEventListener("DOMContentLoaded", () => { if (!window.GM?.init) show(); }, { once: true });
+  return { show, refreshLocale, checkVersion };
 })();

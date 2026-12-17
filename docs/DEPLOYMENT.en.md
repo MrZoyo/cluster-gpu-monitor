@@ -722,12 +722,14 @@ not trigger an automatic full-release fallback. Documentation-only changes need 
 
 ### Page errors after an update
 
-A shared recovery notice handles initialization, view loading, script loading and unhandled
-async failures. It asks users to force reload with Ctrl+Shift+R (Command+Shift+R on Mac),
-then contact an administrator if the issue persists. It follows the selected language and
-does not reload automatically or clear user data. This is recovery guidance, not proof of
-a version mismatch or a fix for server failures. Tabs opened before this recovery script
-was deployed must first be refreshed to receive it.
+If a dashboard script or stylesheet fails to load or the app cannot start, the page suggests
+a force reload. Select × to dismiss the notice until the next full page load. The page never
+reloads automatically or clears user data. Reload existing tabs once to pick up the new script.
+
+Select **Retry** to reload a failed view. The header reports health check failures, and PAI
+ranking and chart errors appear in their respective panels. Failed background refreshes retain
+the previous data and show a stale-data notice until the next successful refresh. Check the
+browser's Network panel for failed assets and API requests, and the console for script errors.
 
 ### Logs
 

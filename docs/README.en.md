@@ -8,6 +8,8 @@ manual.
 
 ## Where to start
 
+[v0.9.1 release notes](RELEASE_0.9.1.md#english) explain how to dismiss reload notices and retry failed views.
+
 [v0.9.0 release notes](RELEASE_0.9.0.md#english) cover Slurm idle-time usage, automatic requeue and upgrade order.
 
 [v0.8.1 release notes](RELEASE_0.8.1.md#english) explain GPU allocation, task or job compute and pool compute.

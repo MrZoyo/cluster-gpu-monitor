@@ -115,10 +115,12 @@ const server = http.createServer((req, res) => {
       fs.mkdirSync(process.env.SHOT_DIR, { recursive: true });
       await page.screenshot({ path: path.join(process.env.SHOT_DIR, name + '.png'), fullPage: true });
     }
-    async function notice(page, shortcut) {
-      await page.locator('#page-recovery').waitFor();
-      check('recovery: ' + shortcut, (await page.locator('#page-recovery').innerText()).includes(shortcut));
+    async function notice(page, reason, shortcut) {
+      const banner = page.locator('#page-recovery');
+      await banner.waitFor();
+      check(`recovery for ${reason}: ${shortcut}`, (await banner.innerText()).includes(shortcut));
       check('one accessible alert', await page.locator('#page-recovery[role="alert"]').count() === 1);
+      return banner;
     }
     const normal = await pageFor(); const errors = [];
     normal.on('pageerror', e => errors.push(e.message));
@@ -302,33 +304,121 @@ const server = http.createServer((req, res) => {
 
     for (const [platform, shortcut, width, locale] of [['Win32', 'Ctrl+Shift+R', 1440, 'zh'], ['MacIntel', 'Command+Shift+R', 1440, 'zh'], ['Linux', 'Ctrl+Shift+R', 390, 'en']]) {
       const page = await pageFor(platform, locale, width);
-      await page.route('**/api/overview?*', r => r.fulfill({ json: { obsolete_schema: true } }));
-      await page.goto(base); await notice(page, shortcut);
-      const bounds = await page.locator('#page-recovery').boundingBox();
-      check('notice fits viewport', bounds.x >= 0 && bounds.x + bounds.width <= width);
-      check('administrator guidance', /管理员|administrator/.test(await page.locator('#page-recovery').innerText()));
-      await shot(page, 'recovery-' + platform); await page.close();
+      await page.route('**/js/app.js', r => r.abort());
+      await page.goto(base);
+      const banner = await notice(page, 'failed app script on ' + platform, shortcut);
+      const bounds = await banner.boundingBox();
+      check('notice fits viewport: ' + platform, bounds.x >= 0 && bounds.x + bounds.width <= width);
+      check('localized administrator guidance: ' + locale, (await banner.innerText()).includes(locale === 'en' ? 'administrator' : '管理员'));
+      await shot(page, 'recovery-' + platform);
+      await banner.getByRole('button', { name: locale === 'en' ? 'Close' : '关闭', exact: true }).click();
+      await banner.waitFor({ state: 'hidden' });
+      await page.evaluate(() => new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = document.querySelector('script[src$="/js/app.js"]').src;
+        script.onerror = () => resolve();
+        script.onload = () => reject(new Error('Expected the application script to fail again'));
+        document.body.appendChild(script);
+      }));
+      check('dismissed notice stays closed after another resource error: ' + platform, await banner.isHidden());
+      await page.close();
     }
-    for (const mode of ['init-schema', 'script', 'json', 'http', 'offline', 'async', 'sync', 'bad-route', 'pai-ranking']) {
-      enabled = mode === 'pai-ranking';
+
+    {
       const page = await pageFor();
-      if (mode === 'init-schema') await page.route('**/api/meta', r => r.fulfill({ json: { windows: null } }));
-      if (mode === 'script') await page.route('**/js/app.js', r => r.abort());
-      if (mode === 'json') await page.route('**/api/overview?*', r => r.fulfill({ contentType: 'application/json', body: '{broken' }));
-      if (mode === 'http') await page.route('**/api/overview?*', r => r.fulfill({ status: 500, body: 'private backend error' }));
-      if (mode === 'offline') await page.route('**/api/overview?*', r => r.abort());
-      if (mode === 'pai-ranking') await page.route('**/api/pai/ranking?*', r => r.fulfill({ status: 503, body: 'unavailable' }));
-      await page.goto(base + (enabled ? '#/pai/ranking' : ''));
-      if (['async', 'sync', 'bad-route'].includes(mode)) {
-        await page.getByRole('heading', { name: '算力监控总览' }).waitFor();
-        await page.evaluate(mode => {
-          if (mode === 'async') setTimeout(() => Promise.reject(new Error('private async error')), 0);
-          if (mode === 'sync') setTimeout(() => { throw new Error('private sync error'); }, 0);
-          if (mode === 'bad-route') location.hash = '#/cluster/%';
-        }, mode);
+      await page.route('**/css/style.css', r => r.abort());
+      await page.goto(base);
+      await notice(page, 'failed stylesheet', 'Ctrl+Shift+R');
+      await page.close();
+    }
+    {
+      const page = await pageFor();
+      await page.addInitScript(() => {
+        Object.defineProperty(window, 'GM', { configurable: true, set(app) {
+          app.init = () => Promise.reject(new Error('private startup error'));
+          Object.defineProperty(window, 'GM', { configurable: true, writable: true, value: app });
+        } });
+      });
+      await page.goto(base);
+      const banner = await notice(page, 'startup rejection', 'Ctrl+Shift+R');
+      check('startup failure does not expose raw error text', !(await banner.innerText()).includes('private'));
+      await page.close();
+    }
+
+    const overviewFailures = {
+      'bad JSON': r => r.fulfill({ contentType: 'application/json', body: '{broken' }),
+      'HTTP error': r => r.fulfill({ status: 500, body: 'private backend error' }),
+      'network error': r => r.abort('internetdisconnected'),
+      'render error': r => r.fulfill({ json: { obsolete_schema: true } }),
+    };
+    for (const [failure, respond] of Object.entries(overviewFailures)) {
+      const page = await pageFor();
+      const route = '**/api/overview?*';
+      const view = page.locator('#view');
+      const localError = view.getByRole('heading', { name: '加载失败', exact: true });
+      await page.route(route, respond);
+      await page.goto(base);
+      await localError.waitFor();
+      check(`${failure}: local message has no hard reload instructions or raw error`, !/强制重载|private/.test(await view.innerText()));
+      check(`${failure}: local failure has no recovery alert`, await page.locator('#page-recovery').isHidden());
+      if (failure === 'HTTP error') {
+        await page.evaluate(() => GM.render({ soft: true }));
+        check('failed retry with no prior data keeps the local error', await localError.isVisible() && await page.locator('#refresh-stale').isHidden());
       }
-      await notice(page, 'Ctrl+Shift+R');
-      check(mode + ': no raw error text', !(await page.locator('#page-recovery').innerText()).includes('private'));
+      await page.unroute(route, respond);
+      await view.getByRole('button', { name: '重试', exact: true }).click();
+      await view.getByRole('heading', { name: '算力监控总览' }).waitFor();
+      check(`${failure}: retry restored the overview`, await localError.isHidden() && await page.locator('#page-recovery').isHidden());
+      await page.close();
+    }
+
+    {
+      const page = await pageFor();
+      await page.route('**/api/meta', r => r.fulfill({ status: 503 }));
+      await page.route('**/api/health', r => r.fulfill({ status: 503 }));
+      await page.goto(base);
+      const overview = page.getByRole('heading', { name: '算力监控总览' });
+      await overview.waitFor();
+      await page.locator('#htext').filter({ hasText: /^服务不可达$/ }).waitFor();
+      check('meta and health failures leave the overview usable', await page.locator('#page-recovery').isHidden());
+      const timeWindow = page.locator('#winSwitch').getByRole('button', { name: '1h', exact: true });
+      const changedWindow = page.waitForResponse(response => response.url().endsWith('/api/overview?window=1h') && response.ok());
+      await timeWindow.click();
+      await changedWindow;
+      await overview.waitFor();
+      check('fallback time window works after metadata failure', await page.locator('#page-recovery').isHidden());
+      for (const type of ['error', 'unhandledrejection']) {
+        await page.evaluate(type => new Promise(resolve => {
+          // Wait for the browser to deliver the actual event before checking the banner.
+          window.addEventListener(type, () => setTimeout(resolve, 0), { once: true });
+          setTimeout(() => {
+            if (type === 'error') throw new Error('unrelated browser error');
+            Promise.reject(new Error('unrelated unhandled rejection'));
+          }, 0);
+        }), type);
+        check(`${type}: no recovery alert after delivery`, await page.locator('#page-recovery').isHidden());
+      }
+      await page.evaluate(() => { location.hash = '#/cluster/%'; });
+      await page.waitForFunction(() => location.hash === '#/');
+      await overview.waitFor();
+      check('malformed hash falls back to the overview without a recovery alert', await page.locator('#page-recovery').isHidden());
+      await page.route('**/api/meta', r => r.fulfill({ json: { windows: null, capacity_groups: {} } }));
+      await page.reload();
+      await overview.waitFor();
+      check('invalid metadata falls back to defaults', await timeWindow.isVisible() && await page.locator('#page-recovery').isHidden());
+      await page.close();
+    }
+
+    enabled = true;
+    for (const [route, api, message] of [
+      ['ranking', 'ranking', '排行读取失败'],
+      ['workload/job-example', 'metrics/series', '曲线读取失败'],
+    ]) {
+      const page = await pageFor();
+      await page.route(`**/api/pai/${api}?*`, r => r.fulfill({ status: 503 }));
+      await page.goto(base + '#/pai/' + route);
+      await page.locator('#view').getByText(message, { exact: true }).first().waitFor();
+      check(`${route}: PAI failure stays local`, await page.locator('.pai-tabs').isVisible() && await page.locator('#page-recovery').isHidden());
       await page.close();
     }
     console.log(JSON.stringify({ passed: checks.length, checks }, null, 2));

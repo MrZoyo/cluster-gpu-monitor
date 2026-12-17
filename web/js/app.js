@@ -121,8 +121,14 @@ window.GM = (function () {
     if (named && !named.enabled) return { ...entry(), redirect: "/" };
     // 不带模块前缀的地址归基础模块；模块不认识的地址同样回到入口页。
     const module = named || base;
-    const parsed = module.route(named ? seg.slice(1) : seg);
-    return parsed ? { module, ...parsed } : { ...entry(), redirect: "/" };
+    try {
+      const parsed = module.route(named ? seg.slice(1) : seg);
+      if (parsed) return { module, ...parsed };
+    } catch (error) {
+      // An incomplete percent escape in a pasted URL must not break startup or polling.
+      if (!(error instanceof URIError)) throw error;
+    }
+    return { ...entry(), redirect: "/" };
   }
 
   function refreshFailed(root) {
@@ -153,7 +159,9 @@ window.GM = (function () {
     if (route.redirect) { history.replaceState(null, "", "#" + route.redirect); }
     const view = document.getElementById("view");
     const root = UI.el("div", {}, []);
-    const background = soft && !!view.firstElementChild && !!window.LiveDOM;
+    // An initial error panel has no last-good data to preserve on the next retry.
+    const current = view.firstElementChild;
+    const background = soft && current && !current.hasAttribute("data-load-failed") && !!window.LiveDOM;
     const startedInteraction = interaction;
     let holder;
     if (background) {
@@ -171,7 +179,7 @@ window.GM = (function () {
       if (generation !== renderGeneration) return;
       if (root._failed) throw new Error('Background data unavailable');
       if (background && startedInteraction === interaction) {
-        LiveDOM.commit(view.firstElementChild, root);
+        LiveDOM.commit(current, root);
         charts = charts.filter(c => !c.isDisposed());
         if (root._crumb != null) crumb(root._crumb);
         if (root._sourceHealth) Object.assign(state.sourceHealth ||= {}, root._sourceHealth);
@@ -181,10 +189,12 @@ window.GM = (function () {
       if (generation !== renderGeneration) return;
       if (background) stale(true);
       else {
-        root.replaceChildren(UI.el("div", { class: "panel" }, [
-          UI.el("h3", {}, [I18n.t('load_failed')]), UI.el("div", { class: "note" }, [PageRecovery.message()]),
+        root.setAttribute("data-load-failed", "");
+        root.replaceChildren(UI.el("div", { class: "panel", role: "alert" }, [
+          UI.el("h3", {}, [I18n.t('load_failed')]),
+          UI.el("button", { type: "button", class: "view-retry", onclick: () => render() }, [I18n.t('retry')]),
         ]));
-        PageRecovery.show(); console.error(e);
+        console.error(e);
       }
     } finally {
       holder?.remove();
@@ -193,7 +203,7 @@ window.GM = (function () {
     if (generation !== renderGeneration) return;
     scheduleRefresh(route);
     pollHealth();
-    PageRecovery.checkVersion?.();
+    window.PageRecovery?.checkVersion();
   }
 
   function scheduleRefresh(route) {
@@ -293,7 +303,7 @@ window.GM = (function () {
   }
 
   async function pollHealth() {
-    PageRecovery.checkVersion?.();
+    window.PageRecovery?.checkVersion();
     const dot = document.getElementById("hdot");
     const txt = document.getElementById("htext");
     const generation = renderGeneration;
@@ -325,7 +335,7 @@ window.GM = (function () {
     } catch (e) {
       if (generation !== renderGeneration) return;
       dot.className = "dot red"; txt.textContent = I18n.t('service_unreachable');
-      PageRecovery.show();
+      dot.parentElement.title = txt.textContent;
     }
   }
 
@@ -335,8 +345,14 @@ window.GM = (function () {
     applyTheme();
     // 各模块在启动时自行探测是否启用；探测失败只影响该模块。
     const [meta] = await Promise.allSettled([API.meta(), ...Modules.all().map(async (m) => m.init?.())]);
-    if (meta.status === "rejected") PageRecovery.show();
-    state.meta = meta.status === "fulfilled" ? meta.value : {windows: ["1h", "24h", "7d"], capacity_groups: []};
+    const config = meta.value;
+    const windows = config?.windows;
+    state.meta = {
+      ...config,
+      windows: Array.isArray(windows) && windows.length && windows.every(w => typeof w === "string")
+        ? windows : ["1h", "24h", "7d"],
+      capacity_groups: Array.isArray(config?.capacity_groups) ? config.capacity_groups : [],
+    };
     // 把"算力域 → 色带"映射交给 Palette，之后所有身份色都按 inventory 配置走
     UI.Palette.setGroups(state.meta.capacity_groups);
     // 恢复保存的时间窗，默认 24h
@@ -381,4 +397,6 @@ window.GM = (function () {
   return { state, go, overviewPath, crumb, render, refreshFailed, setSourceHealth, onResize, buildLangSwitch, buildThemeSwitch, buildWinSwitch, updateDemoBanner, init };
 })();
 
-document.addEventListener("DOMContentLoaded", () => { GM.init().catch(PageRecovery.show); });
+document.addEventListener("DOMContentLoaded", () => {
+  GM.init().catch(error => { console.error(error); window.PageRecovery?.show(); });
+});
